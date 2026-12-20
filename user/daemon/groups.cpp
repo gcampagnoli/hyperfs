@@ -122,12 +122,15 @@ std::vector<int> partition_builtin(const Hypergraph& g, int parts, double eps) {
     return part;
 }
 
+static unsigned g_threads = 4;
+void set_partition_threads(unsigned n) { g_threads = n ? n : 1; }
+
 std::vector<int> partition_mtkahypar(const Hypergraph& g, int parts, double eps) {
 #ifdef HFS_HAVE_MTKAHYPAR
     if (g.n == 0 || g.edges.empty() || parts < 2 || g.n < parts) throw std::runtime_error("ipergrafo troppo piccolo per Mt-KaHyPar");
     static bool inited = false;
     if (!inited) {
-        mt_kahypar_initialize(4, true);
+        mt_kahypar_initialize(g_threads, true);
         inited = true;
     }
     mt_kahypar_set_seed(42);

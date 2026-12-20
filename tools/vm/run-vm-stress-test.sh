@@ -12,7 +12,7 @@ cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"
 for l in $(ldd "$BB" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done
 install -m755 "$HERE/guest-stress-init.sh" "$W/initrd/init"; cp "$W/pat" "$W/initrd/pat"
 ( cd "$W/initrd" && find . | cpio -o -H newc --quiet | gzip -1 > "$W/initrd.img" )
-qemu-system-x86_64 $KVMOPT -smp 4 -m 1G -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.img" \
+qemu-system-x86_64 $KVMOPT -smp 4 -m ${VM_MEM:-1G} -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.img" \
   -append "console=ttyS0 panic=-1 loglevel=5 rdinit=/init" -drive file="$W/s.img",if=virtio,format=raw -display none \
   -serial mon:stdio 2>&1 | tee "$W/vm.log" | grep -aE '^(==|riempito|spazio|worker|FALLITO|RILETTURA|HYPERFS|\[ *[0-9.]+\] (hyperfs|BUG|WARN|KASAN))|BUG:|WARNING:|KASAN|possible|ABORT'
 grep -q 'HYPERFS_TEST_RESULT=PASS' "$W/vm.log" || { echo ">>> PROVA FALLITA (VM)"; exit 1; }

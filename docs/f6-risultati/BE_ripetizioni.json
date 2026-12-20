@@ -1,0 +1,17 @@
+{
+ "cartella": "f6run/corpus/ripetizioni", "file": 100, "byte_logici": 20542457,
+ "B": {"payload": 286201, "metadati": 72192, "totale": 358393, "rapporto": 0.0174, "chunk": 4100, "nuovi": 103, "duplicati": 3997, "grezzi": 0, "dedup_byte": 19855724,
+   "cpu_s": 0.08, "durata_s": 0.08, "per_categoria": {"text/plain": {"file": 100, "logico": 20542457, "payload_nuovo": 286201, "dedup_byte": 19855724}}},
+ "ricostruzione": {"file": 100, "diversi": 0},
+ "C": {"nodi": 7, "riferimenti_prima": 4100, "riferimenti_dopo": 414, "metadati_risparmiati": 58976, "costo_nodi": 448, "netto": 58528, "totale": 299865,
+   "profondita_max": 4, "profondita_media_per_riferimento": 2.750, "cpu_s": 0.00, "durata_s": 0.00},
+ "D": {"gruppi": 2, "dizionari_accettati": 1, "payload": 68213, "dizionari": 10050, "metadati": 72192, "totale": 150455, "risparmio_su_B": 207938,
+   "valutazione_senza": 140929, "valutazione_con": 33589, "cpu_s": 0.04, "durata_s": 0.04},
+ "E": {"partizionatore": "Mt-KaHyPar", "gruppi": 2, "iperarchi": 29, "taglio_ipergrafo": 1, "taglio_semplice": 0, "taglio_interno": 2,
+   "dizionari_accettati": 2, "payload": 67013, "dizionari": 19491, "totale": 158696, "risparmio_su_D": -8241, "risparmio_su_B": 199697,
+   "interno_totale": 210254, "valutazione_senza": 140929, "valutazione_con": 32921, "tempo_ipergrafo_s": 0.09, "tempo_partizione_s": 0.01, "cpu_s": 0.21, "durata_s": 0.20},
+ "E_con_C": {"totale": 100168},
+ "D2_E2": {"gruppi": 6, "partizionatore": "Mt-KaHyPar", "semplice_totale": 358393, "semplice_dizionari": 0, "ipergrafo_totale": 311748, "ipergrafo_dizionari": 1,
+   "risparmio_ipergrafo_su_semplice": 46645, "taglio_semplice": 18, "taglio_ipergrafo": 5},
+ "ram_max_mb": 48
+}

@@ -21,6 +21,7 @@
 #include "groups.hpp"
 #include "launch.hpp"
 #include "policy.hpp"
+#include "throttle.hpp"
 
 namespace fs = std::filesystem;
 using namespace hfs;
@@ -45,6 +46,7 @@ struct Config {
     unsigned min_launches = 3;
     PolicyCfg pol;
     bool verbose = false;
+    bool throttle = true;
 };
 
 static std::vector<uint8_t> head_of(const std::string& p) {
@@ -56,18 +58,23 @@ static std::vector<uint8_t> head_of(const std::string& p) {
 }
 
 // ------------------------------------------------------------------ analisi di una cartella (simulazione offline)
-static int cmd_analyze(const std::string& dir, unsigned ngroups) {
+static int cmd_analyze(const std::string& dir, unsigned ngroups, Throttle* th = nullptr, bool loop = false) {
+  do {
     ChunkStore store;
     ArchiveStats st;
     std::map<Kind, std::pair<uint64_t, uint64_t>> by_kind;   // file, byte
     std::vector<std::pair<std::string, Recipe>> recipes;
     std::vector<std::vector<uint8_t>> mails;
     std::vector<std::string> mail_names;
+    uint64_t nfiles = 0, nbytes = 0;
     for (auto& e : fs::recursive_directory_iterator(dir)) {
         if (!e.is_regular_file()) continue;
         std::string p = e.path().string();
+        if (th) th->checkpoint();
         auto data = read_whole(p);
         Kind k = classify(p, std::span<const uint8_t>(data).first(std::min<size_t>(64, data.size())));
+        if (th && (++nfiles % 100) == 0) { printf("PROGRESS files=%llu bytes=%llu t=%llu\n", (unsigned long long)nfiles, (unsigned long long)nbytes, (unsigned long long)Throttle::mono_ns()); fflush(stdout); }
+        nbytes += data.size();
         by_kind[k].first++;
         by_kind[k].second += data.size();
         if (k == Kind::Sqlite || k == Kind::Elf) continue;      // non si archiviano
@@ -82,14 +89,17 @@ static int cmd_analyze(const std::string& dir, unsigned ngroups) {
     // prova di ripristino: ogni file deve tornare identico all'originale
     size_t bad = 0;
     for (auto& [p, r] : recipes) {
+        if (th) th->checkpoint();
         try { if (store.restore(r) != read_whole(p)) bad++; } catch (const std::exception& e) { fprintf(stderr, "ripristino di %s: %s\n", p.c_str(), e.what()); bad++; }
     }
     printf("ripristino: %zu file verificati, %zu diversi\n", recipes.size(), bad);
     if (bad) return 1;
     if (mails.size() >= 16 && ngroups >= 1) {
         std::vector<std::vector<uint64_t>> sk;
-        for (auto& m : mails) sk.push_back(sketch(m));
+        for (auto& m : mails) { if (th) th->checkpoint(); sk.push_back(sketch(m)); }
         Hypergraph g = build_hypergraph(sk);
+        if (th && th->enabled()) set_partition_threads(1);       // un solo thread, a priorita' minima
+        if (th) th->checkpoint();
         const char* who = "";
         auto part = partition(g, (int)ngroups, 0.25, &who);
         auto own = partition_builtin(g, (int)ngroups);
@@ -104,9 +114,12 @@ static int cmd_analyze(const std::string& dir, unsigned ngroups) {
             printf("gruppo %u: %zu file, addestramento %zu / valutazione %zu, dizionario %zu byte: valutazione %llu -> %llu byte (%.1f%%) %s\n",
                    gi, r.files, r.train, r.eval, r.dict_size, (unsigned long long)r.eval_plain, (unsigned long long)r.eval_dict,
                    100.0 * r.gain(), r.accepted ? "ACCETTATO" : "scartato");
+            if (th) th->checkpoint();
         }
     }
-    return 0;
+    printf("PASSATA_FINITA t=%llu\n", (unsigned long long)Throttle::mono_ns()); fflush(stdout);
+  } while (loop);
+  return 0;
 }
 
 // ------------------------------------------------------------------ demone
@@ -120,7 +133,7 @@ struct Tracked {
 
 class Daemon {
 public:
-    explicit Daemon(Config c) : cfg_(std::move(c)), ctl_(cfg_.mnt) {}
+    explicit Daemon(Config c) : cfg_(std::move(c)), ctl_(cfg_.mnt), th_(cfg_.mnt, cfg_.throttle) {}
 
     int run() {
         if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply) {
@@ -161,6 +174,7 @@ public:
 private:
     Config cfg_;
     Control ctl_;
+    Throttle th_;
     std::unordered_map<uint64_t, Tracked> files_;
     std::unordered_map<uint64_t, std::string> paths_;
     ChunkStore store_;
@@ -223,6 +237,7 @@ private:
 
     void end_of_period() {
         for (auto& [ino, t] : files_) {
+            th_.checkpoint();       // cortesia: aspetta se le applicazioni stanno usando il volume
             // aggiorna dimensione e classe dai dati reali del file (la classe puo' cambiare dopo la prima scrittura)
             struct stat sb;
             if (::lstat(t.path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
@@ -262,8 +277,10 @@ private:
         if (mails.size() < 16 || mails.size() == last_groups_) return;      // niente da rifare se non e' cambiato l'insieme
         last_groups_ = mails.size();
         std::vector<std::vector<uint64_t>> sk;
-        for (auto& m : mails) sk.push_back(sketch(m));
+        for (auto& m : mails) { th_.checkpoint(); sk.push_back(sketch(m)); }
         auto g = build_hypergraph(sk);
+        if (th_.enabled()) set_partition_threads(1);
+        th_.checkpoint();
         int parts = std::max<int>(2, (int)(mails.size() / 64));
         const char* who = "";
         auto part = partition(g, parts, 0.25, &who);
@@ -335,17 +352,26 @@ private:
 
 static int usage() {
     fprintf(stderr,
-        "uso: hyperfsd analyze <cartella> [gruppi]       simulazione offline su una cartella (nessuna modifica)\n"
+        "uso: hyperfsd analyze <cartella> [gruppi] [--throttle <cartella-di-prova>] [--loop]   simulazione offline (nessuna modifica)\n"
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply non disponibili)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
-        "  --idle-periods N  --restore-hits N  --window N  --min-size B  -v\n");
+        "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
 }
 
 int main(int argc, char** argv) try {
     std::vector<std::string> a(argv + 1, argv + argc);
-    if (a.size() >= 2 && a[0] == "analyze") return cmd_analyze(a[1], a.size() > 2 ? (unsigned)atoi(a[2].c_str()) : 4);
+    if (a.size() >= 2 && a[0] == "analyze") {
+        unsigned k = 4; bool thr = false, loop = false; std::string probe = a[1];
+        for (size_t i = 2; i < a.size(); i++) {
+            if (a[i] == "--throttle" && i + 1 < a.size()) { thr = true; probe = a[++i]; }
+            else if (a[i] == "--loop") loop = true;
+            else k = (unsigned)atoi(a[i].c_str());
+        }
+        Throttle th(probe, thr);
+        return cmd_analyze(a[1], k, thr ? &th : nullptr, loop);
+    }
     if (a.size() < 2 || a[0] != "run") return usage();
     Config c;
     c.mnt = a[1];
@@ -364,6 +390,7 @@ int main(int argc, char** argv) try {
         else if (o == "--restore-hits") c.pol.restore_hits = (unsigned)atoi(need().c_str());
         else if (o == "--window") c.pol.window = (unsigned)atoi(need().c_str());
         else if (o == "--min-size") c.pol.min_size = strtoull(need().c_str(), nullptr, 0);
+        else if (o == "--throttle") { std::string v = need(); if (v != "on" && v != "off") throw std::runtime_error("--throttle on|off"); c.throttle = v == "on"; }
         else if (o == "-v") c.verbose = true;
         else return usage();
     }

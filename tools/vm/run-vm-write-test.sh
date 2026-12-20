@@ -26,7 +26,7 @@ install -m755 "$HERE/guest-write-init.sh" "$W/initrd/init"
 cp "$HERE/workload.sh" "$W/initrd/workload.sh"; cp "$W/pat" "$W/initrd/pat"
 ( cd "$W/initrd" && find . | cpio -o -H newc --quiet | gzip -1 > "$W/initrd.img" )
 
-qemu-system-x86_64 $KVMOPT -smp 2 -m 1G -nographic -no-reboot \
+qemu-system-x86_64 $KVMOPT -smp 2 -m ${VM_MEM:-1G} -nographic -no-reboot \
   -kernel "$KERNEL" -initrd "$W/initrd.img" \
   -append "console=ttyS0 panic=-1 loglevel=4 rdinit=/init" \
   -drive file="$W/vmw.img",if=virtio,format=raw \

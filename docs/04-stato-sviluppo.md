@@ -233,3 +233,12 @@ gruppi/dizionari su una cartella qualsiasi, senza modificarla.
   (se la pagina era gia' in cache non compare). Sul disco di prova (immagine su file, KVM) non e' stato misurato alcun guadagno di tempo.
 - Il demone non e' un servizio (nessun unit file); lo stato salvato non conserva l'archivio simulato (e' in memoria).
 - Nessuna prova su posta reale e nessuna misura di prestazioni: i criteri della fase F6 restano da soddisfare.
+
+## F6: prove A-F (eseguite, verdetto: dati reali NO)
+
+Rapporto completo in `docs/05-rapporto-prove-F6.md`, numeri grezzi in `docs/f6-risultati/`, ripetibile con `tools/f6/run-f6.sh`.
+Corpus sintetico (`tools/f6/gen_corpus.py`); analizzatore offline `hyperfs-f6` (B-E); `tools/vm/run-vm-f6-test.sh` (prova F, traffico `tools/test/mailload.c`).
+- Mt-KaHyPar e' integrato nel demone (partizionatore interno come ripiego).
+- Demone: `--throttle on|off` (predefinito on): priorita' minima e sospensione quando altri processi usano il volume (da telemetria); `hyperfsd analyze ... --throttle <dir> --loop`.
+- Risultati sul corpus sintetico: B 18,6 %, D 14,9 %, C +0,3 % (non conviene), E non meglio di D per tipo (meglio del raggruppamento per dominio: -7,8 %).
+- NON fatto: foglia PACKED, contatori dei chunk, persistenza dei dizionari, confini fra utenti, energia/usura, prova del demone sotto pressione di memoria; cortesia con reazione di secondi, non millisecondi.

@@ -22,6 +22,8 @@ Hypergraph build_hypergraph(const std::vector<std::vector<uint64_t>>& sketches);
 // `used` (se non nullo) riceve il nome del partizionatore usato.
 std::vector<int> partition(const Hypergraph& g, int parts, double eps = 0.25, const char** used = nullptr);
 std::vector<int> partition_builtin(const Hypergraph& g, int parts, double eps = 0.25);
+// Numero di thread di Mt-KaHyPar (da impostare prima del primo uso; predefinito 4).
+void set_partition_threads(unsigned n);
 // Mt-KaHyPar; lancia std::runtime_error se non disponibile o se la libreria segnala un errore.
 std::vector<int> partition_mtkahypar(const Hypergraph& g, int parts, double eps = 0.25);
 // Metrica (connettivita' - 1) sommata sugli iperarchi: piu' basso = gruppi piu' coesi.

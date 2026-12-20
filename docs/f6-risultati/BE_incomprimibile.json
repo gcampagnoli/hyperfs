@@ -1,0 +1,17 @@
+{
+ "cartella": "f6run/corpus/incomprimibile", "file": 100, "byte_logici": 15422370,
+ "B": {"payload": 15419694, "metadati": 274160, "totale": 15693854, "rapporto": 1.0176, "chunk": 3427, "nuovi": 3427, "duplicati": 0, "grezzi": 3416, "dedup_byte": 0,
+   "cpu_s": 0.15, "durata_s": 0.15, "per_categoria": {"application/octet-stream": {"file": 100, "logico": 15422370, "payload_nuovo": 15419694, "dedup_byte": 0}}},
+ "ricostruzione": {"file": 100, "diversi": 0},
+ "C": {"nodi": 0, "riferimenti_prima": 3427, "riferimenti_dopo": 3427, "metadati_risparmiati": 0, "costo_nodi": 0, "netto": 0, "totale": 15693854,
+   "profondita_max": 0, "profondita_media_per_riferimento": 0.000, "cpu_s": 0.00, "durata_s": 0.00},
+ "D": {"gruppi": 2, "dizionari_accettati": 0, "payload": 15398656, "dizionari": 0, "metadati": 274160, "totale": 15672816, "risparmio_su_B": 21038,
+   "valutazione_senza": 7699311, "valutazione_con": 7686870, "cpu_s": 0.08, "durata_s": 0.08},
+ "E": {"partizionatore": "interno", "gruppi": 2, "iperarchi": 0, "taglio_ipergrafo": 0, "taglio_semplice": 0, "taglio_interno": 0,
+   "dizionari_accettati": 0, "payload": 15398656, "dizionari": 0, "totale": 15672816, "risparmio_su_D": 0, "risparmio_su_B": 21038,
+   "interno_totale": 15672816, "valutazione_senza": 0, "valutazione_con": 0, "tempo_ipergrafo_s": 0.07, "tempo_partizione_s": 0.00, "cpu_s": 0.07, "durata_s": 0.07},
+ "E_con_C": {"totale": 15672816},
+ "D2_E2": {"gruppi": 6, "partizionatore": "interno", "semplice_totale": 15672816, "semplice_dizionari": 0, "ipergrafo_totale": 15672816, "ipergrafo_dizionari": 0,
+   "risparmio_ipergrafo_su_semplice": 0, "taglio_semplice": 0, "taglio_ipergrafo": 0},
+ "ram_max_mb": 63
+}
