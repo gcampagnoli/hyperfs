@@ -1,30 +1,54 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Lettura del B+tree HyperFS. Tutto cio' che arriva dal disco e' ostile: si controlla. */
+/*
+ * B+tree HyperFS: lettura e modifica copy-on-write.
+ * Tutto cio' che arriva dal disco e' ostile: si controlla.
+ *
+ * Invarianti delle foglie (come btrfs): gli elementi sono ordinati, i dati sono impacchettati
+ * dal fondo del blocco nello stesso ordine: off[i] + size[i] == off[i-1] (off[-1] = 4096).
+ * Ogni nodo viene "sigillato" (checksum ricalcolato, buffer sporco) dopo ogni modifica, cosi'
+ * che qualunque nodo in cache o su disco abbia sempre un checksum valido.
+ */
 #include <linux/slab.h>
 #include "hyperfs.h"
 
+#define HDR_SZ		sizeof(struct hfs_node_header)
+
+static inline struct hfs_node_header *NH(struct buffer_head *bh)
+{
+	return (struct hfs_node_header *)bh->b_data;
+}
 static inline u32 node_nritems(const struct buffer_head *bh)
 {
 	return le32_to_cpu(((const struct hfs_node_header *)bh->b_data)->nritems);
 }
-
+static inline void set_nritems(struct buffer_head *bh, u32 n)
+{
+	NH(bh)->nritems = cpu_to_le32(n);
+}
 static inline u8 node_level(const struct buffer_head *bh)
 {
 	return ((const struct hfs_node_header *)bh->b_data)->level;
 }
-
-static struct hfs_leaf_item *leaf_item(struct buffer_head *bh, u32 i)
+static inline struct hfs_leaf_item *leaf_item(struct buffer_head *bh, u32 i)
 {
-	return (struct hfs_leaf_item *)(bh->b_data + sizeof(struct hfs_node_header)) + i;
+	return (struct hfs_leaf_item *)(bh->b_data + HDR_SZ) + i;
+}
+static inline struct hfs_node_ptr *node_ptr(struct buffer_head *bh, u32 i)
+{
+	return (struct hfs_node_ptr *)(bh->b_data + HDR_SZ) + i;
 }
 
-static struct hfs_node_ptr *node_ptr(struct buffer_head *bh, u32 i)
+static void hfs_seal(struct buffer_head *bh)
 {
-	return (struct hfs_node_ptr *)(bh->b_data + sizeof(struct hfs_node_header)) + i;
+	struct hfs_node_header *h = NH(bh);
+
+	h->csum = cpu_to_le32(crc32c(~0u, bh->b_data + 4, HFS_BLOCK_SIZE - 4));
+	set_buffer_uptodate(bh);
+	mark_buffer_dirty(bh);
 }
 
 /* Legge un nodo e ne verifica magic, posizione, checksum, livello e numero di elementi. */
-static struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_level)
+struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_level)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct hfs_node_header *h;
@@ -44,7 +68,7 @@ static struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, in
 	if (le32_to_cpu(h->magic) != HFS_NODE_MAGIC || le64_to_cpu(h->blocknr) != blocknr ||
 	    le32_to_cpu(h->csum) != csum || h->level >= HFS_MAX_LEVEL ||
 	    (want_level >= 0 && h->level != want_level) ||
-	    sizeof(*h) + (u64)n * (h->level ? sizeof(struct hfs_node_ptr) : sizeof(struct hfs_leaf_item)) > HFS_BLOCK_SIZE ||
+	    HDR_SZ + (u64)n * (h->level ? sizeof(struct hfs_node_ptr) : sizeof(struct hfs_leaf_item)) > HFS_BLOCK_SIZE ||
 	    n == 0) {
 		pr_err_ratelimited("hyperfs: nodo %llu corrotto\n", blocknr);
 		brelse(bh);
@@ -70,7 +94,9 @@ void hfs_cursor_release(struct hfs_cursor *c)
 	c->nlevels = 0;
 }
 
-/* Discende dal livello 'from' (il cui idx e' gia' impostato) fino alla foglia, scegliendo 'edge'. */
+/* ------------------------------------------------------------------ lettura */
+
+/* Discende dal livello 'from' (il cui idx e' gia' impostato) fino alla foglia. */
 static int descend(struct hfs_cursor *c, int from, bool rightmost)
 {
 	int m;
@@ -89,7 +115,6 @@ static int descend(struct hfs_cursor *c, int from, bool rightmost)
 	return 0;
 }
 
-/* Si sposta sulla prima voce della foglia successiva. */
 static int next_leaf(struct hfs_cursor *c)
 {
 	int l;
@@ -115,16 +140,43 @@ static int prev_leaf(struct hfs_cursor *c)
 
 	for (l = 1; l < c->nlevels; l++) {
 		if (c->idx[l] > 0) {
-			int ret;
-
 			c->idx[l]--;
-			ret = descend(c, l, true);
-			if (ret)
-				return ret;
-			return 0;
+			return descend(c, l, true);
 		}
 	}
 	return -ENOENT;
+}
+
+/* indice dell'ultimo figlio con chiave <= key (0 se nessuno) */
+static int node_find_child(struct buffer_head *bh, const struct hfs_key *key)
+{
+	int lo = 0, hi = node_nritems(bh) - 1;
+
+	while (lo < hi) {
+		int mid = (lo + hi + 1) / 2;
+
+		if (hfs_key_cmp(&node_ptr(bh, mid)->key, key) <= 0)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	return lo;
+}
+
+/* primo elemento >= key (n se tutti sono minori) */
+static int leaf_find(struct buffer_head *bh, const struct hfs_key *key)
+{
+	int lo = 0, hi = node_nritems(bh);
+
+	while (lo < hi) {
+		int mid = (lo + hi) / 2;
+
+		if (hfs_key_cmp(&leaf_item(bh, mid)->key, key) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
 }
 
 static int seek_leaf(struct hfs_cursor *c, const struct hfs_key *key)
@@ -132,7 +184,7 @@ static int seek_leaf(struct hfs_cursor *c, const struct hfs_key *key)
 	struct hfs_sb_info *sbi = HFS_SB(c->sb);
 	struct buffer_head *bh;
 	u64 blocknr = sbi->root_blocknr;
-	int level = -1, lo, hi;
+	int level = -1;
 
 	hfs_cursor_release(c);
 	for (;;) {
@@ -149,32 +201,11 @@ static int seek_leaf(struct hfs_cursor *c, const struct hfs_key *key)
 		c->bh[level] = bh;
 		if (level == 0)
 			break;
-		/* ultimo figlio con chiave <= key (0 se non ce n'e') */
-		lo = 0; hi = node_nritems(bh) - 1;
-		while (lo < hi) {
-			int mid = (lo + hi + 1) / 2;
-
-			if (hfs_key_cmp(&node_ptr(bh, mid)->key, key) <= 0)
-				lo = mid;
-			else
-				hi = mid - 1;
-		}
-		c->idx[level] = lo;
-		blocknr = le64_to_cpu(node_ptr(bh, lo)->blocknr);
+		c->idx[level] = node_find_child(bh, key);
+		blocknr = le64_to_cpu(node_ptr(bh, c->idx[level])->blocknr);
 		level--;
-		/* i livelli piu' bassi che non sono ancora stati riempiti non vanno liberati */
 	}
-	/* primo elemento >= key nella foglia (n se tutti sono minori) */
-	lo = 0; hi = node_nritems(bh);
-	while (lo < hi) {
-		int mid = (lo + hi) / 2;
-
-		if (hfs_key_cmp(&leaf_item(bh, mid)->key, key) < 0)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-	c->idx[0] = lo;
+	c->idx[0] = leaf_find(bh, key);
 	return 0;
 }
 
@@ -241,7 +272,7 @@ int hfs_cursor_item(struct hfs_cursor *c, struct hfs_key *key, const void **data
 	it = leaf_item(bh, c->idx[0]);
 	off = le32_to_cpu(it->data_off);
 	size = le32_to_cpu(it->data_size);
-	if (off < sizeof(struct hfs_node_header) + n * sizeof(*it) || (u64)off + size > HFS_BLOCK_SIZE) {
+	if (off < HDR_SZ + n * sizeof(*it) || (u64)off + size > HFS_BLOCK_SIZE) {
 		pr_err_ratelimited("hyperfs: elemento fuori dalla foglia\n");
 		return -EUCLEAN;
 	}
@@ -252,4 +283,520 @@ int hfs_cursor_item(struct hfs_cursor *c, struct hfs_key *key, const void **data
 	if (len)
 		*len = size;
 	return 0;
+}
+
+int hfs_item_get(struct super_block *sb, const struct hfs_key *key, void *buf, u32 bufsz, u32 *len)
+{
+	struct hfs_cursor c;
+	struct hfs_key k;
+	const void *data;
+	u32 l;
+	int ret;
+
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, key);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &k, &data, &l);
+	if (!ret && hfs_key_cmp(&k, key))
+		ret = -ENOENT;
+	if (!ret) {
+		if (l > bufsz)
+			ret = -EOVERFLOW;
+		else {
+			memcpy(buf, data, l);
+			if (len)
+				*len = l;
+		}
+	}
+	hfs_cursor_release(&c);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ modifica */
+
+static struct buffer_head *new_node(struct super_block *sb, u8 level)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct buffer_head *bh;
+	struct hfs_node_header *h;
+	u64 b = hfs_alloc_block(sb);
+
+	if (!b)
+		return ERR_PTR(-ENOSPC);
+	bh = sb_getblk(sb, b);
+	if (!bh)
+		return ERR_PTR(-ENOMEM);
+	lock_buffer(bh);
+	memset(bh->b_data, 0, HFS_BLOCK_SIZE);
+	h = NH(bh);
+	h->magic = cpu_to_le32(HFS_NODE_MAGIC);
+	h->blocknr = cpu_to_le64(b);
+	h->gen = cpu_to_le64(sbi->cur_gen);
+	h->level = level;
+	set_buffer_uptodate(bh);
+	unlock_buffer(bh);
+	return bh;
+}
+
+static void free_node(struct super_block *sb, struct buffer_head *bh)
+{
+	clear_buffer_dirty(bh);		/* mai scrivere un nodo ormai libero */
+	hfs_free_block(sb, bh->b_blocknr);
+}
+
+static void first_key(struct buffer_head *bh, struct hfs_key *k)
+{
+	*k = node_level(bh) ? node_ptr(bh, 0)->key : leaf_item(bh, 0)->key;
+}
+
+/* COW del nodo al livello l del cursore (il genitore e' gia' stato copiato). */
+static int cow_level(struct hfs_cursor *c, int l)
+{
+	struct super_block *sb = c->sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct buffer_head *old = c->bh[l], *nbh;
+	u64 old_nr = old->b_blocknr;
+	u64 nb;
+
+	if (le64_to_cpu(NH(old)->gen) == sbi->cur_gen)
+		return 0;
+	nb = hfs_alloc_block(sb);
+	if (!nb)
+		return -ENOSPC;
+	nbh = sb_getblk(sb, nb);
+	if (!nbh)
+		return -ENOMEM;
+	lock_buffer(nbh);
+	memcpy(nbh->b_data, old->b_data, HFS_BLOCK_SIZE);
+	NH(nbh)->blocknr = cpu_to_le64(nb);
+	NH(nbh)->gen = cpu_to_le64(sbi->cur_gen);
+	set_buffer_uptodate(nbh);
+	unlock_buffer(nbh);
+	hfs_seal(nbh);
+	if (l == c->nlevels - 1) {
+		sbi->root_blocknr = nb;
+	} else {
+		struct hfs_node_ptr *p = node_ptr(c->bh[l + 1], c->idx[l + 1]);
+
+		p->blocknr = cpu_to_le64(nb);
+		p->gen = cpu_to_le64(sbi->cur_gen);
+		hfs_seal(c->bh[l + 1]);
+	}
+	hfs_free_block(sb, old_nr);
+	brelse(old);
+	c->bh[l] = nbh;
+	return 0;
+}
+
+/* ---- operazioni su foglia ---- */
+static inline u32 leaf_data_end(struct buffer_head *bh)
+{
+	u32 n = node_nritems(bh);
+
+	return n ? le32_to_cpu(leaf_item(bh, n - 1)->data_off) : HFS_BLOCK_SIZE;
+}
+
+static inline int leaf_free(struct buffer_head *bh)
+{
+	return (int)leaf_data_end(bh) - (int)(HDR_SZ + node_nritems(bh) * sizeof(struct hfs_leaf_item));
+}
+
+static int leaf_check_packed(struct buffer_head *bh)
+{
+	u32 n = node_nritems(bh), i, prev = HFS_BLOCK_SIZE;
+
+	for (i = 0; i < n; i++) {
+		struct hfs_leaf_item *it = leaf_item(bh, i);
+		u32 off = le32_to_cpu(it->data_off), size = le32_to_cpu(it->data_size);
+
+		if (off + size != prev || off < HDR_SZ + n * sizeof(*it))
+			return -EUCLEAN;
+		prev = off;
+	}
+	return 0;
+}
+
+static void leaf_insert(struct buffer_head *bh, u32 pos, const struct hfs_key *key, const void *data, u32 len)
+{
+	u32 n = node_nritems(bh), i;
+	u32 data_end = leaf_data_end(bh);
+	u32 hi = pos ? le32_to_cpu(leaf_item(bh, pos - 1)->data_off) : HFS_BLOCK_SIZE;
+	struct hfs_leaf_item *it;
+
+	if (hi > data_end)	/* sposta in basso i dati degli elementi pos..n-1 */
+		memmove(bh->b_data + data_end - len, bh->b_data + data_end, hi - data_end);
+	for (i = pos; i < n; i++) {
+		it = leaf_item(bh, i);
+		it->data_off = cpu_to_le32(le32_to_cpu(it->data_off) - len);
+	}
+	memmove(leaf_item(bh, pos + 1), leaf_item(bh, pos), (n - pos) * sizeof(*it));
+	it = leaf_item(bh, pos);
+	it->key = *key;
+	it->data_off = cpu_to_le32(hi - len);
+	it->data_size = cpu_to_le32(len);
+	if (len)
+		memcpy(bh->b_data + hi - len, data, len);
+	set_nritems(bh, n + 1);
+}
+
+static void leaf_delete(struct buffer_head *bh, u32 pos)
+{
+	u32 n = node_nritems(bh), i;
+	struct hfs_leaf_item *it = leaf_item(bh, pos);
+	u32 off = le32_to_cpu(it->data_off), size = le32_to_cpu(it->data_size);
+	u32 data_end = leaf_data_end(bh);
+
+	if (off > data_end)
+		memmove(bh->b_data + data_end + size, bh->b_data + data_end, off - data_end);
+	for (i = pos + 1; i < n; i++) {
+		struct hfs_leaf_item *o = leaf_item(bh, i);
+
+		o->data_off = cpu_to_le32(le32_to_cpu(o->data_off) + size);
+	}
+	memmove(leaf_item(bh, pos), leaf_item(bh, pos + 1), (n - pos - 1) * sizeof(*it));
+	set_nritems(bh, n - 1);
+}
+
+static void node_insert_ptr(struct buffer_head *bh, u32 pos, const struct hfs_key *key, u64 blocknr, u64 gen)
+{
+	u32 n = node_nritems(bh);
+	struct hfs_node_ptr *p;
+
+	memmove(node_ptr(bh, pos + 1), node_ptr(bh, pos), (n - pos) * sizeof(*p));
+	p = node_ptr(bh, pos);
+	p->key = *key;
+	p->blocknr = cpu_to_le64(blocknr);
+	p->gen = cpu_to_le64(gen);
+	set_nritems(bh, n + 1);
+}
+
+static void node_remove_ptr(struct buffer_head *bh, u32 pos)
+{
+	u32 n = node_nritems(bh);
+
+	memmove(node_ptr(bh, pos), node_ptr(bh, pos + 1), (n - pos - 1) * sizeof(struct hfs_node_ptr));
+	set_nritems(bh, n - 1);
+}
+
+/* Dopo che la prima chiave di un nodo e' cambiata, aggiorna i genitori. */
+static void update_first_keys(struct hfs_cursor *c, int from)
+{
+	int l;
+
+	for (l = from; l + 1 < c->nlevels; l++) {
+		struct hfs_key k;
+
+		first_key(c->bh[l], &k);
+		node_ptr(c->bh[l + 1], c->idx[l + 1])->key = k;
+		hfs_seal(c->bh[l + 1]);
+		if (c->idx[l + 1] != 0)
+			break;
+	}
+}
+
+/* Crea una nuova radice sopra l'attuale. */
+static int make_root(struct hfs_cursor *c)
+{
+	struct hfs_sb_info *sbi = HFS_SB(c->sb);
+	int top = c->nlevels - 1;
+	struct buffer_head *r;
+	struct hfs_key k;
+
+	if (c->nlevels >= HFS_MAX_LEVEL)
+		return -EUCLEAN;
+	r = new_node(c->sb, top + 1);
+	if (IS_ERR(r))
+		return PTR_ERR(r);
+	first_key(c->bh[top], &k);
+	node_insert_ptr(r, 0, &k, c->bh[top]->b_blocknr, sbi->cur_gen);
+	hfs_seal(r);
+	sbi->root_blocknr = r->b_blocknr;
+	c->bh[top + 1] = r;
+	c->idx[top + 1] = 0;
+	c->nlevels++;
+	return 0;
+}
+
+static int split_internal(struct hfs_cursor *c, int level, const struct hfs_key *key)
+{
+	struct hfs_sb_info *sbi = HFS_SB(c->sb);
+	struct buffer_head *n1 = c->bh[level], *n2, *p;
+	u32 n = node_nritems(n1), half = n / 2, pi;
+	struct hfs_key k2;
+	int ret;
+
+	if (level == c->nlevels - 1) {
+		ret = make_root(c);
+		if (ret)
+			return ret;
+	}
+	p = c->bh[level + 1];
+	pi = c->idx[level + 1];
+	n2 = new_node(c->sb, level);
+	if (IS_ERR(n2))
+		return PTR_ERR(n2);
+	memcpy(node_ptr(n2, 0), node_ptr(n1, half), (n - half) * sizeof(struct hfs_node_ptr));
+	set_nritems(n2, n - half);
+	set_nritems(n1, half);
+	first_key(n2, &k2);
+	node_insert_ptr(p, pi + 1, &k2, n2->b_blocknr, sbi->cur_gen);
+	hfs_seal(n1);
+	hfs_seal(n2);
+	hfs_seal(p);
+	if (hfs_key_cmp(key, &k2) >= 0) {
+		brelse(n1);
+		c->bh[level] = n2;
+		c->idx[level + 1] = pi + 1;
+	} else {
+		brelse(n2);
+	}
+	return 0;
+}
+
+static int split_leaf(struct hfs_cursor *c, const struct hfs_key *key)
+{
+	struct hfs_sb_info *sbi = HFS_SB(c->sb);
+	struct buffer_head *l1 = c->bh[0], *l2, *p;
+	u32 n = node_nritems(l1), i, s = 0, acc = 0, total = 0, pi, moved, shift, hi;
+	struct hfs_key k2;
+	int ret;
+
+	if (n < 2)
+		return -EUCLEAN;
+	if (c->nlevels == 1) {
+		ret = make_root(c);
+		if (ret)
+			return ret;
+	}
+	p = c->bh[1];
+	pi = c->idx[1];
+	for (i = 0; i < n; i++)
+		total += sizeof(struct hfs_leaf_item) + le32_to_cpu(leaf_item(l1, i)->data_size);
+	for (i = 0; i < n; i++) {
+		acc += sizeof(struct hfs_leaf_item) + le32_to_cpu(leaf_item(l1, i)->data_size);
+		if (acc >= total / 2) {
+			s = i + 1;
+			break;
+		}
+	}
+	if (s < 1)
+		s = 1;
+	if (s > n - 1)
+		s = n - 1;
+	l2 = new_node(c->sb, 0);
+	if (IS_ERR(l2))
+		return PTR_ERR(l2);
+	/* gli elementi s..n-1 occupano [data_end, off[s-1]) */
+	hi = le32_to_cpu(leaf_item(l1, s - 1)->data_off);
+	moved = hi - leaf_data_end(l1);
+	memcpy(l2->b_data + HFS_BLOCK_SIZE - moved, l1->b_data + leaf_data_end(l1), moved);
+	shift = HFS_BLOCK_SIZE - hi;
+	memcpy(leaf_item(l2, 0), leaf_item(l1, s), (n - s) * sizeof(struct hfs_leaf_item));
+	for (i = 0; i < n - s; i++) {
+		struct hfs_leaf_item *it = leaf_item(l2, i);
+
+		it->data_off = cpu_to_le32(le32_to_cpu(it->data_off) + shift);
+	}
+	set_nritems(l2, n - s);
+	set_nritems(l1, s);
+	memset(l1->b_data + HDR_SZ + s * sizeof(struct hfs_leaf_item), 0,
+	       leaf_data_end(l1) - (HDR_SZ + s * sizeof(struct hfs_leaf_item)) + 0);	/* niente residui */
+	first_key(l2, &k2);
+	node_insert_ptr(p, pi + 1, &k2, l2->b_blocknr, sbi->cur_gen);
+	hfs_seal(l1);
+	hfs_seal(l2);
+	hfs_seal(p);
+	if (hfs_key_cmp(key, &k2) >= 0) {
+		brelse(l1);
+		c->bh[0] = l2;
+		c->idx[1] = pi + 1;
+	} else {
+		brelse(l2);
+	}
+	return 0;
+}
+
+/*
+ * Discesa con copia di ogni nodo del percorso. Se ins_len > 0 garantisce che la foglia
+ * abbia spazio per un elemento di ins_len byte (dividendo nodi se serve). Alla fine
+ * idx[0] e' il primo elemento >= key.
+ */
+static int cow_seek(struct hfs_cursor *c, const struct hfs_key *key, u32 ins_len)
+{
+	struct hfs_sb_info *sbi = HFS_SB(c->sb);
+	struct buffer_head *bh;
+	u64 blocknr = sbi->root_blocknr;
+	int level = -1, ret;
+
+	hfs_cursor_release(c);
+	for (;;) {
+		bh = hfs_read_node(c->sb, blocknr, level);
+		if (IS_ERR(bh)) {
+			ret = PTR_ERR(bh);
+			goto err;
+		}
+		level = node_level(bh);
+		if (c->nlevels == 0)
+			c->nlevels = level + 1;
+		c->bh[level] = bh;
+		ret = cow_level(c, level);
+		if (ret)
+			goto err;
+		if (level == 0)
+			break;
+		if (ins_len && node_nritems(c->bh[level]) >= HFS_NODE_MAX_PTRS - 1) {
+			ret = split_internal(c, level, key);
+			if (ret)
+				goto err;
+		}
+		bh = c->bh[level];
+		c->idx[level] = node_find_child(bh, key);
+		blocknr = le64_to_cpu(node_ptr(bh, c->idx[level])->blocknr);
+		level--;
+	}
+	ret = leaf_check_packed(c->bh[0]);
+	if (ret)
+		goto err;
+	for (;;) {
+		c->idx[0] = leaf_find(c->bh[0], key);
+		if (!ins_len || leaf_free(c->bh[0]) >= (int)(ins_len + sizeof(struct hfs_leaf_item)))
+			break;
+		ret = split_leaf(c, key);
+		if (ret)
+			goto err;
+	}
+	return 0;
+err:
+	hfs_cursor_release(c);
+	return ret;
+}
+
+static void collapse_root(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+
+	for (;;) {
+		struct buffer_head *r = hfs_read_node(sb, sbi->root_blocknr, -1);
+		u64 child;
+
+		if (IS_ERR(r))
+			return;
+		if (node_level(r) == 0 || node_nritems(r) != 1) {
+			brelse(r);
+			return;
+		}
+		child = le64_to_cpu(node_ptr(r, 0)->blocknr);
+		free_node(sb, r);
+		brelse(r);
+		sbi->root_blocknr = child;
+	}
+}
+
+/* Toglie il nodo vuoto al livello l dal suo genitore, a cascata. */
+static int remove_empty(struct hfs_cursor *c, int l)
+{
+	struct buffer_head *p;
+	u32 pi;
+
+	free_node(c->sb, c->bh[l]);
+	if (l + 1 >= c->nlevels)
+		return -EUCLEAN;		/* l'albero non puo' restare vuoto */
+	p = c->bh[l + 1];
+	pi = c->idx[l + 1];
+	node_remove_ptr(p, pi);
+	hfs_seal(p);
+	if (node_nritems(p) == 0)
+		return remove_empty(c, l + 1);
+	if (pi == 0)
+		update_first_keys(c, l + 1);
+	return 0;
+}
+
+int hfs_item_insert(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)
+{
+	struct hfs_cursor c;
+	int ret;
+
+	if (len > HFS_MAX_ITEM_DATA)
+		return -EINVAL;
+	hfs_cursor_init(&c, sb);
+	ret = cow_seek(&c, key, len);
+	if (ret)
+		return ret;
+	if (c.idx[0] < node_nritems(c.bh[0]) && !hfs_key_cmp(&leaf_item(c.bh[0], c.idx[0])->key, key)) {
+		ret = -EEXIST;
+		goto out;
+	}
+	leaf_insert(c.bh[0], c.idx[0], key, data, len);
+	hfs_seal(c.bh[0]);
+	if (c.idx[0] == 0)
+		update_first_keys(&c, 0);
+out:
+	hfs_cursor_release(&c);
+	return ret;
+}
+
+int hfs_item_delete(struct super_block *sb, const struct hfs_key *key)
+{
+	struct hfs_cursor c;
+	int ret = 0;
+
+	hfs_cursor_init(&c, sb);
+	ret = cow_seek(&c, key, 0);
+	if (ret)
+		return ret;
+	if (c.idx[0] >= node_nritems(c.bh[0]) || hfs_key_cmp(&leaf_item(c.bh[0], c.idx[0])->key, key)) {
+		ret = -ENOENT;
+		goto out;
+	}
+	leaf_delete(c.bh[0], c.idx[0]);
+	if (node_nritems(c.bh[0]) == 0 && c.nlevels > 1) {
+		ret = remove_empty(&c, 0);
+	} else {
+		hfs_seal(c.bh[0]);
+		if (c.idx[0] == 0)
+			update_first_keys(&c, 0);
+	}
+out:
+	hfs_cursor_release(&c);
+	if (!ret)
+		collapse_root(sb);
+	return ret;
+}
+
+int hfs_item_update(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)
+{
+	struct hfs_cursor c;
+	int ret;
+
+	hfs_cursor_init(&c, sb);
+	ret = cow_seek(&c, key, 0);
+	if (ret)
+		return ret;
+	if (c.idx[0] < node_nritems(c.bh[0]) && !hfs_key_cmp(&leaf_item(c.bh[0], c.idx[0])->key, key)) {
+		struct hfs_leaf_item *it = leaf_item(c.bh[0], c.idx[0]);
+
+		if (le32_to_cpu(it->data_size) == len) {
+			memcpy(c.bh[0]->b_data + le32_to_cpu(it->data_off), data, len);
+			hfs_seal(c.bh[0]);
+			hfs_cursor_release(&c);
+			return 0;
+		}
+		hfs_cursor_release(&c);
+		ret = hfs_item_delete(sb, key);
+		if (ret)
+			return ret;
+		return hfs_item_insert(sb, key, data, len);
+	}
+	hfs_cursor_release(&c);
+	return -ENOENT;
+}
+
+int hfs_item_replace(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)
+{
+	int ret = hfs_item_update(sb, key, data, len);
+
+	if (ret == -ENOENT)
+		return hfs_item_insert(sb, key, data, len);
+	return ret;
 }

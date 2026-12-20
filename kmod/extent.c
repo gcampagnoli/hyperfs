@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-2.0
+/* HyperFS: mappa offset logico -> blocchi fisici (estensioni PLAIN + checksum per blocco). */
+#include <linux/slab.h>
+#include "hyperfs.h"
+
+struct ext {
+	u64 lblk, nblk, phys;
+	u32 *cs;			/* nblk checksum */
+};
+
+static int put_ext(struct super_block *sb, u64 ino, const struct ext *e)
+{
+	struct hfs_file_extent fe = { .kind = HFS_EXT_PLAIN };
+	struct hfs_key k = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, e->lblk << HFS_BLOCK_SHIFT);
+	int ret;
+
+	fe.len = cpu_to_le64(e->nblk << HFS_BLOCK_SHIFT);
+	fe.phys_block = cpu_to_le64(e->phys);
+	fe.nblocks = cpu_to_le64(e->nblk);
+	ret = hfs_item_replace(sb, &k, &fe, sizeof(fe));
+	if (ret)
+		return ret;
+	k = hfs_mkkey(ino, HFS_CSUM_ITEM, e->lblk << HFS_BLOCK_SHIFT);
+	return hfs_item_replace(sb, &k, e->cs, e->nblk * 4);
+}
+
+static int del_ext(struct super_block *sb, u64 ino, u64 lblk)
+{
+	struct hfs_key k = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, lblk << HFS_BLOCK_SHIFT);
+	int ret = hfs_item_delete(sb, &k);
+
+	if (ret)
+		return ret;
+	k = hfs_mkkey(ino, HFS_CSUM_ITEM, lblk << HFS_BLOCK_SHIFT);
+	ret = hfs_item_delete(sb, &k);
+	return ret == -ENOENT ? 0 : ret;	/* le estensioni inline non hanno CSUM */
+}
+
+/* Ultima estensione con inizio <= off (byte). 0 trovata (PLAIN o INLINE in *inl), -ENOENT altrimenti. */
+static int get_ext_le(struct super_block *sb, u64 ino, u64 off, struct ext *e, bool *inl)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, off), ck;
+	const struct hfs_file_extent *fe;
+	const void *data;
+	u32 len, clen;
+	int ret;
+
+	*inl = false;
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_le(&c, &want);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+	if (ret)
+		goto out;
+	if (le64_to_cpu(key.objectid) != ino || key.type != HFS_FILE_EXTENT_ITEM || len < sizeof(*fe)) {
+		ret = -ENOENT;
+		goto out;
+	}
+	fe = data;
+	if (fe->kind == HFS_EXT_INLINE) {
+		*inl = true;
+		e->lblk = le64_to_cpu(key.offset) >> HFS_BLOCK_SHIFT;
+		e->nblk = 0;
+		goto out;
+	}
+	if (fe->kind != HFS_EXT_PLAIN || le64_to_cpu(fe->nblocks) == 0 ||
+	    le64_to_cpu(fe->nblocks) > HFS_MAX_EXTENT_BLOCKS) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	e->lblk = le64_to_cpu(key.offset) >> HFS_BLOCK_SHIFT;
+	e->nblk = le64_to_cpu(fe->nblocks);
+	e->phys = le64_to_cpu(fe->phys_block);
+	ck = hfs_mkkey(ino, HFS_CSUM_ITEM, le64_to_cpu(key.offset));
+	hfs_cursor_release(&c);
+	ret = hfs_item_get(sb, &ck, e->cs, HFS_MAX_EXTENT_BLOCKS * 4, &clen);
+	if (!ret && clen != e->nblk * 4)
+		ret = -EUCLEAN;
+	return ret == -ENOENT ? -EUCLEAN : ret;
+out:
+	hfs_cursor_release(&c);
+	return ret;
+}
+
+/*
+ * Mappa il blocco logico lblk sul blocco fisico phys (appena allocato, con checksum crc).
+ * Il blocco fisico precedente, se c'era, viene liberato (copy-on-write dei dati).
+ */
+int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 crc)
+{
+	u64 ino = inode->i_ino;
+	struct ext e, n;
+	u32 *buf;
+	bool inl;
+	int ret;
+
+	buf = kmalloc_array(2, HFS_MAX_EXTENT_BLOCKS * sizeof(u32), GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	e.cs = buf;
+	n.cs = buf + HFS_MAX_EXTENT_BLOCKS;
+
+	ret = get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl);
+	if (ret && ret != -ENOENT)
+		goto out;
+	if (!ret && inl) {
+		ret = -EUCLEAN;		/* un file inline non ha blocchi */
+		goto out;
+	}
+	if (!ret && lblk < e.lblk + e.nblk) {
+		/* sovrascrittura di un blocco mappato: spezza l'estensione */
+		u64 old = e.phys + (lblk - e.lblk);
+		u64 i = lblk - e.lblk;			/* blocchi a sinistra */
+		u64 r = e.nblk - i - 1;			/* blocchi a destra */
+		struct ext l = e, m, rt;
+
+		ret = del_ext(sb, ino, e.lblk);
+		if (ret)
+			goto out;
+		m = (struct ext){ .lblk = lblk, .nblk = 1, .phys = phys, .cs = &crc };
+		if (i) {
+			l.nblk = i;
+			ret = put_ext(sb, ino, &l);
+			if (ret)
+				goto out;
+		}
+		ret = put_ext(sb, ino, &m);
+		if (ret)
+			goto out;
+		if (r) {
+			rt = (struct ext){ .lblk = lblk + 1, .nblk = r, .phys = e.phys + i + 1, .cs = e.cs + i + 1 };
+			ret = put_ext(sb, ino, &rt);
+			if (ret)
+				goto out;
+		}
+		hfs_free_block(sb, old);
+		goto out;
+	}
+	if (!ret && e.lblk + e.nblk == lblk && e.phys + e.nblk == phys && e.nblk < HFS_MAX_EXTENT_BLOCKS) {
+		e.cs[e.nblk] = crc;			/* prolunga l'estensione */
+		e.nblk++;
+		ret = put_ext(sb, ino, &e);
+	} else {
+		n = (struct ext){ .lblk = lblk, .nblk = 1, .phys = phys, .cs = &crc };
+		ret = put_ext(sb, ino, &n);
+	}
+	if (!ret)
+		inode->i_blocks += HFS_BLOCK_SIZE >> 9;
+out:
+	kfree(buf);
+	return ret;
+}
+
+/* Elimina i blocchi con indice >= first. Restituisce quanti blocchi ha liberato. */
+int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed)
+{
+	struct ext e;
+	u32 *buf;
+	u64 i;
+	bool inl;
+	int ret = 0;
+
+	*freed = 0;
+	buf = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	e.cs = buf;
+	for (;;) {
+		ret = get_ext_le(sb, ino, U64_MAX & ~(u64)(HFS_BLOCK_SIZE - 1), &e, &inl);
+		if (ret == -ENOENT) {
+			ret = 0;
+			break;
+		}
+		if (ret)
+			break;
+		if (inl) {
+			if (first == 0)
+				ret = del_ext(sb, ino, e.lblk);
+			break;
+		}
+		if (e.lblk + e.nblk <= first)
+			break;
+		if (e.lblk >= first) {
+			for (i = 0; i < e.nblk; i++)
+				hfs_free_block(sb, e.phys + i);
+			*freed += e.nblk;
+			ret = del_ext(sb, ino, e.lblk);
+			if (ret)
+				break;
+			continue;
+		}
+		/* a cavallo: tieni i primi (first - e.lblk) blocchi */
+		{
+			u64 keep = first - e.lblk;
+
+			for (i = keep; i < e.nblk; i++)
+				hfs_free_block(sb, e.phys + i);
+			*freed += e.nblk - keep;
+			e.nblk = keep;
+			ret = put_ext(sb, ino, &e);
+		}
+		break;
+	}
+	kfree(buf);
+	return ret;
+}

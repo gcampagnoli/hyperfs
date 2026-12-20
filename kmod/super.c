@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* HyperFS: montaggio, superblocco, inode (sola lettura, fase F2). */
+/* HyperFS: modulo, montaggio e superblocco (F3: lettura e scrittura). */
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -8,11 +8,11 @@
 #include <linux/seq_file.h>
 #include <linux/uuid.h>
 #include <linux/blkdev.h>
+#include <linux/vmalloc.h>
 #include "hyperfs.h"
 
 static struct kmem_cache *hfs_inode_cachep;
 
-/* ------------------------------------------------------------------ inode */
 static struct inode *hfs_alloc_inode(struct super_block *sb)
 {
 	struct hfs_inode_info *hi = alloc_inode_sb(sb, hfs_inode_cachep, GFP_KERNEL);
@@ -20,6 +20,7 @@ static struct inode *hfs_alloc_inode(struct super_block *sb)
 	if (!hi)
 		return NULL;
 	hi->leaf_type = HFS_LEAF_PLAIN;
+	hi->gen = 0;
 	return &hi->vfs_inode;
 }
 
@@ -37,142 +38,6 @@ static void init_once(void *p)
 	inode_init_once(&hi->vfs_inode);
 }
 
-static void set_times(struct inode *inode, const struct hfs_inode_item *d)
-{
-	u32 rem;
-	u64 s;
-
-	s = div_u64_rem(le64_to_cpu(d->atime_ns), NSEC_PER_SEC, &rem);
-	inode_set_atime(inode, s, rem);
-	s = div_u64_rem(le64_to_cpu(d->mtime_ns), NSEC_PER_SEC, &rem);
-	inode_set_mtime(inode, s, rem);
-	s = div_u64_rem(le64_to_cpu(d->ctime_ns), NSEC_PER_SEC, &rem);
-	inode_set_ctime(inode, s, rem);
-}
-
-/* Linux dev_t "grande" come lo restituisce stat(): major/minor a 12/20 bit. */
-static dev_t decode_rdev(u64 r)
-{
-	u32 major = ((r >> 8) & 0xfff) | ((r >> 32) & ~0xfffU);
-	u32 minor = (r & 0xff) | ((r >> 12) & ~0xffU);
-
-	return MKDEV(major, minor);
-}
-
-static int hfs_read_symlink(struct inode *inode)
-{
-	struct hfs_cursor c;
-	struct hfs_key key, want = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
-	const struct hfs_file_extent *fe;
-	const void *data;
-	u32 len;
-	char *target;
-	int ret;
-
-	hfs_cursor_init(&c, inode->i_sb);
-	ret = hfs_cursor_seek_ge(&c, &want);
-	if (!ret)
-		ret = hfs_cursor_item(&c, &key, &data, &len);
-	if (ret == -ENOENT || (!ret && hfs_key_cmp(&key, &want)))
-		ret = -EUCLEAN;
-	if (ret)
-		goto out;
-	fe = data;
-	if (len < sizeof(*fe) || fe->kind != HFS_EXT_INLINE || len != sizeof(*fe) + le64_to_cpu(fe->len) ||
-	    le64_to_cpu(fe->len) != inode->i_size || inode->i_size == 0 || inode->i_size >= PATH_MAX) {
-		ret = -EUCLEAN;
-		goto out;
-	}
-	target = kmalloc(inode->i_size + 1, GFP_KERNEL);
-	if (!target) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	memcpy(target, (const char *)data + sizeof(*fe), inode->i_size);
-	target[inode->i_size] = 0;
-	inode->i_link = target;
-out:
-	hfs_cursor_release(&c);
-	return ret;
-}
-
-static int hfs_fill_inode(struct inode *inode)
-{
-	struct hfs_cursor c;
-	struct hfs_key key, want = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
-	struct hfs_inode_item d;
-	const void *data;
-	u32 len, mode;
-	int ret;
-
-	hfs_cursor_init(&c, inode->i_sb);
-	ret = hfs_cursor_seek_ge(&c, &want);
-	if (!ret)
-		ret = hfs_cursor_item(&c, &key, &data, &len);
-	if (ret == -ENOENT || (!ret && (hfs_key_cmp(&key, &want) || len != sizeof(d))))
-		ret = -ESTALE;
-	if (ret) {
-		hfs_cursor_release(&c);
-		return ret;
-	}
-	memcpy(&d, data, sizeof(d));
-	hfs_cursor_release(&c);
-
-	mode = le32_to_cpu(d.mode);
-	inode->i_mode = mode;
-	i_uid_write(inode, le32_to_cpu(d.uid));
-	i_gid_write(inode, le32_to_cpu(d.gid));
-	set_nlink(inode, le32_to_cpu(d.nlink));
-	i_size_write(inode, le64_to_cpu(d.size));
-	inode->i_blocks = le64_to_cpu(d.nbytes) >> 9;
-	HFS_I(inode)->leaf_type = d.leaf_type;
-	set_times(inode, &d);
-
-	switch (mode & S_IFMT) {
-	case S_IFREG:
-		inode->i_op = &hfs_file_iops;
-		inode->i_fop = &hfs_file_fops;
-		inode->i_mapping->a_ops = &hfs_aops;
-		break;
-	case S_IFDIR:
-		inode->i_op = &hfs_dir_iops;
-		inode->i_fop = &hfs_dir_fops;
-		break;
-	case S_IFLNK:
-		ret = hfs_read_symlink(inode);
-		if (ret)
-			return ret;
-		inode->i_op = &simple_symlink_inode_operations;
-		inode->i_mapping->a_ops = &hfs_aops;
-		break;
-	case S_IFCHR: case S_IFBLK: case S_IFIFO: case S_IFSOCK:
-		init_special_inode(inode, mode, decode_rdev(le64_to_cpu(d.rdev)));
-		break;
-	default:
-		return -EUCLEAN;
-	}
-	return 0;
-}
-
-struct inode *hfs_iget(struct super_block *sb, u64 ino)
-{
-	struct inode *inode = iget_locked(sb, ino);
-	int ret;
-
-	if (!inode)
-		return ERR_PTR(-ENOMEM);
-	if (!(inode->i_state & I_NEW))
-		return inode;
-	ret = hfs_fill_inode(inode);
-	if (ret) {
-		iget_failed(inode);
-		return ERR_PTR(ret);
-	}
-	unlock_new_inode(inode);
-	return inode;
-}
-
-/* ------------------------------------------------------------------ super */
 static int hfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct super_block *sb = dentry->d_sb;
@@ -182,7 +47,8 @@ static int hfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_type = HFS_MAGIC;
 	buf->f_bsize = HFS_BLOCK_SIZE;
 	buf->f_blocks = sbi->total_blocks;
-	buf->f_bfree = buf->f_bavail = sbi->total_blocks - sbi->used_blocks;
+	buf->f_bfree = sbi->free_blocks;
+	buf->f_bavail = sbi->free_blocks > HFS_RESERVE_BLOCKS ? sbi->free_blocks - HFS_RESERVE_BLOCKS : 0;
 	buf->f_files = sbi->next_ino - 1;
 	buf->f_ffree = 0;
 	buf->f_namelen = HFS_MAX_NAME;
@@ -190,16 +56,34 @@ static int hfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	return 0;
 }
 
+static int hfs_sync_fs(struct super_block *sb, int wait)
+{
+	if (sb_rdonly(sb) || !wait)
+		return 0;
+	return hfs_commit(sb);
+}
+
 static void hfs_put_super(struct super_block *sb)
 {
-	kfree(sb->s_fs_info);
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+
+	if (!sbi)
+		return;
+	cancel_delayed_work_sync(&sbi->commit_work);
+	kvfree(sbi->used_map);
+	kvfree(sbi->pending_map);
+	kfree(sbi->orphans);
+	kfree(sbi);
 	sb->s_fs_info = NULL;
 }
 
 static const struct super_operations hfs_sops = {
 	.alloc_inode	= hfs_alloc_inode,
 	.free_inode	= hfs_free_inode,
+	.evict_inode	= hfs_evict_inode,
+	.write_inode	= hfs_write_inode,
 	.statfs		= hfs_statfs,
+	.sync_fs	= hfs_sync_fs,
 	.put_super	= hfs_put_super,
 };
 
@@ -235,18 +119,25 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct hfs_sb_info *sbi;
 	struct inode *root;
 	u64 dev_blocks;
+	int ret;
 
 	sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
 	if (!sbi)
 		return -ENOMEM;
+	sbi->sb = sb;
+	init_rwsem(&sbi->tree_lock);
+	init_waitqueue_head(&sbi->bio_wq);
+	atomic_set(&sbi->inflight, 0);
+	atomic_set(&sbi->io_error, 0);
+	INIT_DELAYED_WORK(&sbi->commit_work, hfs_commit_work);
 	sb->s_fs_info = sbi;
-	sb->s_flags |= SB_RDONLY | SB_NODIRATIME;	/* F2: solo lettura */
+	sb->s_flags |= SB_NODIRATIME;
 	sb->s_magic = HFS_MAGIC;
 	sb->s_op = &hfs_sops;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_time_min = 0;
-	sb->s_time_max = U32_MAX * 4ULL;	/* abbastanza per i tempi realistici */
+	sb->s_time_max = U32_MAX * 4ULL;
 
 	if (!sb_set_blocksize(sb, HFS_BLOCK_SIZE)) {
 		errorf(fc, "hyperfs: impossibile usare blocchi da 4 KiB");
@@ -260,20 +151,33 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		errorf(fc, "hyperfs: feature incompatibili non supportate");
 		return -EINVAL;
 	}
+	if (!sb_rdonly(sb) && (le32_to_cpu(disk.feat_ro_compat) & ~HFS_ROCOMPAT_SUPP)) {
+		errorf(fc, "hyperfs: feature ro_compat sconosciute: montare in sola lettura");
+		return -EINVAL;
+	}
+	sbi->disk = disk;
 	sbi->total_blocks = le64_to_cpu(disk.total_blocks);
-	sbi->used_blocks = le64_to_cpu(disk.used_blocks);
 	sbi->root_blocknr = le64_to_cpu(disk.root_blocknr);
 	sbi->gen = le64_to_cpu(disk.gen);
+	sbi->cur_gen = sbi->gen + 1;
 	sbi->next_ino = le64_to_cpu(disk.next_ino);
 	dev_blocks = bdev_nr_bytes(sb->s_bdev) >> HFS_BLOCK_SHIFT;
-	if (sbi->total_blocks > dev_blocks || sbi->used_blocks > sbi->total_blocks ||
+	if (sbi->total_blocks > dev_blocks || le64_to_cpu(disk.used_blocks) > sbi->total_blocks ||
 	    sbi->total_blocks < HFS_FIRST_DATA_BLOCK) {
 		errorf(fc, "hyperfs: il volume dichiara %llu blocchi, il dispositivo ne ha %llu",
 		       sbi->total_blocks, dev_blocks);
 		return -EINVAL;
 	}
+	sbi->free_blocks = sbi->total_blocks - le64_to_cpu(disk.used_blocks);
 	super_set_uuid(sb, disk.uuid, 16);
 
+	if (!sb_rdonly(sb)) {
+		ret = hfs_prepare_rw(sb);
+		if (ret) {
+			errorf(fc, "hyperfs: impossibile preparare la scrittura (%d)", ret);
+			return ret;
+		}
+	}
 	root = hfs_iget(sb, HFS_ROOT_INO);
 	if (IS_ERR(root))
 		return PTR_ERR(root);
@@ -284,6 +188,11 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
 		return -ENOMEM;
+	if (sbi->rw_ready) {
+		ret = hfs_recover_orphans(sb);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
@@ -294,9 +203,27 @@ static int hfs_get_tree(struct fs_context *fc)
 
 static int hfs_reconfigure(struct fs_context *fc)
 {
-	sync_filesystem(fc->root->d_sb);
-	if (!(fc->sb_flags & SB_RDONLY))
-		return -EROFS;	/* F2: solo lettura */
+	struct super_block *sb = fc->root->d_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	int ret;
+
+	sync_filesystem(sb);
+	if (!(fc->sb_flags & SB_RDONLY) && sb_rdonly(sb)) {
+		if (sbi->aborted)
+			return -EROFS;
+		if (le32_to_cpu(sbi->disk.feat_ro_compat) & ~HFS_ROCOMPAT_SUPP)
+			return -EROFS;
+		ret = hfs_prepare_rw(sb);
+		if (ret)
+			return ret;
+		ret = hfs_recover_orphans(sb);
+		if (ret)
+			return ret;
+	} else if ((fc->sb_flags & SB_RDONLY) && !sb_rdonly(sb)) {
+		ret = hfs_commit(sb);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
@@ -308,8 +235,6 @@ static const struct fs_context_operations hfs_context_ops = {
 static int hfs_init_fs_context(struct fs_context *fc)
 {
 	fc->ops = &hfs_context_ops;
-	if (fc->purpose == FS_CONTEXT_FOR_MOUNT)
-		fc->sb_flags |= SB_RDONLY;	/* apre il dispositivo in sola lettura */
 	return 0;
 }
 
@@ -334,7 +259,7 @@ static int __init hfs_init(void)
 	if (ret)
 		kmem_cache_destroy(hfs_inode_cachep);
 	else
-		pr_info("hyperfs: registrato (formato v%d, sola lettura)\n", HFS_FORMAT_VERSION);
+		pr_info("hyperfs: registrato (formato v%d, lettura/scrittura)\n", HFS_FORMAT_VERSION);
 	return ret;
 }
 
@@ -348,4 +273,4 @@ static void __exit hfs_exit(void)
 module_init(hfs_init);
 module_exit(hfs_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("HyperFS - file system sperimentale (F2, sola lettura)");
+MODULE_DESCRIPTION("HyperFS - file system sperimentale (F3)");

@@ -5,21 +5,46 @@
 #include <linux/fs.h>
 #include <linux/buffer_head.h>
 #include <linux/crc32c.h>
+#include <linux/rwsem.h>
+#include <linux/workqueue.h>
 #include "hyperfs_format.h"
 
 #define HFS_MAGIC		0x48465331	/* "HFS1", s_magic / f_type */
 #define HFS_MAX_LEVEL		8
+/* Blocchi liberi che ogni operazione di metadati richiede (COW dei percorsi + split). */
+#define HFS_RESERVE_BLOCKS	128
+#define HFS_COMMIT_DELAY	(5 * HZ)
 
 struct hfs_sb_info {
+	struct super_block *sb;
+	struct hfs_super_block disk;		/* ultimo superblocco scritto/letto */
 	u64 total_blocks;
-	u64 used_blocks;
 	u64 root_blocknr;
-	u64 gen;
+	u64 gen;				/* generazione committata */
+	u64 cur_gen;				/* generazione della transazione in corso */
 	u64 next_ino;
+
+	struct rw_semaphore tree_lock;		/* scrittura: modifiche e commit; lettura: ricerche */
+	unsigned long *used_map;		/* blocchi in uso (anche quelli in attesa di liberazione) */
+	unsigned long *pending_map;		/* liberati in questa transazione, riusabili dopo il commit */
+	u64 free_blocks;
+	u64 pending_count;
+	u64 alloc_hint;
+	bool rw_ready;				/* mappe costruite, scrittura abilitata */
+	bool txn_dirty;
+	bool aborted;
+	u64 *orphans;
+	u32 nr_orphans, cap_orphans;
+
+	atomic_t inflight;			/* bio di dati in volo */
+	wait_queue_head_t bio_wq;
+	atomic_t io_error;
+	struct delayed_work commit_work;
 };
 
 struct hfs_inode_info {
 	u8 leaf_type;
+	u64 gen;
 	struct inode vfs_inode;
 };
 
@@ -43,27 +68,64 @@ struct hfs_cursor {
 	int nlevels;
 };
 
+/* ---- btree.c: lettura (tree_lock in lettura o scrittura) ---- */
 void hfs_cursor_init(struct hfs_cursor *c, struct super_block *sb);
 void hfs_cursor_release(struct hfs_cursor *c);
-/* Posiziona sul primo elemento con chiave >= key. 0 ok, -ENOENT oltre la fine. */
 int hfs_cursor_seek_ge(struct hfs_cursor *c, const struct hfs_key *key);
-/* Posiziona sull'ultimo elemento con chiave <= key. 0 ok, -ENOENT se non esiste. */
 int hfs_cursor_seek_le(struct hfs_cursor *c, const struct hfs_key *key);
 int hfs_cursor_next(struct hfs_cursor *c);
-/* Chiave e dati dell'elemento corrente. I dati valgono finche' il cursore non si muove. */
 int hfs_cursor_item(struct hfs_cursor *c, struct hfs_key *key, const void **data, u32 *len);
+/* Copia i dati dell'elemento con chiave esatta. -ENOENT se manca, -EOVERFLOW se > bufsz. */
+int hfs_item_get(struct super_block *sb, const struct hfs_key *key, void *buf, u32 bufsz, u32 *len);
+struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_level);
 
-int hfs_get_block(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create);
+/* ---- btree.c: modifica (tree_lock in scrittura) ---- */
+int hfs_item_insert(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len);
+int hfs_item_delete(struct super_block *sb, const struct hfs_key *key);
+/* Inserisce o sostituisce (anche con dimensione diversa). */
+int hfs_item_replace(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len);
+/* Sostituisce solo se esiste: -ENOENT altrimenti. */
+int hfs_item_update(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len);
 
-u64 hfs_name_hash(const char *name, unsigned int len);
+/* ---- balloc.c ---- */
+u64 hfs_alloc_block(struct super_block *sb);		/* 0 = spazio esaurito */
+void hfs_free_block(struct super_block *sb, u64 blocknr);
+int hfs_prepare_rw(struct super_block *sb);
+int hfs_commit(struct super_block *sb);
+void hfs_abort(struct super_block *sb, const char *why, int err);
+int hfs_begin(struct super_block *sb);			/* prende tree_lock in scrittura, verifica stato e spazio */
+void hfs_end(struct super_block *sb);			/* rilascia e programma il commit differito */
+void hfs_commit_work(struct work_struct *w);
+int hfs_recover_orphans(struct super_block *sb);
+
+/* ---- extent.c (tree_lock in scrittura) ---- */
+int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 crc);
+/* Elimina i blocchi con indice logico >= first (e l'eventuale estensione inline). Restituisce i blocchi liberati in *freed. */
+int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed);
+
+/* ---- inode.c ---- */
 struct inode *hfs_iget(struct super_block *sb, u64 ino);
+struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev);
+int hfs_update_inode(struct inode *inode);		/* tree_lock in scrittura */
+void hfs_evict_inode(struct inode *inode);
+int hfs_write_inode(struct inode *inode, struct writeback_control *wbc);
+int hfs_inline_to_plain(struct inode *inode);
+int hfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr);
+int hfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+
+/* ---- namei.c ---- */
+u64 hfs_name_hash(const char *name, unsigned int len);
 int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 		    unsigned int len, u64 *ino);
+
+/* ---- file.c ---- */
+int hfs_get_block(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create);
 
 extern const struct inode_operations hfs_dir_iops;
 extern const struct file_operations hfs_dir_fops;
 extern const struct inode_operations hfs_file_iops;
 extern const struct file_operations hfs_file_fops;
 extern const struct address_space_operations hfs_aops;
+extern const struct inode_operations hfs_symlink_iops;
 
 #endif

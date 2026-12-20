@@ -32,6 +32,7 @@ static_assert(sizeof(hfs_super_block) <= HFS_BLOCK_SIZE);
 
 u32 crc32c(u32 seed, std::span<const u8> data);   // come crc32c() del kernel, senza xor finale
 u64 name_hash(std::string_view name);
+struct Key;
 
 struct Key {
     u64 objectid = 0;
@@ -127,6 +128,9 @@ private:
     u64 next_ino_ = HFS_ROOT_INO + 1;
     u8 uuid_[16]{};
 };
+
+// Voci di un elemento DIR_ENTRY (possono essere piu' di una se i nomi collidono).
+std::vector<Reader::DirEnt> parse_dirents(const Key& k, std::span<const u8> d);
 
 u64 now_ns();
 

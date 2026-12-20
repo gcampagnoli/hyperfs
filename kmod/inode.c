@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: GPL-2.0
+/* HyperFS: inode (lettura, creazione, aggiornamento, eliminazione, setattr/truncate). */
+#include <linux/slab.h>
+#include <linux/pagemap.h>
+#include <linux/writeback.h>
+#include <linux/mpage.h>
+#include "hyperfs.h"
+
+static void set_times(struct inode *inode, const struct hfs_inode_item *d)
+{
+	u32 rem;
+	u64 s;
+
+	s = div_u64_rem(le64_to_cpu(d->atime_ns), NSEC_PER_SEC, &rem);
+	inode_set_atime(inode, s, rem);
+	s = div_u64_rem(le64_to_cpu(d->mtime_ns), NSEC_PER_SEC, &rem);
+	inode_set_mtime(inode, s, rem);
+	s = div_u64_rem(le64_to_cpu(d->ctime_ns), NSEC_PER_SEC, &rem);
+	inode_set_ctime(inode, s, rem);
+}
+
+static __le64 ts_to_le_ns(struct timespec64 ts)
+{
+	if (ts.tv_sec < 0)
+		return 0;
+	return cpu_to_le64((u64)ts.tv_sec * NSEC_PER_SEC + ts.tv_nsec);
+}
+
+/* dev_t "grande" come lo restituisce stat(): major/minor a 12/20 bit. */
+static dev_t decode_rdev(u64 r)
+{
+	u32 major = ((r >> 8) & 0xfff) | ((r >> 32) & ~0xfffU);
+	u32 minor = (r & 0xff) | ((r >> 12) & ~0xffU);
+
+	return MKDEV(major, minor);
+}
+
+static u64 encode_rdev(dev_t d)
+{
+	u64 major = MAJOR(d), minor = MINOR(d);
+
+	return ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~0xffULL) << 12) | ((major & ~0xfffULL) << 32);
+}
+
+static int hfs_read_symlink(struct inode *inode)
+{
+	struct hfs_sb_info *sbi = HFS_SB(inode->i_sb);
+	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
+	struct hfs_file_extent *fe;
+	u8 *buf;
+	char *target;
+	u32 len;
+	int ret;
+
+	if (inode->i_size == 0 || inode->i_size > HFS_MAX_SYMLINK)
+		return -EUCLEAN;
+	buf = kmalloc(sizeof(*fe) + HFS_MAX_SYMLINK, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	down_read(&sbi->tree_lock);
+	ret = hfs_item_get(inode->i_sb, &key, buf, sizeof(*fe) + HFS_MAX_SYMLINK, &len);
+	up_read(&sbi->tree_lock);
+	if (ret) {
+		ret = ret == -ENOENT || ret == -EOVERFLOW ? -EUCLEAN : ret;
+		goto out;
+	}
+	fe = (void *)buf;
+	if (len < sizeof(*fe) || fe->kind != HFS_EXT_INLINE || len != sizeof(*fe) + le64_to_cpu(fe->len) ||
+	    le64_to_cpu(fe->len) != inode->i_size) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	target = kmalloc(inode->i_size + 1, GFP_KERNEL);
+	if (!target) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memcpy(target, buf + sizeof(*fe), inode->i_size);
+	target[inode->i_size] = 0;
+	inode->i_link = target;
+out:
+	kfree(buf);
+	return ret;
+}
+
+static void hfs_set_ops(struct inode *inode)
+{
+	switch (inode->i_mode & S_IFMT) {
+	case S_IFREG:
+		inode->i_op = &hfs_file_iops;
+		inode->i_fop = &hfs_file_fops;
+		inode->i_mapping->a_ops = &hfs_aops;
+		mapping_set_stable_writes(inode->i_mapping);
+		break;
+	case S_IFDIR:
+		inode->i_op = &hfs_dir_iops;
+		inode->i_fop = &hfs_dir_fops;
+		break;
+	case S_IFLNK:
+		inode->i_op = &hfs_symlink_iops;
+		inode->i_mapping->a_ops = &hfs_aops;
+		break;
+	}
+}
+
+static int hfs_fill_inode(struct inode *inode)
+{
+	struct hfs_sb_info *sbi = HFS_SB(inode->i_sb);
+	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
+	struct hfs_inode_item d;
+	u32 len, mode;
+	int ret;
+
+	down_read(&sbi->tree_lock);
+	ret = hfs_item_get(inode->i_sb, &key, &d, sizeof(d), &len);
+	up_read(&sbi->tree_lock);
+	if (ret == -ENOENT || ret == -EOVERFLOW || (!ret && len != sizeof(d)))
+		return -ESTALE;
+	if (ret)
+		return ret;
+
+	mode = le32_to_cpu(d.mode);
+	inode->i_mode = mode;
+	i_uid_write(inode, le32_to_cpu(d.uid));
+	i_gid_write(inode, le32_to_cpu(d.gid));
+	set_nlink(inode, le32_to_cpu(d.nlink));
+	i_size_write(inode, le64_to_cpu(d.size));
+	inode->i_blocks = le64_to_cpu(d.nbytes) >> 9;
+	HFS_I(inode)->leaf_type = d.leaf_type;
+	HFS_I(inode)->gen = le64_to_cpu(d.gen);
+	set_times(inode, &d);
+
+	switch (mode & S_IFMT) {
+	case S_IFREG: case S_IFDIR:
+		hfs_set_ops(inode);
+		break;
+	case S_IFLNK:
+		ret = hfs_read_symlink(inode);
+		if (ret)
+			return ret;
+		hfs_set_ops(inode);
+		break;
+	case S_IFCHR: case S_IFBLK: case S_IFIFO: case S_IFSOCK:
+		init_special_inode(inode, mode, decode_rdev(le64_to_cpu(d.rdev)));
+		break;
+	default:
+		return -EUCLEAN;
+	}
+	return 0;
+}
+
+struct inode *hfs_iget(struct super_block *sb, u64 ino)
+{
+	struct inode *inode = iget_locked(sb, ino);
+	int ret;
+
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	if (!(inode->i_state & I_NEW))
+		return inode;
+	ret = hfs_fill_inode(inode);
+	if (ret) {
+		iget_failed(inode);
+		return ERR_PTR(ret);
+	}
+	unlock_new_inode(inode);
+	return inode;
+}
+
+/* Nuovo inode in memoria (l'elemento nell'albero lo scrive hfs_update_inode). tree_lock in scrittura. */
+struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev)
+{
+	struct super_block *sb = dir->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct inode *inode = new_inode(sb);
+
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
+	inode->i_ino = sbi->next_ino++;
+	inode->i_blocks = 0;
+	simple_inode_init_ts(inode);
+	HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
+	HFS_I(inode)->gen = sbi->cur_gen;
+	set_nlink(inode, 1);
+	hfs_set_ops(inode);
+	if (!S_ISREG(mode) && !S_ISDIR(mode) && !S_ISLNK(mode))
+		init_special_inode(inode, mode, rdev);
+	if (S_ISDIR(mode))
+		set_nlink(inode, 2);
+	return inode;
+}
+
+static void inode_to_item(struct inode *inode, struct hfs_inode_item *d)
+{
+	struct hfs_sb_info *sbi = HFS_SB(inode->i_sb);
+
+	memset(d, 0, sizeof(*d));
+	if (HFS_I(inode)->gen < sbi->cur_gen)
+		HFS_I(inode)->gen = sbi->cur_gen;
+	d->gen = cpu_to_le64(HFS_I(inode)->gen);
+	d->size = cpu_to_le64(i_size_read(inode));
+	d->nbytes = cpu_to_le64((u64)inode->i_blocks << 9);
+	d->atime_ns = ts_to_le_ns(inode_get_atime(inode));
+	d->mtime_ns = ts_to_le_ns(inode_get_mtime(inode));
+	d->ctime_ns = ts_to_le_ns(inode_get_ctime(inode));
+	d->rdev = cpu_to_le64(S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode) ? encode_rdev(inode->i_rdev) : 0);
+	d->nlink = cpu_to_le32(inode->i_nlink);
+	d->mode = cpu_to_le32(inode->i_mode);
+	d->uid = cpu_to_le32(i_uid_read(inode));
+	d->gid = cpu_to_le32(i_gid_read(inode));
+	d->leaf_type = HFS_I(inode)->leaf_type;
+}
+
+/* Scrive (o crea) l'elemento INODE. tree_lock in scrittura. */
+int hfs_update_inode(struct inode *inode)
+{
+	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
+	struct hfs_inode_item d;
+
+	inode_to_item(inode, &d);
+	return hfs_item_replace(inode->i_sb, &key, &d, sizeof(d));
+}
+
+int hfs_write_inode(struct inode *inode, struct writeback_control *wbc)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
+	struct hfs_inode_item d;
+	int ret;
+
+	if (sb_rdonly(sb))
+		return 0;
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret == -EROFS ? 0 : ret;
+	inode_to_item(inode, &d);
+	ret = hfs_item_update(sb, &key, &d, sizeof(d));	/* se l'elemento non c'e' piu' l'inode e' stato cancellato */
+	if (ret == -ENOENT)
+		ret = 0;
+	else if (ret)
+		hfs_abort(sb, "aggiornamento inode", ret);
+	hfs_end(sb);
+	return ret;
+}
+
+void hfs_evict_inode(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+
+	truncate_inode_pages_final(&inode->i_data);
+	if (!inode->i_nlink && !sb_rdonly(sb) && HFS_SB(sb)->rw_ready) {
+		struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
+		u64 freed;
+
+		if (!hfs_begin(sb)) {
+			int ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
+
+			if (!ret)
+				ret = hfs_item_delete(sb, &key);
+			if (ret && ret != -ENOENT)
+				hfs_abort(sb, "eliminazione inode", ret);
+			hfs_end(sb);
+		}
+	}
+	clear_inode(inode);
+}
+
+/* ------------------------------------------------------------------ truncate / setattr */
+
+/* Converte un file INLINE in PLAIN: la pagina 0 resta sporca e verra' scritta in un blocco. */
+static int hfs_convert_inline(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
+	struct folio *folio;
+	int ret;
+
+	if (HFS_I(inode)->leaf_type != HFS_LEAF_INLINE || !S_ISREG(inode->i_mode))
+		return 0;
+	folio = read_mapping_folio(inode->i_mapping, 0, NULL);
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	folio_lock(folio);
+	if (!folio_test_uptodate(folio)) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
+		ret = hfs_item_delete(sb, &key);
+		if (!ret) {
+			HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
+			ret = hfs_update_inode(inode);
+		}
+		if (ret)
+			hfs_abort(sb, "conversione inline", ret);
+	}
+	hfs_end(sb);
+	if (!ret)
+		folio_mark_dirty(folio);
+out:
+	folio_unlock(folio);
+	folio_put(folio);
+	return ret;
+}
+
+int hfs_inline_to_plain(struct inode *inode) { return hfs_convert_inline(inode); }
+
+/* Azzera la coda dell'ultima pagina oltre newsize (anche su disco, tramite page cache). */
+static int hfs_zero_tail(struct inode *inode, loff_t newsize)
+{
+	unsigned int off = newsize & (HFS_BLOCK_SIZE - 1);
+	struct folio *folio;
+
+	if (!off || newsize >= i_size_read(inode))
+		return 0;
+	folio = read_mapping_folio(inode->i_mapping, newsize >> HFS_BLOCK_SHIFT, NULL);
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	folio_lock(folio);
+	folio_zero_segment(folio, off, HFS_BLOCK_SIZE);
+	folio_mark_dirty(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+	return 0;
+}
+
+static int hfs_do_truncate(struct inode *inode, loff_t newsize)
+{
+	struct super_block *sb = inode->i_sb;
+	loff_t old = i_size_read(inode);
+	u64 freed;
+	int ret;
+
+	if (S_ISREG(inode->i_mode) && HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
+		if (newsize == 0) {
+			ret = hfs_begin(sb);
+			if (ret)
+				return ret;
+			ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
+			if (!ret) {
+				HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
+				i_size_write(inode, 0);
+				ret = hfs_update_inode(inode);
+			}
+			if (ret)
+				hfs_abort(sb, "truncate inline", ret);
+			hfs_end(sb);
+			if (!ret)
+				truncate_pagecache(inode, 0);
+			return ret;
+		}
+		ret = hfs_convert_inline(inode);
+		if (ret)
+			return ret;
+	}
+	if (newsize < old) {
+		ret = hfs_zero_tail(inode, newsize);
+		if (ret)
+			return ret;
+	}
+	truncate_setsize(inode, newsize);
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	ret = 0;
+	if (newsize < old) {
+		ret = hfs_truncate_extents(sb, inode->i_ino, DIV_ROUND_UP_ULL(newsize, HFS_BLOCK_SIZE), &freed);
+		if (!ret)
+			inode->i_blocks -= freed * (HFS_BLOCK_SIZE >> 9);
+	}
+	if (!ret)
+		ret = hfs_update_inode(inode);
+	if (ret)
+		hfs_abort(sb, "truncate", ret);
+	hfs_end(sb);
+	return ret;
+}
+
+int hfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr)
+{
+	struct inode *inode = d_inode(dentry);
+	struct super_block *sb = inode->i_sb;
+	int ret;
+
+	ret = setattr_prepare(idmap, dentry, attr);
+	if (ret)
+		return ret;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	if ((attr->ia_valid & ATTR_SIZE) && attr->ia_size != i_size_read(inode)) {
+		if (!S_ISREG(inode->i_mode))
+			return -EINVAL;
+		ret = hfs_do_truncate(inode, attr->ia_size);
+		if (ret)
+			return ret;
+	}
+	setattr_copy(idmap, inode, attr);
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	ret = hfs_update_inode(inode);
+	if (ret)
+		hfs_abort(sb, "setattr", ret);
+	hfs_end(sb);
+	return ret;
+}
+
+int hfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	struct inode *inode = file->f_mapping->host;
+	int ret;
+
+	ret = file_write_and_wait_range(file, start, end);
+	if (ret)
+		return ret;
+	ret = sync_inode_metadata(inode, 1);
+	if (ret)
+		return ret;
+	return hfs_commit(inode->i_sb);
+}

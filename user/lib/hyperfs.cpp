@@ -195,30 +195,35 @@ std::optional<hfs_inode_item> Reader::inode(u64 ino) const {
     return in;
 }
 
-static Reader::DirEnt parse_dirent(const Key& k, std::span<const u8> d) {
-    if (d.size() < sizeof(hfs_dir_entry)) throw Error("voce di directory troncata");
-    hfs_dir_entry de; std::memcpy(&de, d.data(), sizeof de);
-    if (sizeof de + de.name_len != d.size()) throw Error("voce di directory: lunghezza nome errata");
-    return {de.ino, de.ftype, std::string(reinterpret_cast<const char*>(d.data() + sizeof de), de.name_len), k.offset};
+std::vector<Reader::DirEnt> parse_dirents(const Key& k, std::span<const u8> d) {
+    std::vector<Reader::DirEnt> out;
+    size_t pos = 0;
+    while (pos < d.size()) {
+        if (d.size() - pos < sizeof(hfs_dir_entry)) throw Error("voce di directory troncata");
+        hfs_dir_entry de; std::memcpy(&de, d.data() + pos, sizeof de);
+        if (de.name_len == 0 || pos + sizeof de + de.name_len > d.size()) throw Error("voce di directory: lunghezza nome errata");
+        out.push_back({de.ino, de.ftype, std::string(reinterpret_cast<const char*>(d.data() + pos + sizeof de), de.name_len), k.offset});
+        pos += sizeof de + de.name_len;
+    }
+    if (out.empty()) throw Error("elemento di directory vuoto");
+    return out;
 }
 
 std::vector<Reader::DirEnt> Reader::readdir(u64 dir) const {
     std::vector<DirEnt> out;
     scan_range(dir, HFS_DIR_ENTRY_ITEM, 0, [&](const Key& k, std::span<const u8> d) {
-        out.push_back(parse_dirent(k, d)); return true;
+        for (auto& e : parse_dirents(k, d)) out.push_back(std::move(e));
+        return true;
     });
     return out;
 }
 
 std::optional<Reader::DirEnt> Reader::lookup(u64 dir, std::string_view name) const {
-    u64 off = name_hash(name);
-    for (;;) {   // sondaggio lineare: le collisioni occupano offset consecutivi
-        auto d = get(Key{dir, HFS_DIR_ENTRY_ITEM, off});
-        if (!d) return std::nullopt;
-        auto e = parse_dirent(Key{dir, HFS_DIR_ENTRY_ITEM, off}, *d);
-        if (e.name == name) return e;
-        off++;
-    }
+    Key k{dir, HFS_DIR_ENTRY_ITEM, name_hash(name)};
+    auto d = get(k);
+    if (!d) return std::nullopt;
+    for (auto& e : parse_dirents(k, *d)) if (e.name == name) return e;
+    return std::nullopt;
 }
 
 Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
@@ -226,13 +231,14 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
     scan_range(ino, HFS_FILE_EXTENT_ITEM, 0, [&](const Key& k, std::span<const u8> d) {
         if (d.size() < sizeof(hfs_file_extent)) throw Error("estensione troncata");
         hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
-        if (k.offset + fe.len > in.size) throw Error("estensione oltre la fine del file");
         if (fe.kind == HFS_EXT_INLINE) {
+            if (k.offset + fe.len > in.size) throw Error("estensione oltre la fine del file");
             if (d.size() != sizeof fe + fe.len) throw Error("estensione inline: lunghezza errata");
             std::memcpy(out.data() + k.offset, d.data() + sizeof fe, fe.len);
         } else if (fe.kind == HFS_EXT_PLAIN) {
-            if (fe.phys_block + fe.nblocks > sb_.total_blocks || fe.nblocks * HFS_BLOCK_SIZE < fe.len)
-                throw Error("estensione PLAIN fuori dal volume");
+            if (fe.phys_block + fe.nblocks > sb_.total_blocks || fe.nblocks * HFS_BLOCK_SIZE != fe.len ||
+                k.offset >= in.size)
+                throw Error("estensione PLAIN incoerente");
             std::optional<Bytes> cs;
             if (verify) {
                 cs = get(Key{ino, HFS_CSUM_ITEM, k.offset});
@@ -247,8 +253,9 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                         throw Error("checksum dati errato: ino " + std::to_string(ino) + " blocco " +
                                     std::to_string(fe.phys_block + i));
                 }
-                u64 lo = i * HFS_BLOCK_SIZE, n = std::min<u64>(HFS_BLOCK_SIZE, fe.len - std::min(fe.len, lo));
-                if (n) std::memcpy(out.data() + k.offset + lo, blk.data(), n);
+                u64 pos = k.offset + i * HFS_BLOCK_SIZE;
+                if (pos >= in.size) break;
+                std::memcpy(out.data() + pos, blk.data(), std::min<u64>(HFS_BLOCK_SIZE, in.size - pos));
             }
         } else throw Error("tipo di estensione sconosciuto");
         return true;
@@ -282,9 +289,11 @@ void Builder::add_dirent(u64 dir, std::string_view name, u64 ino, u8 ftype) {
     Bytes d(sizeof de + name.size());
     std::memcpy(d.data(), &de, sizeof de);
     std::memcpy(d.data() + sizeof de, name.data(), name.size());
-    u64 off = name_hash(name);
-    while (items_.count(Key{dir, HFS_DIR_ENTRY_ITEM, off})) off++;   // sondaggio lineare
-    put(Key{dir, HFS_DIR_ENTRY_ITEM, off}, std::move(d));
+    Key k{dir, HFS_DIR_ENTRY_ITEM, name_hash(name)};
+    auto it = items_.find(k);
+    if (it == items_.end()) { items_.emplace(k, std::move(d)); return; }
+    if (it->second.size() + d.size() > HFS_MAX_ITEM_DATA) throw Error("troppe collisioni di hash in " + std::string(name));
+    it->second.insert(it->second.end(), d.begin(), d.end());   // collisione: voce impacchettata
 }
 
 void Builder::put_inline(u64 ino, std::span<const u8> data) {
@@ -316,7 +325,7 @@ u64 Builder::write_file_data(u64 ino, u64 size, const std::function<size_t(u8*, 
         }
         u64 phys = alloc_blocks(nblk);
         img_.write_bytes(phys * HFS_BLOCK_SIZE, buf.data(), nblk * HFS_BLOCK_SIZE);
-        hfs_file_extent fe{}; fe.kind = HFS_EXT_PLAIN; fe.len = got; fe.phys_block = phys; fe.nblocks = nblk;
+        hfs_file_extent fe{}; fe.kind = HFS_EXT_PLAIN; fe.len = nblk * HFS_BLOCK_SIZE; fe.phys_block = phys; fe.nblocks = nblk;
         Bytes d(sizeof fe); std::memcpy(d.data(), &fe, sizeof fe);
         put(Key{ino, HFS_FILE_EXTENT_ITEM, done}, std::move(d));
         put(Key{ino, HFS_CSUM_ITEM, done}, std::move(cs));

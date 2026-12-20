@@ -1,1 +1,1 @@
-savedcmd_hyperfs.mod := printf '%s\n'   super.o btree.o namei.o file.o | awk '!x[$$0]++ { print("./"$$0) }' > hyperfs.mod
+savedcmd_hyperfs.mod := printf '%s\n'   super.o inode.o btree.o balloc.o extent.o namei.o file.o | awk '!x[$$0]++ { print("./"$$0) }' > hyperfs.mod

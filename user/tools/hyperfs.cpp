@@ -125,7 +125,7 @@ struct Importer {
             std::string t(4096, '\0');
             ssize_t n = readlink(p.c_str(), t.data(), t.size());
             if (n < 0) throw Error("readlink " + p);
-            if (size_t(n) > 3000) throw Error("symlink troppo lungo (v0): " + p);
+            if (size_t(n) > HFS_MAX_SYMLINK) throw Error("symlink troppo lungo (v0, max 1024): " + p);
             b.put_inline(ino, {reinterpret_cast<const u8*>(t.data()), size_t(n)});
             in.size = u64(n); in.leaf_type = HFS_LEAF_INLINE;
         } else if (S_ISREG(st.st_mode)) {
@@ -264,7 +264,7 @@ struct Fsck {
     void warn(const std::string& m) { warnings++; fprintf(stderr, "avviso: %s\n", m.c_str()); }
 
     void claim(u64 b, u8 kind, const std::string& who) {
-        if (b < HFS_FIRST_DATA_BLOCK || b >= r.sb().used_blocks) { err(who + ": blocco " + std::to_string(b) + " fuori dall'area usata"); return; }
+        if (b < HFS_FIRST_DATA_BLOCK || b >= r.sb().total_blocks) { err(who + ": blocco " + std::to_string(b) + " fuori dal volume"); return; }
         if (!blockuse.emplace(b, kind).second) err(who + ": blocco " + std::to_string(b) + " usato due volte");
     }
 
@@ -326,8 +326,14 @@ struct Fsck {
                 if (d.size() != sizeof(hfs_inode_item)) { err("inode " + std::to_string(k.objectid) + ": elemento di dimensione errata"); break; }
                 hfs_inode_item in; std::memcpy(&in, d.data(), sizeof in); inodes[k.objectid] = in; break;
             case HFS_DIR_ENTRY_ITEM:
-                try { auto e = parse_dirent(k, d); dents.push_back({k.objectid, e.ino, e.ftype}); }
-                catch (Error& e) { err(e.what()); }
+                try {
+                    auto es = parse_dirents(k, d);
+                    if (d.size() > HFS_MAX_ITEM_DATA) err("elemento di directory troppo grande");
+                    for (auto& e : es) {
+                        if (name_hash(e.name) != k.offset) err("hash del nome diverso dalla chiave: " + e.name);
+                        dents.push_back({k.objectid, e.ino, e.ftype});
+                    }
+                } catch (Error& e) { err(e.what()); }
                 break;
             case HFS_FILE_EXTENT_ITEM:
                 if (d.size() < sizeof(hfs_file_extent)) { err("estensione troncata"); break; }
@@ -354,8 +360,12 @@ struct Fsck {
         for (auto& [ino, in] : inodes) {
             std::string w = "inode " + std::to_string(ino);
             bool dir = (in.mode & S_IFMT) == S_IFDIR;
-            if (ino != HFS_ROOT_INO && !refs.count(ino)) err(w + ": orfano");
+            if (ino != HFS_ROOT_INO && !refs.count(ino)) {
+                if (in.nlink == 0) { warn(w + ": inode con nlink 0 non ancora eliminato (il kernel lo recupera al montaggio)"); }
+                else err(w + ": orfano");
+            }
             u64 want = dir ? 2 + subdirs[ino] : refs[ino];
+            if (!refs.count(ino) && ino != HFS_ROOT_INO && in.nlink == 0) want = 0;
             if (ino == HFS_ROOT_INO && !dir) want = 0;
             if (in.nlink != want) err(w + ": nlink " + std::to_string(in.nlink) + " invece di " + std::to_string(want));
             if (dir) {
@@ -368,9 +378,10 @@ struct Fsck {
                 if (k.offset < end) err(w + ": estensioni sovrapposte");
                 if (k.offset % HFS_BLOCK_SIZE) err(w + ": estensione non allineata");
                 end = k.offset + fe.len;
-                if (end > in.size) err(w + ": estensione oltre la dimensione del file");
+                if (fe.kind == HFS_EXT_INLINE && end > in.size) err(w + ": estensione inline oltre la dimensione del file");
                 if (fe.kind == HFS_EXT_PLAIN) {
-                    if (fe.nblocks == 0 || fe.nblocks > HFS_MAX_EXTENT_BLOCKS || fe.nblocks * HFS_BLOCK_SIZE < fe.len) { err(w + ": estensione PLAIN incoerente"); continue; }
+                    if (fe.nblocks == 0 || fe.nblocks > HFS_MAX_EXTENT_BLOCKS || fe.nblocks * HFS_BLOCK_SIZE != fe.len) { err(w + ": estensione PLAIN incoerente"); continue; }
+                    if (k.offset + (fe.nblocks - 1) * HFS_BLOCK_SIZE >= in.size) err(w + ": blocchi mappati oltre la fine del file");
                     if (!csums[ino].count(k.offset)) { err(w + ": estensione senza CSUM"); continue; }
                     auto cs = r.get(Key{ino, HFS_CSUM_ITEM, k.offset});
                     if (!cs || cs->size() != fe.nblocks * 4) { err(w + ": CSUM di dimensione errata"); continue; }
@@ -401,16 +412,10 @@ struct Fsck {
             if (depth >= 100000) err("ciclo nelle directory");
         }
         u64 used = blockuse.size() + HFS_FIRST_DATA_BLOCK;
-        if (used != sb.used_blocks) warn("blocchi referenziati " + std::to_string(used) + " diversi da used_blocks " + std::to_string(sb.used_blocks));
+        if (used != sb.used_blocks) err("blocchi referenziati " + std::to_string(used) + " diversi da used_blocks " + std::to_string(sb.used_blocks));
         printf("inode: %zu, voci di directory: %zu\n", inodes.size(), dents.size());
     }
 
-    static Reader::DirEnt parse_dirent(const Key& k, std::span<const u8> d) {
-        if (d.size() < sizeof(hfs_dir_entry)) throw Error("voce di directory troncata");
-        hfs_dir_entry de; std::memcpy(&de, d.data(), sizeof de);
-        if (sizeof de + de.name_len != d.size()) throw Error("voce di directory: lunghezza nome errata");
-        return {de.ino, de.ftype, std::string(reinterpret_cast<const char*>(d.data() + sizeof de), de.name_len), k.offset};
-    }
 };
 
 static int cmd_fsck(std::vector<std::string> a) {
@@ -443,8 +448,7 @@ static int cmd_dump(std::vector<std::string> a) {
     r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
         printf("(%llu, %u, %llu) len=%zu", (unsigned long long)k.objectid, k.type, (unsigned long long)k.offset, d.size());
         if (k.type == HFS_DIR_ENTRY_ITEM && d.size() >= sizeof(hfs_dir_entry)) {
-            hfs_dir_entry de; std::memcpy(&de, d.data(), sizeof de);
-            printf("  DIR_ENTRY -> ino %llu '%.*s'", (unsigned long long)de.ino, int(d.size() - sizeof de), (const char*)d.data() + sizeof de);
+            for (auto& e : parse_dirents(k, d)) printf("  DIR_ENTRY -> ino %llu '%s'", (unsigned long long)e.ino, e.name.c_str());
         } else if (k.type == HFS_INODE_ITEM && d.size() == sizeof(hfs_inode_item)) {
             hfs_inode_item in; std::memcpy(&in, d.data(), sizeof in);
             printf("  INODE mode=%o size=%llu nlink=%u", in.mode, (unsigned long long)in.size, in.nlink);

@@ -35,7 +35,7 @@ typedef uint8_t hfs_u8;
 #define HFS_MAX_NAME		255
 #define HFS_FORMAT_VERSION	1
 
-/* Offset delle voci DIR_ENTRY = FNV-1a 64 bit del nome AND maschera (+ sondaggio lineare).
+/* Offset delle voci DIR_ENTRY = FNV-1a 64 bit del nome AND maschera (collisioni: voci impacchettate nello stesso elemento).
  * 62 bit: il cookie di readdir (2 + offset) deve stare in un loff_t positivo. */
 #define HFS_NAME_HASH_MASK	0x3fffffffffffffffULL
 #define HFS_FNV_OFFSET		0xcbf29ce484222325ULL
@@ -68,10 +68,14 @@ enum hfs_ftype {
 	HFS_FT_BLK = 6, HFS_FT_REG = 8, HFS_FT_LNK = 10, HFS_FT_SOCK = 12,
 };
 
-/* Un'estensione PLAIN non supera questo numero di blocchi (item CSUM <= ~2 KiB). */
-#define HFS_MAX_EXTENT_BLOCKS	512u
+/* Un'estensione PLAIN non supera questo numero di blocchi (item CSUM <= 1 KiB). */
+#define HFS_MAX_EXTENT_BLOCKS	256u
 /* File piu' piccoli o uguali a questo valore finiscono INLINE. */
-#define HFS_MAX_INLINE		2048u
+#define HFS_MAX_INLINE		1024u
+/* Lunghezza massima di un symlink (sempre INLINE). */
+#define HFS_MAX_SYMLINK		1024u
+/* Ogni elemento di foglia deve stare in mezza foglia: dimensione massima dei dati. */
+#define HFS_MAX_ITEM_DATA	1100u
 
 struct hfs_key {
 	hfs_le64 objectid;
@@ -124,7 +128,11 @@ struct hfs_inode_item {
 	hfs_u8   pad[3];
 } __attribute__((packed));
 
-/* Chiave (dir_ino, DIR_ENTRY, hash64(nome) + sondaggio lineare). */
+/*
+ * Chiave (dir_ino, DIR_ENTRY, hash62(nome)). I dati sono una SEQUENZA di voci
+ * (hfs_dir_entry + nome): piu' voci solo se i nomi collidono sullo stesso hash.
+ * Il totale dell'elemento non supera HFS_MAX_ITEM_DATA.
+ */
 struct hfs_dir_entry {
 	hfs_le64 ino;
 	hfs_u8   ftype;
@@ -137,7 +145,7 @@ struct hfs_dir_entry {
 struct hfs_file_extent {
 	hfs_u8   kind;
 	hfs_u8   pad[7];
-	hfs_le64 len;		/* byte logici coperti */
+	hfs_le64 len;		/* INLINE: byte di dati. PLAIN: sempre nblocks * 4096 */
 	hfs_le64 phys_block;	/* solo PLAIN */
 	hfs_le64 nblocks;	/* solo PLAIN */
 	/* INLINE: len byte di dati */

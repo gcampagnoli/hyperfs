@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* HyperFS: lookup e readdir. */
+/* HyperFS: operazioni sui nomi (lookup, readdir, create, mkdir, unlink, rename, ...). */
 #include <linux/slab.h>
 #include "hyperfs.h"
 
@@ -14,61 +14,161 @@ u64 hfs_name_hash(const char *name, unsigned int len)
 	return h & HFS_NAME_HASH_MASK;
 }
 
-/* Valida una voce di directory e ne estrae i campi. */
-static int parse_dirent(const void *data, u32 len, const char **name, u32 *nlen, u64 *ino, u8 *ftype)
-{
-	const struct hfs_dir_entry *de = data;
+#define DIRBUF_SZ	(HFS_MAX_ITEM_DATA + HFS_MAX_NAME + sizeof(struct hfs_dir_entry) + 8)
 
-	if (len < sizeof(*de))
+/*
+ * Una voce dentro un elemento DIR_ENTRY. Le voci sono impacchettate; restituisce 0 e riempie
+ * *esz con la dimensione della voce, -ENOENT a fine dati, -EUCLEAN se malformata.
+ */
+static int dent_at(const u8 *p, u32 len, u32 pos, const struct hfs_dir_entry **de, const char **name,
+		   u32 *nlen, u32 *esz)
+{
+	const struct hfs_dir_entry *d;
+
+	if (pos >= len)
+		return -ENOENT;
+	if (len - pos < sizeof(*d))
 		return -EUCLEAN;
-	*nlen = le16_to_cpu(de->name_len);
-	if (*nlen == 0 || *nlen > HFS_MAX_NAME || len != sizeof(*de) + *nlen)
+	d = (const void *)(p + pos);
+	*nlen = le16_to_cpu(d->name_len);
+	if (*nlen == 0 || *nlen > HFS_MAX_NAME || pos + sizeof(*d) + *nlen > len)
 		return -EUCLEAN;
-	*name = (const char *)data + sizeof(*de);
-	*ino = le64_to_cpu(de->ino);
-	*ftype = de->ftype;
+	*de = d;
+	*name = (const char *)(p + pos + sizeof(*d));
+	*esz = sizeof(*d) + *nlen;
 	return 0;
 }
 
-/* Cerca 'name' in 'dir' seguendo il sondaggio lineare delle collisioni. */
-int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
-		    unsigned int len, u64 *ino)
+/* Cerca name nell'elemento. 0 trovata (*pos, *esz, *de), -ENOENT, -EUCLEAN. */
+static int dent_find(const u8 *p, u32 len, const unsigned char *name, unsigned int nlen,
+		     u32 *pos, u32 *esz, const struct hfs_dir_entry **de)
 {
-	struct hfs_cursor c;
-	u64 off = hfs_name_hash((const char *)name, len);
-	int ret = 0;
+	u32 at = 0;
 
-	hfs_cursor_init(&c, sb);
 	for (;;) {
-		struct hfs_key key, want = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, off);
 		const char *n;
-		const void *data;
-		u32 dlen, nlen;
-		u8 ft;
-		u64 i;
+		u32 l, sz;
+		int ret = dent_at(p, len, at, de, &n, &l, &sz);
 
-		ret = hfs_cursor_seek_ge(&c, &want);
-		if (ret == -ENOENT) { ret = -ENOENT; break; }
 		if (ret)
-			break;
-		ret = hfs_cursor_item(&c, &key, &data, &dlen);
-		if (ret)
-			break;
-		if (hfs_key_cmp(&key, &want)) { ret = -ENOENT; break; }
-		ret = parse_dirent(data, dlen, &n, &nlen, &i, &ft);
-		if (ret)
-			break;
-		if (nlen == len && !memcmp(n, name, len)) {
-			*ino = i;
-			ret = 0;
-			break;
+			return ret;
+		if (l == nlen && !memcmp(n, name, nlen)) {
+			*pos = at;
+			*esz = sz;
+			return 0;
 		}
-		off++;
+		at += sz;
 	}
-	hfs_cursor_release(&c);
+}
+
+/* tree_lock (lettura o scrittura) tenuto dal chiamante. */
+static int dirent_get(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len,
+		      u64 *ino, u8 *ftype)
+{
+	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
+	const struct hfs_dir_entry *de;
+	u32 ilen, pos, esz;
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(DIRBUF_SZ, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	ret = hfs_item_get(sb, &key, buf, DIRBUF_SZ, &ilen);
+	if (ret == -EOVERFLOW)
+		ret = -EUCLEAN;
+	if (!ret)
+		ret = dent_find(buf, ilen, name, len, &pos, &esz, &de);
+	if (!ret) {
+		*ino = le64_to_cpu(de->ino);
+		if (ftype)
+			*ftype = de->ftype;
+	}
+	kfree(buf);
 	return ret;
 }
 
+int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, u64 *ino)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	int ret;
+
+	down_read(&sbi->tree_lock);
+	ret = dirent_get(sb, dir, name, len, ino, NULL);
+	up_read(&sbi->tree_lock);
+	return ret;
+}
+
+/* tree_lock in scrittura */
+static int dirent_add(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len,
+		      u64 ino, u8 ftype)
+{
+	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
+	struct hfs_dir_entry de = { .ino = cpu_to_le64(ino), .ftype = ftype, .name_len = cpu_to_le16(len) };
+	const struct hfs_dir_entry *x;
+	u32 ilen = 0, pos, esz;
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(DIRBUF_SZ, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	ret = hfs_item_get(sb, &key, buf, DIRBUF_SZ, &ilen);
+	if (ret == -ENOENT) {
+		ilen = 0;
+		ret = 0;
+	} else if (ret == -EOVERFLOW) {
+		ret = -EUCLEAN;
+	}
+	if (ret)
+		goto out;
+	if (ilen && !dent_find(buf, ilen, name, len, &pos, &esz, &x)) {
+		ret = -EEXIST;
+		goto out;
+	}
+	if (ilen + sizeof(de) + len > HFS_MAX_ITEM_DATA) {
+		ret = -EMLINK;
+		goto out;
+	}
+	memcpy(buf + ilen, &de, sizeof(de));
+	memcpy(buf + ilen + sizeof(de), name, len);
+	ilen += sizeof(de) + len;
+	ret = hfs_item_replace(sb, &key, buf, ilen);
+out:
+	kfree(buf);
+	return ret;
+}
+
+static int dirent_del(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len)
+{
+	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
+	const struct hfs_dir_entry *x;
+	u32 ilen, pos, esz;
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(DIRBUF_SZ, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	ret = hfs_item_get(sb, &key, buf, DIRBUF_SZ, &ilen);
+	if (ret == -EOVERFLOW)
+		ret = -EUCLEAN;
+	if (!ret)
+		ret = dent_find(buf, ilen, name, len, &pos, &esz, &x);
+	if (ret)
+		goto out;
+	if (esz == ilen) {
+		ret = hfs_item_delete(sb, &key);
+	} else {
+		memmove(buf + pos, buf + pos + esz, ilen - pos - esz);
+		ret = hfs_item_replace(sb, &key, buf, ilen - esz);
+	}
+out:
+	kfree(buf);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ lookup / readdir */
 static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
 	struct inode *inode = NULL;
@@ -88,56 +188,409 @@ static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsig
 	return d_splice_alias(inode, dentry);
 }
 
-/* ctx->pos: 0 ".", 1 "..", altrimenti 2 + offset della chiave della prossima voce. */
+/*
+ * ctx->pos: 0 ".", 1 "..", altrimenti 2 + offset della chiave dell'elemento. Se piu' nomi
+ * collidono nello stesso elemento (rarissimo), li emette tutti insieme; se il buffer finisce a
+ * meta' alcuni nomi possono ripetersi.
+ */
 static int hfs_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
-	struct hfs_cursor c;
-	struct hfs_key want;
-	int ret;
+	struct super_block *sb = dir->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u8 *buf;
+	int ret = 0;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
-	want = hfs_mkkey(dir->i_ino, HFS_DIR_ENTRY_ITEM, ctx->pos - 2);
-	hfs_cursor_init(&c, dir->i_sb);
-	ret = hfs_cursor_seek_ge(&c, &want);
-	while (!ret) {
-		struct hfs_key key;
-		const char *n;
+	buf = kmalloc(DIRBUF_SZ, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	for (;;) {
+		struct hfs_cursor c;
+		struct hfs_key want = hfs_mkkey(dir->i_ino, HFS_DIR_ENTRY_ITEM, ctx->pos - 2), key;
 		const void *data;
-		u32 dlen, nlen;
-		u64 ino;
-		u8 ft;
+		u32 len, pos = 0;
 
-		ret = hfs_cursor_item(&c, &key, &data, &dlen);
-		if (ret)
+		/* un elemento alla volta con il lock, poi emissione senza lock */
+		down_read(&sbi->tree_lock);
+		hfs_cursor_init(&c, sb);
+		ret = hfs_cursor_seek_ge(&c, &want);
+		if (!ret)
+			ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (!ret) {
+			if (le64_to_cpu(key.objectid) != dir->i_ino || key.type != HFS_DIR_ENTRY_ITEM ||
+			    len > DIRBUF_SZ)
+				ret = len > DIRBUF_SZ ? -EUCLEAN : -ENOENT;
+			else
+				memcpy(buf, data, len);
+		}
+		hfs_cursor_release(&c);
+		up_read(&sbi->tree_lock);
+		if (ret == -ENOENT) {
+			ctx->pos = LLONG_MAX;
+			ret = 0;
 			break;
-		if (le64_to_cpu(key.objectid) != dir->i_ino || key.type != HFS_DIR_ENTRY_ITEM)
-			break;
-		ret = parse_dirent(data, dlen, &n, &nlen, &ino, &ft);
+		}
 		if (ret)
 			break;
 		ctx->pos = le64_to_cpu(key.offset) + 2;
-		if (!dir_emit(ctx, n, nlen, ino, ft))
-			goto out;	/* resta su questa voce */
-		ctx->pos++;
-		ret = hfs_cursor_next(&c);
+		for (;;) {
+			const struct hfs_dir_entry *de;
+			const char *n;
+			u32 nlen, esz;
+
+			ret = dent_at(buf, len, pos, &de, &n, &nlen, &esz);
+			if (ret == -ENOENT) {
+				ret = 0;
+				break;
+			}
+			if (ret)
+				goto out;
+			if (!dir_emit(ctx, n, nlen, le64_to_cpu(de->ino), de->ftype))
+				goto out;
+			pos += esz;
+		}
+		ctx->pos = le64_to_cpu(key.offset) + 3;
 	}
-	if (ret == -ENOENT)
-		ret = 0;
-	if (!ret)
-		ctx->pos = LLONG_MAX;	/* fine */
 out:
+	kfree(buf);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ creazione */
+static void touch_dir(struct inode *dir)
+{
+	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+}
+
+/*
+ * Crea inode + voce di directory in una sola sezione sotto lock. Su errore l'albero in memoria
+ * e' gia' modificato: si abbandona la transazione (il disco resta all'ultimo commit).
+ */
+static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mode, dev_t rdev,
+			   const char *symname, struct inode **out)
+{
+	struct super_block *sb = dir->i_sb;
+	struct inode *inode;
+	size_t slen = symname ? strlen(symname) : 0;
+	int ret;
+
+	if (dentry->d_name.len > HFS_MAX_NAME)
+		return -ENAMETOOLONG;
+	if (symname && slen >= HFS_MAX_SYMLINK + 1)
+		return -ENAMETOOLONG;
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	inode = hfs_new_inode(dir, mode, rdev);
+	if (IS_ERR(inode)) {
+		hfs_end(sb);
+		return PTR_ERR(inode);
+	}
+	if (symname) {
+		struct hfs_file_extent *fe;
+		struct hfs_key k = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
+		u8 *buf = kzalloc(sizeof(*fe) + slen, GFP_NOFS);
+		char *tgt = kmemdup_nul(symname, slen, GFP_NOFS);
+
+		if (!buf || !tgt) {
+			kfree(buf);
+			kfree(tgt);
+			ret = -ENOMEM;
+			goto fail_inode;
+		}
+		fe = (void *)buf;
+		fe->kind = HFS_EXT_INLINE;
+		fe->len = cpu_to_le64(slen);
+		memcpy(buf + sizeof(*fe), symname, slen);
+		ret = hfs_item_insert(sb, &k, buf, sizeof(*fe) + slen);
+		kfree(buf);
+		if (ret) {
+			kfree(tgt);
+			goto fail_abort;
+		}
+		inode->i_link = tgt;
+		i_size_write(inode, slen);
+		HFS_I(inode)->leaf_type = HFS_LEAF_INLINE;
+	}
+	ret = hfs_update_inode(inode);
+	if (!ret)
+		ret = dirent_add(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, inode->i_ino,
+				 S_ISDIR(mode) ? HFS_FT_DIR : S_ISLNK(mode) ? HFS_FT_LNK : S_ISREG(mode) ? HFS_FT_REG :
+				 S_ISCHR(mode) ? HFS_FT_CHR : S_ISBLK(mode) ? HFS_FT_BLK : S_ISFIFO(mode) ? HFS_FT_FIFO :
+				 HFS_FT_SOCK);
+	if (ret == -EEXIST || ret == -EMLINK) {
+		/* nulla di valido e' stato scritto per la voce: togli l'inode appena inserito */
+		struct hfs_key k = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
+
+		if (hfs_item_delete(sb, &k))
+			goto fail_abort;
+		if (symname) {
+			u64 freed;
+
+			if (hfs_truncate_extents(sb, inode->i_ino, 0, &freed))
+				goto fail_abort;
+		}
+		goto fail_inode;
+	}
+	if (ret)
+		goto fail_abort;
+	if (S_ISDIR(mode))
+		inc_nlink(dir);
+	touch_dir(dir);
+	ret = hfs_update_inode(dir);
+	if (ret)
+		goto fail_abort;
+	insert_inode_hash(inode);
+	hfs_end(sb);
+	d_instantiate(dentry, inode);
+	*out = inode;
+	return 0;
+fail_abort:
+	hfs_abort(sb, "creazione", ret);
+fail_inode:
+	clear_nlink(inode);
+	hfs_end(sb);
+	iput(inode);
+	return ret;
+}
+
+static int hfs_create(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, umode_t mode, bool excl)
+{
+	struct inode *inode;
+
+	return hfs_create_node(dir, dentry, S_IFREG | mode, 0, NULL, &inode);
+}
+
+static struct dentry *hfs_mkdir(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, umode_t mode)
+{
+	struct inode *inode;
+
+	return ERR_PTR(hfs_create_node(dir, dentry, S_IFDIR | mode, 0, NULL, &inode));
+}
+
+static int hfs_mknod(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, umode_t mode, dev_t rdev)
+{
+	struct inode *inode;
+
+	if (!S_ISCHR(mode) && !S_ISBLK(mode) && !S_ISFIFO(mode) && !S_ISSOCK(mode))
+		return -EINVAL;
+	return hfs_create_node(dir, dentry, mode, rdev, NULL, &inode);
+}
+
+static int hfs_symlink(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, const char *target)
+{
+	struct inode *inode;
+
+	return hfs_create_node(dir, dentry, S_IFLNK | 0777, 0, target, &inode);
+}
+
+/* ------------------------------------------------------------------ link / unlink / rmdir */
+static int hfs_link(struct dentry *old, struct inode *dir, struct dentry *new)
+{
+	struct inode *inode = d_inode(old);
+	struct super_block *sb = dir->i_sb;
+	int ret;
+
+	if (new->d_name.len > HFS_MAX_NAME)
+		return -ENAMETOOLONG;
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	ret = dirent_add(sb, dir->i_ino, new->d_name.name, new->d_name.len, inode->i_ino,
+			 S_ISLNK(inode->i_mode) ? HFS_FT_LNK : S_ISREG(inode->i_mode) ? HFS_FT_REG :
+			 S_ISCHR(inode->i_mode) ? HFS_FT_CHR : S_ISBLK(inode->i_mode) ? HFS_FT_BLK :
+			 S_ISFIFO(inode->i_mode) ? HFS_FT_FIFO : HFS_FT_SOCK);
+	if (ret) {
+		if (ret != -EEXIST && ret != -EMLINK)
+			hfs_abort(sb, "link", ret);
+		hfs_end(sb);
+		return ret;
+	}
+	inc_nlink(inode);
+	inode_set_ctime_current(inode);
+	touch_dir(dir);
+	ret = hfs_update_inode(inode);
+	if (!ret)
+		ret = hfs_update_inode(dir);
+	if (ret)
+		hfs_abort(sb, "link", ret);
+	hfs_end(sb);
+	if (!ret) {
+		ihold(inode);
+		d_instantiate(new, inode);
+	}
+	return ret;
+}
+
+static int hfs_unlink(struct inode *dir, struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	struct super_block *sb = dir->i_sb;
+	int ret;
+
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len);
+	if (!ret) {
+		inode_set_ctime_current(inode);
+		drop_nlink(inode);
+		touch_dir(dir);
+		ret = hfs_update_inode(inode);
+		if (!ret)
+			ret = hfs_update_inode(dir);
+	}
+	if (ret)
+		hfs_abort(sb, "unlink", ret);
+	hfs_end(sb);
+	return ret;
+}
+
+static bool dir_is_empty(struct inode *dir)
+{
+	struct hfs_sb_info *sbi = HFS_SB(dir->i_sb);
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(dir->i_ino, HFS_DIR_ENTRY_ITEM, 0);
+	bool empty;
+	int ret;
+
+	hfs_cursor_init(&c, dir->i_sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &key, NULL, NULL);
+	empty = ret == -ENOENT ||
+		(!ret && (le64_to_cpu(key.objectid) != dir->i_ino || key.type != HFS_DIR_ENTRY_ITEM));
 	hfs_cursor_release(&c);
+	(void)sbi;
+	return empty;
+}
+
+static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	struct super_block *sb = dir->i_sb;
+	int ret;
+
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	if (!dir_is_empty(inode)) {
+		hfs_end(sb);
+		return -ENOTEMPTY;
+	}
+	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len);
+	if (!ret) {
+		clear_nlink(inode);
+		inode_set_ctime_current(inode);
+		drop_nlink(dir);
+		touch_dir(dir);
+		ret = hfs_update_inode(inode);
+		if (!ret)
+			ret = hfs_update_inode(dir);
+	}
+	if (ret)
+		hfs_abort(sb, "rmdir", ret);
+	hfs_end(sb);
+	return ret;
+}
+
+static u8 ftype_of(struct inode *inode)
+{
+	umode_t m = inode->i_mode;
+
+	return S_ISDIR(m) ? HFS_FT_DIR : S_ISREG(m) ? HFS_FT_REG : S_ISLNK(m) ? HFS_FT_LNK :
+	       S_ISCHR(m) ? HFS_FT_CHR : S_ISBLK(m) ? HFS_FT_BLK : S_ISFIFO(m) ? HFS_FT_FIFO : HFS_FT_SOCK;
+}
+
+static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct dentry *old_dentry,
+		      struct inode *new_dir, struct dentry *new_dentry, unsigned int flags)
+{
+	struct inode *inode = d_inode(old_dentry);
+	struct inode *target = d_inode(new_dentry);
+	struct super_block *sb = old_dir->i_sb;
+	bool dir_move = S_ISDIR(inode->i_mode);
+	int ret;
+
+	if (flags & ~RENAME_NOREPLACE)
+		return -EINVAL;
+	if (new_dentry->d_name.len > HFS_MAX_NAME)
+		return -ENAMETOOLONG;
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	if (target) {
+		if (S_ISDIR(target->i_mode) && !dir_is_empty(target)) {
+			hfs_end(sb);
+			return -ENOTEMPTY;
+		}
+		ret = dirent_del(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len);
+		if (ret)
+			goto fail;
+		if (S_ISDIR(target->i_mode)) {
+			clear_nlink(target);
+			drop_nlink(new_dir);
+		} else {
+			drop_nlink(target);
+		}
+		inode_set_ctime_current(target);
+		ret = hfs_update_inode(target);
+		if (ret)
+			goto fail;
+	}
+	ret = dirent_del(sb, old_dir->i_ino, old_dentry->d_name.name, old_dentry->d_name.len);
+	if (ret)
+		goto fail;
+	ret = dirent_add(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len,
+			 inode->i_ino, ftype_of(inode));
+	if (ret)
+		goto fail;
+	if (dir_move && old_dir != new_dir) {
+		drop_nlink(old_dir);
+		inc_nlink(new_dir);
+	}
+	inode_set_ctime_current(inode);
+	touch_dir(old_dir);
+	if (new_dir != old_dir)
+		touch_dir(new_dir);
+	ret = hfs_update_inode(inode);
+	if (!ret)
+		ret = hfs_update_inode(old_dir);
+	if (!ret && new_dir != old_dir)
+		ret = hfs_update_inode(new_dir);
+	if (!ret && target && S_ISDIR(target->i_mode) && new_dir == old_dir)
+		ret = hfs_update_inode(new_dir);
+	if (!ret && target && S_ISDIR(target->i_mode) && new_dir != old_dir)
+		ret = hfs_update_inode(new_dir);
+fail:
+	if (ret)
+		hfs_abort(sb, "rename", ret);
+	hfs_end(sb);
 	return ret;
 }
 
 const struct inode_operations hfs_dir_iops = {
-	.lookup	= hfs_lookup,
+	.lookup		= hfs_lookup,
+	.create		= hfs_create,
+	.mkdir		= hfs_mkdir,
+	.mknod		= hfs_mknod,
+	.symlink	= hfs_symlink,
+	.link		= hfs_link,
+	.unlink		= hfs_unlink,
+	.rmdir		= hfs_rmdir,
+	.rename		= hfs_rename,
+	.setattr	= hfs_setattr,
 };
 
 const struct file_operations hfs_dir_fops = {
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
 	.iterate_shared	= hfs_readdir,
+	.fsync		= hfs_fsync,
+};
+
+const struct inode_operations hfs_symlink_iops = {
+	.get_link	= simple_get_link,
+	.setattr	= hfs_setattr,
 };
