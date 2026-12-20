@@ -1,0 +1,38 @@
+// Gruppi di file simili tramite ipergrafo + dizionari zstd con campioni separati per addestramento e valutazione.
+// Il partizionatore e' interno (greedy + un passo di raffinamento); l'interfaccia `partition` e' quella di un
+// partizionatore di ipergrafi, cosi' Mt-KaHyPar potra' sostituirla senza toccare il resto.
+#pragma once
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace hfs {
+
+struct Hypergraph {
+    int n = 0;                              // vertici = file
+    std::vector<std::vector<int>> edges;    // un iperarco per ogni caratteristica condivisa da >= 2 file
+};
+
+// Insieme delle `k` caratteristiche (impronte di sequenze di 8 byte) piu' piccole del contenuto.
+std::vector<uint64_t> sketch(std::span<const uint8_t> d, size_t k = 64);
+Hypergraph build_hypergraph(const std::vector<std::vector<uint64_t>>& sketches);
+// Suddivide in `parts` gruppi, ciascuno al massimo ceil(n/parts*(1+eps)); restituisce il gruppo di ogni vertice.
+std::vector<int> partition(const Hypergraph& g, int parts, double eps = 0.25);
+// Metrica (connettivita' - 1) sommata sugli iperarchi: piu' basso = gruppi piu' coesi.
+uint64_t cut_cost(const Hypergraph& g, const std::vector<int>& part, int parts);
+
+struct DictReport {
+    int group = 0;
+    size_t files = 0, train = 0, eval = 0;
+    uint64_t eval_plain = 0, eval_dict = 0;    // byte compressi dei campioni di VALUTAZIONE, senza e con dizionario
+    size_t dict_size = 0;
+    bool accepted = false;                     // vero se il guadagno sul campione di valutazione supera la soglia
+    double gain() const { return eval_plain ? 1.0 - double(eval_dict) / double(eval_plain) : 0.0; }
+};
+
+// Addestra sui file di posto pari del gruppo e valuta su quelli di posto dispari.
+DictReport train_and_eval(int group, const std::vector<std::vector<uint8_t>>& files, size_t dict_cap = 16384,
+                          double min_gain = 0.05);
+
+} // namespace hfs

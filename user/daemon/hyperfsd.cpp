@@ -1,0 +1,370 @@
+// hyperfsd - orchestratore di HyperFS (F5). Ogni funzione ha il suo flag; il valore predefinito e' la SIMULAZIONE:
+// riporta le decisioni senza applicarle. L'unica funzione che puo' modificare il volume e' "launch=apply"
+// (ridisposizione dei blocchi di un file, verificata dal kernel). "archive=apply" non e' disponibile: il kernel
+// non ha ancora le foglie PACKED.
+#include <unistd.h>
+#include <csignal>
+#include <cstdarg>
+#include <chrono>
+#include <sys/stat.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include "chunkstore.hpp"
+#include "groups.hpp"
+#include "launch.hpp"
+#include "policy.hpp"
+
+namespace fs = std::filesystem;
+using namespace hfs;
+
+static volatile sig_atomic_t g_stop = 0;
+static void on_sig(int) { g_stop = 1; }
+
+enum class Mode { Off, Sim, Apply };
+static Mode parse_mode(const std::string& s) {
+    if (s == "off") return Mode::Off;
+    if (s == "sim") return Mode::Sim;
+    if (s == "apply") return Mode::Apply;
+    throw std::runtime_error("modalita' sconosciuta: " + s + " (off|sim|apply)");
+}
+
+struct Config {
+    std::string mnt;
+    Mode archive = Mode::Sim, restore = Mode::Sim, groups = Mode::Sim, launch = Mode::Sim;
+    double period_s = 3600;
+    double run_for_s = 0;           // 0 = fino al segnale
+    std::string state;
+    unsigned min_launches = 3;
+    PolicyCfg pol;
+    bool verbose = false;
+};
+
+static std::vector<uint8_t> head_of(const std::string& p) {
+    std::vector<uint8_t> h(64);
+    std::ifstream f(p, std::ios::binary);
+    f.read((char*)h.data(), h.size());
+    h.resize((size_t)f.gcount());
+    return h;
+}
+
+// ------------------------------------------------------------------ analisi di una cartella (simulazione offline)
+static int cmd_analyze(const std::string& dir, unsigned ngroups) {
+    ChunkStore store;
+    ArchiveStats st;
+    std::map<Kind, std::pair<uint64_t, uint64_t>> by_kind;   // file, byte
+    std::vector<std::pair<std::string, Recipe>> recipes;
+    std::vector<std::vector<uint8_t>> mails;
+    std::vector<std::string> mail_names;
+    for (auto& e : fs::recursive_directory_iterator(dir)) {
+        if (!e.is_regular_file()) continue;
+        std::string p = e.path().string();
+        auto data = read_whole(p);
+        Kind k = classify(p, std::span<const uint8_t>(data).first(std::min<size_t>(64, data.size())));
+        by_kind[k].first++;
+        by_kind[k].second += data.size();
+        if (k == Kind::Sqlite || k == Kind::Elf) continue;      // non si archiviano
+        recipes.push_back({p, store.add(data, st)});
+        if (k == Kind::Mail) { mails.push_back(std::move(data)); mail_names.push_back(p); }
+    }
+    for (auto& [k, v] : by_kind) printf("classe %-7s %6llu file %12llu byte\n", kind_name(k), (unsigned long long)v.first, (unsigned long long)v.second);
+    printf("archiviazione (simulata): %llu file, logico %llu, memorizzato %llu (%.1f%%), chunk %llu (nuovi %llu, duplicati %llu, grezzi %llu), dedup %llu byte\n",
+           (unsigned long long)st.files, (unsigned long long)st.logical, (unsigned long long)st.stored,
+           st.logical ? 100.0 * st.stored / st.logical : 0.0, (unsigned long long)st.chunks, (unsigned long long)st.new_chunks,
+           (unsigned long long)st.dup_chunks, (unsigned long long)st.raw_chunks, (unsigned long long)st.dedup_saved);
+    // prova di ripristino: ogni file deve tornare identico all'originale
+    size_t bad = 0;
+    for (auto& [p, r] : recipes) {
+        try { if (store.restore(r) != read_whole(p)) bad++; } catch (const std::exception& e) { fprintf(stderr, "ripristino di %s: %s\n", p.c_str(), e.what()); bad++; }
+    }
+    printf("ripristino: %zu file verificati, %zu diversi\n", recipes.size(), bad);
+    if (bad) return 1;
+    if (mails.size() >= 16 && ngroups >= 1) {
+        std::vector<std::vector<uint64_t>> sk;
+        for (auto& m : mails) sk.push_back(sketch(m));
+        Hypergraph g = build_hypergraph(sk);
+        auto part = partition(g, (int)ngroups);
+        std::vector<int> rr(mails.size());
+        for (size_t i = 0; i < rr.size(); i++) rr[i] = (int)(i % ngroups);        // riferimento: ripartizione a caso
+        printf("ipergrafo: %d file, %zu iperarchi; costo di taglio %llu (ripartizione a rotazione: %llu)\n", g.n, g.edges.size(),
+               (unsigned long long)cut_cost(g, part, (int)ngroups), (unsigned long long)cut_cost(g, rr, (int)ngroups));
+        for (unsigned gi = 0; gi < ngroups; gi++) {
+            std::vector<std::vector<uint8_t>> files;
+            for (size_t i = 0; i < mails.size(); i++) if (part[i] == (int)gi) files.push_back(mails[i]);
+            auto r = train_and_eval((int)gi, files);
+            printf("gruppo %u: %zu file, addestramento %zu / valutazione %zu, dizionario %zu byte: valutazione %llu -> %llu byte (%.1f%%) %s\n",
+                   gi, r.files, r.train, r.eval, r.dict_size, (unsigned long long)r.eval_plain, (unsigned long long)r.eval_dict,
+                   100.0 * r.gain(), r.accepted ? "ACCETTATO" : "scartato");
+        }
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ demone
+struct Tracked {
+    FileState st;
+    std::string path;
+    Recipe recipe;                 // solo in simulazione di archiviazione
+    bool has_recipe = false;
+    uint64_t layout_sig = 0;       // firma dell'ultimo piano di lancio applicato
+};
+
+class Daemon {
+public:
+    explicit Daemon(Config c) : cfg_(std::move(c)), ctl_(cfg_.mnt) {}
+
+    int run() {
+        if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply) {
+            fprintf(stderr, "hyperfsd: archive/restore=apply non disponibile: il kernel non ha ancora le foglie PACKED (usa sim)\n");
+            return 2;
+        }
+        load_state();
+        scan();
+        ctl_.telemetry(true);
+        uint64_t since = ctl_.info().ev_next;
+        auto t0 = std::chrono::steady_clock::now(), period_start = t0;
+        uint64_t last_ns = 0;
+        log("avviato: %zu file noti, archivio=%s ripristino=%s gruppi=%s lancio=%s", files_.size(), mname(cfg_.archive), mname(cfg_.restore),
+            mname(cfg_.groups), mname(cfg_.launch));
+        while (!g_stop) {
+            uint64_t dropped = 0;
+            for (;;) {
+                auto v = ctl_.events(since, 1024, &dropped);
+                for (auto& e : v) { handle(e); last_ns = e.ns; }
+                if (v.size() < 1024) break;
+            }
+            if (dropped != dropped_) { log("attenzione: %llu eventi persi", (unsigned long long)(dropped - dropped_)); dropped_ = dropped; }
+            tracer_.expire(last_ns ? last_ns : 0);
+            auto now = std::chrono::steady_clock::now();
+            if (cfg_.launch != Mode::Off) maybe_launch(last_ns);
+            if (std::chrono::duration<double>(now - period_start).count() >= cfg_.period_s) { end_of_period(); period_start = now; }
+            if (cfg_.run_for_s > 0 && std::chrono::duration<double>(now - t0).count() >= cfg_.run_for_s) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        tracer_.expire(~0ULL >> 1);
+        if (cfg_.launch != Mode::Off) maybe_launch(~0ULL >> 1);
+        ctl_.telemetry(false);
+        save_state();
+        log("terminato");
+        return 0;
+    }
+
+private:
+    Config cfg_;
+    Control ctl_;
+    std::unordered_map<uint64_t, Tracked> files_;
+    std::unordered_map<uint64_t, std::string> paths_;
+    ChunkStore store_;
+    LaunchTracer tracer_;
+    uint64_t dropped_ = 0;
+    std::chrono::steady_clock::time_point last_scan_{};
+    std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
+    std::map<uint64_t, uint64_t> launch_sig_;
+    std::map<uint64_t, size_t> launch_applied_at_;   // numero di lanci osservati all'ultima ridisposizione
+
+    static const char* mname(Mode m) { return m == Mode::Off ? "off" : m == Mode::Sim ? "sim" : "apply"; }
+    void log(const char* fmt, ...) const __attribute__((format(printf, 2, 3))) {
+        va_list a; va_start(a, fmt);
+        fputs("hyperfsd: ", stdout); vprintf(fmt, a); fputc('\n', stdout); fflush(stdout);
+        va_end(a);
+    }
+
+    void scan() {
+        last_scan_ = std::chrono::steady_clock::now();
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(cfg_.mnt, fs::directory_options::skip_permission_denied, ec);
+             it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            std::string p = it->path().string();
+            if (p.find("/.hyperfs-staging") != std::string::npos) continue;
+            struct stat sb;
+            if (::lstat(p.c_str(), &sb) || !S_ISREG(sb.st_mode)) continue;
+            paths_.emplace(sb.st_ino, p);
+            auto& t = files_[sb.st_ino];
+            if (t.path.empty()) {
+                t.path = p;
+                t.st.size = sb.st_size;
+                auto h = head_of(p);
+                t.st.kind = classify(p, h);
+            }
+        }
+    }
+
+    Tracked* get(uint64_t ino) {
+        auto it = files_.find(ino);
+        if (it != files_.end()) return &it->second;
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - last_scan_).count() < 1.0) return nullptr;     // al piu' una scansione al secondo
+        scan();
+        it = files_.find(ino);
+        return it == files_.end() ? nullptr : &it->second;
+    }
+
+    void handle(const hfs_event& e) {
+        if (e.pid == (uint32_t)getpid()) return;       // le letture del demone stesso non sono uso del file
+        tracer_.feed(e);
+        if (e.type == HFS_EV_OPEN || e.type == HFS_EV_OPEN_EXEC || e.type == HFS_EV_MMAP_EXEC || e.type == HFS_EV_READ || e.type == HFS_EV_WRITE) {
+            Tracked* t = get(e.ino);
+            if (!t) return;
+            t->st.cur_hits++;                  // aprire, leggere, scrivere, eseguire o mappare: tutto e' uso
+            if (e.type == HFS_EV_WRITE) { t->st.cur_wrote = true; t->st.size = std::max<uint64_t>(t->st.size, e.off + e.len); }
+        }
+    }
+
+    void end_of_period() {
+        for (auto& [ino, t] : files_) {
+            // aggiorna dimensione e classe dai dati reali del file (la classe puo' cambiare dopo la prima scrittura)
+            struct stat sb;
+            if (::lstat(t.path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
+                t.st.size = sb.st_size;
+                if (!t.st.archived) t.st.kind = classify(t.path, head_of(t.path));
+            }
+            Decision d = end_period(t.st, cfg_.pol);
+            if (d == Decision::Archive) {
+                if (cfg_.archive == Mode::Off) { t.st.archived = false; continue; }
+                try {
+                    ArchiveStats as;
+                    t.recipe = store_.add(read_whole(t.path), as);
+                    t.has_recipe = true;
+                    log("SIMULA archivia %s [%s]: logico %llu -> nuovo %llu byte (chunk duplicati %llu/%llu)", t.path.c_str(), kind_name(t.st.kind),
+                        (unsigned long long)as.logical, (unsigned long long)as.stored, (unsigned long long)as.dup_chunks, (unsigned long long)as.chunks);
+                } catch (const std::exception& ex) { log("archiviazione simulata di %s fallita: %s", t.path.c_str(), ex.what()); t.st.archived = false; }
+            } else if (d == Decision::Restore) {
+                if (cfg_.restore == Mode::Off) continue;
+                if (t.has_recipe) {
+                    try {
+                        auto back = store_.restore(t.recipe);
+                        bool same = back == read_whole(t.path);
+                        log("SIMULA ripristina %s: ricostruiti %zu byte, %s file attuale", t.path.c_str(), back.size(), same ? "identici al" : "DIVERSI dal");
+                        store_.release(t.recipe);
+                    } catch (const std::exception& ex) { log("ripristino simulato di %s fallito: %s", t.path.c_str(), ex.what()); }
+                    t.has_recipe = false;
+                } else log("SIMULA ripristina %s", t.path.c_str());
+            }
+        }
+        if (cfg_.groups != Mode::Off) groups_report();
+    }
+
+    void groups_report() {
+        std::vector<std::vector<uint8_t>> mails;
+        for (auto& [ino, t] : files_)
+            if (t.st.kind == Kind::Mail && t.st.archived) try { mails.push_back(read_whole(t.path)); } catch (...) {}
+        if (mails.size() < 16) return;
+        std::vector<std::vector<uint64_t>> sk;
+        for (auto& m : mails) sk.push_back(sketch(m));
+        auto g = build_hypergraph(sk);
+        int parts = std::max<int>(2, (int)(mails.size() / 64));
+        auto part = partition(g, parts);
+        for (int gi = 0; gi < parts; gi++) {
+            std::vector<std::vector<uint8_t>> grp;
+            for (size_t i = 0; i < mails.size(); i++) if (part[i] == gi) grp.push_back(mails[i]);
+            auto r = train_and_eval(gi, grp);
+            log("SIMULA dizionario gruppo %d: %zu file, guadagno sul campione di valutazione %.1f%% -> %s", gi, r.files, 100 * r.gain(), r.accepted ? "accettato" : "scartato");
+        }
+    }
+
+    void maybe_launch(uint64_t now_ns) {
+        for (uint64_t exe : tracer_.executables()) {
+            if (tracer_.launches(exe) < cfg_.min_launches) continue;
+            auto plan = tracer_.plan(exe);
+            uint64_t sig = tracer_.launches(exe);
+            for (auto& [ino, order] : plan) for (uint64_t p : order) sig = sig * 1099511628211ULL + p + ino;
+            if (launch_sig_[exe] == sig) continue;
+            // isteresi: dopo una ridisposizione si ripianifica solo quando i lanci osservati sono raddoppiati
+            if (cfg_.launch == Mode::Apply && launch_applied_at_.count(exe) && tracer_.launches(exe) < 2 * launch_applied_at_[exe]) continue;
+            auto exe_path = paths_.count(exe) ? paths_[exe] : std::string("?");
+            size_t total = 0;
+            for (auto& [ino, o] : plan) total += o.size();
+            log("lancio di %s: %zu lanci osservati, piano di %zu pagine in %zu file", exe_path.c_str(), tracer_.launches(exe), total, plan.size());
+            bool all_done = true;
+            for (auto& [ino, order] : plan) {
+                if (order.size() < 2) continue;
+                auto pit = paths_.find(ino);
+                if (pit == paths_.end()) { get(ino); pit = paths_.find(ino); }
+                if (pit == paths_.end()) continue;
+                if (cfg_.launch == Mode::Sim) { log("SIMULA ridisponi %s secondo la traccia (%zu pagine)", pit->second.c_str(), order.size()); continue; }
+                if (layout_matches(pit->second, order)) { log("%s e' gia' nell'ordine di lancio", pit->second.c_str()); continue; }
+                if (ctl_.stats(ino).open_count) { all_done = false; continue; }          // in uso: riprova piu' tardi
+                auto r = apply_layout(ctl_, cfg_.mnt, pit->second, ino, order);
+                if (r.applied) {
+                    log("RIDISPOSTO %s: %zu pagine in ordine di lancio (contenuto verificato dal kernel)", pit->second.c_str(), order.size());
+                    if (layout_matches(pit->second, order)) log("ordine fisico verificato (FIBMAP) per %s", pit->second.c_str());
+                    else { log("ATTENZIONE: ordine fisico NON rispettato per %s", pit->second.c_str()); all_done = false; }
+                }
+                else { log("ridisposizione di %s non riuscita: %s", pit->second.c_str(), r.why.c_str()); all_done = false; }
+            }
+            if (all_done) { launch_sig_[exe] = sig; launch_applied_at_[exe] = tracer_.launches(exe); }
+        }
+        (void)now_ns;
+    }
+
+    void load_state() {
+        if (cfg_.state.empty()) return;
+        std::ifstream f(cfg_.state);
+        std::string line;
+        while (std::getline(f, line)) {
+            std::istringstream is(line);
+            uint64_t ino; int kind, arch; uint32_t idle, cool; uint64_t size; std::string path;
+            if (!(is >> ino >> kind >> arch >> idle >> cool >> size) || !std::getline(is >> std::ws, path)) continue;
+            Tracked t; t.path = path; t.st.kind = (Kind)kind; t.st.idle = idle; t.st.cooldown = cool; t.st.size = size;
+            t.st.archived = false;                 // lo stato simulato non sopravvive: l'archivio e' in memoria
+            files_[ino] = std::move(t);
+            paths_[ino] = path;
+        }
+    }
+    void save_state() {
+        if (cfg_.state.empty()) return;
+        std::ofstream f(cfg_.state, std::ios::trunc);
+        for (auto& [ino, t] : files_)
+            f << ino << ' ' << (int)t.st.kind << ' ' << t.st.archived << ' ' << t.st.idle << ' ' << t.st.cooldown << ' ' << t.st.size << ' ' << t.path << '\n';
+    }
+};
+
+static int usage() {
+    fprintf(stderr,
+        "uso: hyperfsd analyze <cartella> [gruppi]       simulazione offline su una cartella (nessuna modifica)\n"
+        "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
+        "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply non disponibili)\n"
+        "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
+        "  --idle-periods N  --restore-hits N  --window N  --min-size B  -v\n");
+    return 2;
+}
+
+int main(int argc, char** argv) try {
+    std::vector<std::string> a(argv + 1, argv + argc);
+    if (a.size() >= 2 && a[0] == "analyze") return cmd_analyze(a[1], a.size() > 2 ? (unsigned)atoi(a[2].c_str()) : 4);
+    if (a.size() < 2 || a[0] != "run") return usage();
+    Config c;
+    c.mnt = a[1];
+    for (size_t i = 2; i < a.size(); i++) {
+        auto need = [&]() -> std::string { if (i + 1 >= a.size()) throw std::runtime_error("manca il valore di " + a[i]); return a[++i]; };
+        const std::string& o = a[i];
+        if (o == "--archive") c.archive = parse_mode(need());
+        else if (o == "--restore") c.restore = parse_mode(need());
+        else if (o == "--groups") c.groups = parse_mode(need());
+        else if (o == "--launch") c.launch = parse_mode(need());
+        else if (o == "--period") c.period_s = atof(need().c_str());
+        else if (o == "--run-for") c.run_for_s = atof(need().c_str());
+        else if (o == "--state") c.state = need();
+        else if (o == "--min-launches") c.min_launches = (unsigned)atoi(need().c_str());
+        else if (o == "--idle-periods") c.pol.idle_periods = (unsigned)atoi(need().c_str());
+        else if (o == "--restore-hits") c.pol.restore_hits = (unsigned)atoi(need().c_str());
+        else if (o == "--window") c.pol.window = (unsigned)atoi(need().c_str());
+        else if (o == "--min-size") c.pol.min_size = strtoull(need().c_str(), nullptr, 0);
+        else if (o == "-v") c.verbose = true;
+        else return usage();
+    }
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    return Daemon(c).run();
+} catch (const std::exception& e) {
+    fprintf(stderr, "hyperfsd: %s\n", e.what());
+    return 1;
+}

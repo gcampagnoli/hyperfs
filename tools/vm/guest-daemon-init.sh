@@ -1,0 +1,55 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin:/sbin
+mkdir -p /etc /mnt; ln -sf /proc/mounts /etc/mtab
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+echo 3 > /proc/sys/kernel/printk 2>/dev/null
+RES=FAIL
+trap 'echo "HYPERFS_TEST_RESULT=$RES"; poweroff -f' EXIT
+fail() { echo "FALLITO: $*"; exit 1; }
+insmod /hyperfs.ko && mount -t hyperfs /dev/vda /mnt || fail mount
+
+# dati: posta (da archiviare in simulazione), un database (mai), il programma (aree di lancio)
+mkdir -p /mnt/Maildir/cur
+i=0; while [ $i -lt 8 ]; do
+  { echo "Return-Path: <u$i@example.org>"; echo "Subject: prova $i"; echo; n=0; while [ $n -lt 40 ]; do echo "riga $n del messaggio $i con un po' di testo ripetuto per riempire"; n=$((n+1)); done; } > /mnt/Maildir/cur/m$i
+  i=$((i+1))
+done
+{ printf 'SQLite format 3\000'; head -c 8000 /dev/zero; } > /mnt/db.sqlite
+cp /hyperfs-ctltest /mnt/prog; chmod 755 /mnt/prog
+head -c 1638400 /dev/urandom > /mnt/data       # 400 pagine che l'"applicazione" legge in ordine sparso
+sync
+ORIG=$(sha256sum < /mnt/prog); DATA=$(sha256sum < /mnt/data)
+echo "programma: $(wc -c < /mnt/prog) byte"
+
+/hyperfsd run /mnt --period 1 --run-for 45 --idle-periods 3 --restore-hits 2 --window 4 --min-size 100 \
+  --launch apply --min-launches 3 --state /tmp/state > /tmp/d.log 2>&1 &
+DPID=$!
+sleep 2
+n=0; while [ $n -lt 5 ]; do
+  /hyperfs-ctl /mnt drop-cache /mnt/prog || fail "drop-cache"
+  /hyperfs-ctl /mnt drop-cache /mnt/data || fail "drop-cache data"
+  /mnt/prog x --touch /mnt/data 7 || fail "esecuzione di prog"
+  sleep 4
+  n=$((n+1))
+done
+# ripristino simulato: tre letture in periodi diversi di un file archiviato
+n=0; while [ $n -lt 3 ]; do cat /mnt/Maildir/cur/m0 > /dev/null; sleep 1.2; n=$((n+1)); done
+# aspetta che il demone finisca la ridisposizione
+t=0; while [ $t -lt 30 ]; do grep -q "ordine fisico verificato" /tmp/d.log && break; sleep 1; t=$((t+1)); done
+sleep 2
+kill -TERM $DPID; wait $DPID; DRC=$?; echo "demone uscito con $DRC"
+sed 's/^/D| /' /tmp/d.log
+[ $DRC = 0 ] || fail "il demone e' uscito con $DRC"
+[ "$(sha256sum < /mnt/prog)" = "$ORIG" ] || fail "contenuto di prog cambiato"
+/mnt/prog x --noop || fail "prog non parte dopo la ridisposizione"
+[ "$(sha256sum < /mnt/data)" = "$DATA" ] || fail "contenuto di data cambiato"
+/hyperfs-ctl /mnt drop-cache /mnt/prog; /mnt/prog x --noop || fail "prog non parte a freddo"
+[ "$(sha256sum < /mnt/prog)" = "$ORIG" ] || fail "contenuto di prog cambiato a freddo"
+/hyperfs-ctl /mnt drop-cache /mnt/data; [ "$(sha256sum < /mnt/data)" = "$DATA" ] || fail "contenuto di data cambiato a freddo"
+/mnt/prog x --touch /mnt/data 7 || fail "applicazione dopo la ridisposizione"
+[ ! -e /mnt/.hyperfs-staging/*.tmp ] 2>/dev/null || fail "file di appoggio rimasti"
+sync; umount /mnt || fail umount
+rmmod hyperfs || fail rmmod
+dmesg | grep -iE 'BUG|WARNING|KASAN|lockdep|Oops|ABORT|CHECKSUM' || true
+RES=PASS

@@ -443,6 +443,21 @@ static ssize_t hfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return ret;
 }
 
+static ssize_t hfs_file_splice_read(struct file *file, loff_t *ppos, struct pipe_inode_info *pipe, size_t len, unsigned int flags)
+{
+	struct inode *inode = file_inode(file);
+	loff_t pos = *ppos;
+	ssize_t ret = filemap_splice_read(file, ppos, pipe, len, flags);
+
+	if (ret > 0) {
+		hfs_stat_add(inode, ST_READS, 1);
+		hfs_stat_add(inode, ST_BYTES_R, ret);
+		hfs_stats_touch(inode, false);
+		hfs_tele(inode, HFS_EV_READ, pos, ret);
+	}
+	return ret;
+}
+
 static ssize_t hfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -478,7 +493,7 @@ const struct file_operations hfs_file_fops = {
 	.read_iter	= hfs_file_read_iter,
 	.write_iter	= hfs_file_write_iter,
 	.mmap		= hfs_file_mmap,
-	.splice_read	= filemap_splice_read,
+	.splice_read	= hfs_file_splice_read,
 	.splice_write	= iter_file_splice_write,
 	.fsync		= hfs_fsync,
 	.unlocked_ioctl	= hfs_ioctl,

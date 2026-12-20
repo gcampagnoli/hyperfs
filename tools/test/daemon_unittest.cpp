@@ -1,0 +1,211 @@
+// Prove di unita' dei componenti dell'orchestratore (nessun volume HyperFS necessario).
+#include <cstdio>
+#include <algorithm>
+#include <cstring>
+#include <random>
+#include <set>
+#include "chunkstore.hpp"
+#include "groups.hpp"
+#include "launch.hpp"
+#include "policy.hpp"
+
+using namespace hfs;
+static int failures = 0;
+#define CHECK(c, ...) do { if (!(c)) { ++failures; fprintf(stderr, "FALLITO riga %d: %s -- ", __LINE__, #c); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+static std::vector<uint8_t> rnd(size_t n, unsigned seed) {
+    std::mt19937_64 g(seed); std::vector<uint8_t> v(n);
+    for (auto& b : v) b = (uint8_t)g();
+    return v;
+}
+static std::vector<uint8_t> text(size_t n, unsigned seed) {
+    static const char* w[] = {"the ", "quick ", "brown ", "fox ", "jumps ", "over ", "lazy ", "dog ", "mail ", "server ", "from ", "to ", "subject "};
+    std::mt19937 g(seed); std::vector<uint8_t> v;
+    while (v.size() < n) { const char* s = w[g() % 13]; v.insert(v.end(), s, s + strlen(s)); }
+    v.resize(n);
+    return v;
+}
+
+static void test_cdc() {
+    auto d = rnd(2 << 20, 1);
+    auto ch = cdc::split(d);
+    size_t sum = 0;
+    for (size_t i = 0; i < ch.size(); i++) {
+        CHECK(ch[i].len <= 32768, "chunk > max");
+        if (i + 1 < ch.size()) CHECK(ch[i].len >= 512, "chunk < min (%zu)", ch[i].len);
+        CHECK(ch[i].off == sum, "contiguita'");
+        sum += ch[i].len;
+    }
+    CHECK(sum == d.size(), "copertura");
+    double avg = (double)d.size() / ch.size();
+    CHECK(avg > 2500 && avg < 7000, "dimensione media %.0f fuori da [2500,7000]", avg);
+    CHECK(cdc::split(d).size() == ch.size(), "determinismo");
+    // resistenza allo scorrimento: 100 byte inseriti all'inizio cambiano solo i primi chunk
+    std::vector<uint8_t> d2 = rnd(100, 2);
+    d2.insert(d2.end(), d.begin(), d.end());
+    std::set<Hash> a, same;
+    for (auto c : ch) a.insert(blake3(std::span<const uint8_t>(d).subspan(c.off, c.len)));
+    size_t shared = 0, tot = 0;
+    for (auto c : cdc::split(d2)) { tot++; if (a.count(blake3(std::span<const uint8_t>(d2).subspan(c.off, c.len)))) shared++; }
+    CHECK(shared * 100 >= tot * 95, "solo %zu/%zu chunk condivisi dopo un inserimento", shared, tot);
+    std::vector<uint8_t> z(200000, 0);
+    for (auto c : cdc::split(z)) CHECK(c.len == 32768 || c.off + c.len == z.size(), "zeri: chunk %zu", c.len);
+    CHECK(cdc::split({}).empty(), "vuoto");
+}
+
+static void test_store() {
+    ChunkStore s;
+    ArchiveStats st;
+    auto t1 = text(300000, 3), r1 = rnd(200000, 4);
+    auto a = s.add(t1, st);
+    CHECK(st.stored < st.logical / 3, "il testo deve comprimersi: %llu/%llu", (unsigned long long)st.stored, (unsigned long long)st.logical);
+    ArchiveStats st2;
+    auto b = s.add(r1, st2);
+    CHECK(st2.raw_chunks == st2.new_chunks && st2.stored == r1.size(), "dati casuali: grezzi (%llu/%llu, stored %llu)", (unsigned long long)st2.raw_chunks, (unsigned long long)st2.new_chunks, (unsigned long long)st2.stored);
+    ArchiveStats st3;
+    auto c = s.add(t1, st3);
+    CHECK(st3.new_chunks == 0 && st3.stored == 0 && st3.dup_chunks == st3.chunks, "secondo inserimento tutto duplicato");
+    CHECK(s.restore(a) == t1 && s.restore(b) == r1 && s.restore(c) == t1, "ripristino byte per byte");
+    s.release(a);
+    CHECK(s.restore(c) == t1, "i chunk condivisi restano finche' c'e' un riferimento");
+    s.release(c);
+    bool thrown = false;
+    try { s.restore(a); } catch (const std::exception&) { thrown = true; }
+    CHECK(thrown, "ripristino di una ricetta liberata deve fallire");
+    ArchiveStats st4; auto e = s.add({}, st4);
+    CHECK(s.restore(e).empty(), "file vuoto");
+    auto tiny = text(100, 5); auto f = s.add(tiny, st4);
+    CHECK(s.restore(f) == tiny, "file piccolissimo");
+}
+
+static void test_policy() {
+    std::vector<uint8_t> sq = {'S','Q','L','i','t','e',' ','f','o','r','m','a','t',' ','3',0};
+    CHECK(classify("/m/x.db", sq) == Kind::Sqlite, "sqlite");
+    CHECK(classify("/m/x.db-wal", {}) == Kind::Sqlite, "wal");
+    std::vector<uint8_t> elf = {0x7f, 'E', 'L', 'F', 2};
+    CHECK(classify("/usr/bin/x", elf) == Kind::Elf, "elf");
+    std::vector<uint8_t> ml = {'R','e','t','u','r','n','-','P','a','t','h',':'};
+    CHECK(classify("/home/u/Maildir/cur/123", ml) == Kind::Mail, "mail");
+    CHECK(classify("/home/u/notes/123", ml) == Kind::Other, "stesse intestazioni fuori da una Maildir: altro");
+    CHECK(classify("/x", {}) == Kind::Other, "vuoto");
+
+    PolicyCfg c; c.idle_periods = 5; c.restore_hits = 3; c.window = 6; c.min_size = 100;
+    FileState s; s.kind = Kind::Mail; s.size = 1000;
+    int archived_at = -1;
+    for (int p = 1; p <= 10; p++) if (end_period(s, c) == Decision::Archive) { archived_at = p; break; }
+    CHECK(archived_at == 5, "archivia dopo esattamente 5 periodi inattivi (era %d)", archived_at);
+    // isteresi: un accesso isolato non ripristina
+    s.cur_hits = 1; CHECK(end_period(s, c) == Decision::None && s.archived, "un solo accesso non basta");
+    s.cur_hits = 1; CHECK(end_period(s, c) == Decision::None && s.archived, "due accessi non bastano");
+    s.cur_hits = 1; CHECK(end_period(s, c) == Decision::Restore && !s.archived, "tre accessi nella finestra ripristinano");
+    // tregua: dopo il ripristino niente archiviazione per 2*5 periodi
+    int again = -1;
+    for (int p = 1; p <= 30; p++) if (end_period(s, c) == Decision::Archive) { again = p; break; }
+    CHECK(again == 10, "tregua di 10 periodi (era %d)", again);
+    // una scrittura ripristina subito
+    FileState w; w.kind = Kind::Other; w.size = 1000; w.archived = true; w.cur_wrote = true;
+    CHECK(end_period(w, c) == Decision::Restore, "scrittura su file archiviato");
+    // mai archiviati
+    FileState db; db.kind = Kind::Sqlite; db.size = 1 << 20;
+    FileState bin; bin.kind = Kind::Elf; bin.size = 1 << 20;
+    FileState small; small.kind = Kind::Mail; small.size = 50;
+    for (int p = 0; p < 50; p++) CHECK(end_period(db, c) == Decision::None && end_period(bin, c) == Decision::None && end_period(small, c) == Decision::None, "mai archiviare db/elf/piccoli");
+    // un file usato regolarmente non si archivia mai
+    FileState act; act.kind = Kind::Mail; act.size = 1000;
+    for (int p = 0; p < 100; p++) { if (p % 4 == 0) act.cur_hits = 1; CHECK(end_period(act, c) == Decision::None, "file attivo"); }
+}
+
+// Testo con vocabolario ampio (parole casuali, quindi sequenze di 8 byte quasi tutte diverse fra un messaggio e l'altro).
+static std::vector<uint8_t> prose(size_t n, unsigned seed) {
+    std::mt19937 g(seed); std::vector<uint8_t> v;
+    while (v.size() < n) { int l = 3 + g() % 7; for (int i = 0; i < l; i++) v.push_back('a' + g() % 26); v.push_back(' '); }
+    v.resize(n);
+    return v;
+}
+
+static std::vector<uint8_t> mail(int family, unsigned seed) {
+    static const char* hdr[3] = {
+        "Return-Path: <news@alpha.example>\nReceived: from mx1.alpha.example (mx1.alpha.example [192.0.2.10]) by mail.local with ESMTPS id %u;\nList-Id: <alpha-announce.alpha.example>\nX-Mailer: AlphaMailer 3.1\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nSubject: Alpha weekly digest number %u\n\n",
+        "Return-Path: <billing@beta.example>\nReceived: from smtp.beta.example (smtp.beta.example [198.51.100.7]) by mail.local with ESMTP id %u;\nX-Beta-Invoice: yes\nMIME-Version: 1.0\nContent-Type: text/html; charset=utf-8\nSubject: Beta invoice reminder %u\n\n",
+        "Return-Path: <ci@gamma.example>\nReceived: from build.gamma.example (build.gamma.example [203.0.113.5]) by mail.local with ESMTP id %u;\nX-CI-Status: failed\nMIME-Version: 1.0\nContent-Type: text/plain; charset=us-ascii\nSubject: Gamma build %u status report\n\n"};
+    char h[800];
+    snprintf(h, sizeof h, hdr[family], seed, seed);
+    std::vector<uint8_t> v(h, h + strlen(h));
+    auto body = prose(300 + seed % 500, seed * 7 + family);
+    v.insert(v.end(), body.begin(), body.end());
+    return v;
+}
+
+static void test_groups() {
+    std::vector<std::vector<uint8_t>> mails;
+    std::vector<int> fam;
+    for (unsigned i = 0; i < 90; i++) { int f = (i * 7) % 3; mails.push_back(mail(f, i + 1)); fam.push_back(f); }
+    std::vector<std::vector<uint64_t>> sk;
+    for (auto& m : mails) sk.push_back(sketch(m));
+    auto g = build_hypergraph(sk);
+    CHECK(g.n == 90 && !g.edges.empty(), "ipergrafo");
+    auto part = partition(g, 3);
+    std::vector<int> rr(90);
+    for (int i = 0; i < 90; i++) rr[i] = (i / 30) % 3;      // blocchi non correlati con la famiglia (che segue i % 3)
+    uint64_t good = cut_cost(g, part, 3), base = cut_cost(g, rr, 3);
+    CHECK(good < base, "il taglio deve migliorare: %llu vs %llu", (unsigned long long)good, (unsigned long long)base);
+    size_t cnt[3] = {0, 0, 0};
+    for (int p : part) cnt[p]++;
+    for (int p = 0; p < 3; p++) CHECK(cnt[p] <= 38 && cnt[p] > 0, "equilibrio: gruppo %d ha %zu", p, cnt[p]);
+    // purezza: ogni gruppo dominato da una famiglia
+    size_t pure = 0;
+    for (int p = 0; p < 3; p++) { size_t c[3] = {0, 0, 0}; for (int i = 0; i < 90; i++) if (part[i] == p) c[fam[i]]++; pure += std::max(c[0], std::max(c[1], c[2])); }
+    CHECK(pure >= 72, "purezza dei gruppi %zu/90", pure);
+    // dizionario: guadagno sul campione di VALUTAZIONE, separato da quello di addestramento
+    std::vector<std::vector<uint8_t>> grp;
+    for (int i = 0; i < 90; i++) if (part[i] == part[0]) grp.push_back(mails[i]);
+    auto r = train_and_eval(0, grp);
+    CHECK(r.train + r.eval == r.files && r.train >= 8, "campioni %zu+%zu", r.train, r.eval);
+    CHECK(r.accepted && r.gain() > 0.10, "il dizionario deve aiutare su posta simile: guadagno %.1f%%", 100 * r.gain());
+    // dati casuali: nessun guadagno => scartato
+    std::vector<std::vector<uint8_t>> noise;
+    for (unsigned i = 0; i < 40; i++) noise.push_back(rnd(800, 100 + i));
+    auto rn = train_and_eval(1, noise);
+    CHECK(!rn.accepted, "dizionario accettato su dati casuali (guadagno %.1f%%)", 100 * rn.gain());
+    auto few = train_and_eval(2, std::vector<std::vector<uint8_t>>(mails.begin(), mails.begin() + 5));
+    CHECK(!few.accepted && few.dict_size == 0, "pochi campioni: nessun dizionario");
+}
+
+static hfs_event ev(uint16_t type, uint64_t ns, uint64_t ino, uint32_t pid, uint64_t page = 0) {
+    hfs_event e{}; e.type = type; e.ns = ns; e.ino = ino; e.pid = pid; e.off = page * 4096; e.len = 4096; return e;
+}
+static void test_launch() {
+    LaunchTracer t;
+    t.window_ns = 1'000'000'000ULL;
+    // quattro lanci del programma 10; il file 20 viene letto grossomodo nello stesso ordine; la pagina 99 compare una volta sola
+    std::vector<std::vector<uint64_t>> runs = {{5, 1, 9, 2, 7}, {5, 1, 2, 9, 7}, {5, 1, 9, 2, 7, 99}, {5, 9, 1, 2, 7}};
+    uint64_t now = 1000;
+    for (size_t i = 0; i < runs.size(); i++) {
+        uint32_t pid = 100 + i;
+        t.feed(ev(HFS_EV_OPEN_EXEC, now, 10, pid));
+        for (uint64_t p : runs[i]) t.feed(ev(HFS_EV_READAHEAD, ++now, 20, pid, p));
+        t.feed(ev(HFS_EV_READAHEAD, ++now, 30, pid, 3));           // un'altra libreria
+        t.feed(ev(HFS_EV_READAHEAD, ++now, 20, pid + 1000, 42));   // altro processo: ignorato
+        now += 2'000'000'000ULL;
+        t.expire(now);
+    }
+    CHECK(t.launches(10) == 4, "lanci %zu", t.launches(10));
+    auto plan = t.plan(10);
+    CHECK(plan.size() == 2, "file nel piano %zu", plan.size());
+    auto& o = plan[20];
+    CHECK(!o.empty() && o.front() == 5 && o.back() == 7, "ordine mediano: inizia con 5 e finisce con 7");
+    CHECK(std::find(o.begin(), o.end(), 99) == o.end() && std::find(o.begin(), o.end(), 42) == o.end(), "pagine viste una volta e di altri processi escluse");
+    CHECK(std::set<uint64_t>(o.begin(), o.end()) == std::set<uint64_t>({1, 2, 5, 7, 9}), "insieme di pagine");
+    // letture oltre la finestra non contano
+    t.feed(ev(HFS_EV_OPEN_EXEC, now, 11, 500));
+    t.feed(ev(HFS_EV_READAHEAD, now + 5'000'000'000ULL, 20, 500, 8));
+    t.expire(now + 10'000'000'000ULL);
+    CHECK(t.launches(11) == 0, "sessione senza letture valide non conta");
+}
+
+int main() {
+    test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
+    printf("UNITTEST_OK\n");
+    return 0;
+}

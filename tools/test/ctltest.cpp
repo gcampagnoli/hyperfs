@@ -237,6 +237,20 @@ static void phase2(const std::string& state) {
 
 int main(int argc, char** argv) try {
     if (argc >= 3 && std::string(argv[2]) == "--noop") return 0;
+    if (argc >= 5 && std::string(argv[2]) == "--touch") {
+        // simula l'avvio di un'applicazione: legge 150 pagine di un file in un ordine fisso ma non sequenziale
+        int fd = ::open(argv[3], O_RDONLY);
+        if (fd < 0) return 3;
+        struct stat st; ::fstat(fd, &st);
+        std::vector<uint64_t> pages(st.st_size / 4096);
+        for (size_t i = 0; i < pages.size(); i++) pages[i] = i;
+        std::mt19937 g(atoi(argv[4]));
+        std::shuffle(pages.begin(), pages.end(), g);
+        pages.resize(std::min<size_t>(150, pages.size()));
+        char b;
+        for (uint64_t p : pages) if (::pread(fd, &b, 1, p * 4096) < 0) return 4;
+        return 0;
+    }
     if (argc < 4) { fprintf(stderr, "uso: hyperfs-ctltest <mnt> phase1|phase2 <stato>\n"); return 2; }
     M = argv[1];
     std::string ph = argv[2];

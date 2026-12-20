@@ -1,6 +1,6 @@
 # HyperFS — stato dello sviluppo (server di prova, 20/12/2026)
 
-**Fasi chiuse: F0–F3 e F4 (interfaccia per l'orchestratore, vedi in fondo).**
+**Fasi chiuse: F0–F3, F4 (interfaccia per l'orchestratore) e F5 (orchestratore `hyperfsd`, con i limiti dichiarati in fondo).**
 
 ## Fatto
 
@@ -191,3 +191,43 @@ Tutte le prove di F2/F3 sono state rieseguite dopo F4 (dist e debug, KASAN/lockd
 - Il kernel crea INLINE solo i symlink (i file INLINE nascono da `hyperfs-import`); `PROMOTE` quindi agisce solo su quelli.
 - La generazione `gen` di un inode non cambia a ogni scrittura nella stessa transazione: la sicurezza dello
   scambio poggia sul confronto dei byte, non sulla sola generazione.
+
+
+## F5: orchestratore `hyperfsd` (C++23, `user/daemon/`)
+
+Ogni funzione ha il suo flag (`--archive`, `--restore`, `--groups`, `--launch`: `off|sim|apply`), predefinito **sim**
+(riporta le decisioni senza applicarle). `archive/restore=apply` sono rifiutati con un messaggio: il kernel non ha foglie PACKED.
+**Solo `--launch apply` modifica il volume** (ridisposizione dei blocchi di un file tramite file di appoggio + `SWAP_LEAF`).
+
+| Funzione | Stato |
+|---|---|
+| Eventi e stato per file | Legge l'anello via ioctl, ignora gli eventi del demone stesso, mappa inode→percorso con una scansione (al piu' una al secondo), salva lo stato in un file di testo. |
+| Classificazione | SQLite (intestazione, `-wal/-shm/-journal`), ELF, posta (Maildir + intestazioni RFC 5322), altro. |
+| Inattivita' con isteresi | `end_period`: archivia dopo N periodi inattivi; ripristina solo con K accessi nella finestra o una scrittura; dopo un ripristino parte una tregua di 2N periodi. DB, ELF e file piccoli non si archiviano mai. |
+| Archiviazione (**simulata**) | FastCDC 512 B/4 KiB/32 KiB (normalizzazione 2), BLAKE3 (1.5.5, FetchContent), zstd livello 3, dati grezzi se il guadagno e' sotto il 10%, deduplica per hash, ricette. |
+| Ripristino (**simulato**) | Ricostruisce dalla ricetta verificando hash di ogni chunk e dell'intero file; confronta con il file attuale. |
+| Gruppi e dizionari (**simulati**) | Ipergrafo da sketch bottom-64 di sequenze di 8 byte (iperarchi troppo comuni scartati), partizionatore **interno** greedy con semi lontani + raffinamento sul guadagno esatto della metrica (connettivita'-1), ZDICT addestrato sui file di posto pari e valutato su quelli di posto dispari; dizionario accettato solo con guadagno >= 5% sul campione di valutazione. |
+| Aree di lancio (**apply**) | Raccoglie i `READAHEAD` dei primi 3 s dopo ogni `OPEN_EXEC` dello stesso pid, calcola l'ordine **mediano** (solo pagine viste in almeno meta' dei lanci), scrive un file di appoggio con le pagine in quell'ordine (`sync_file_range` pagina per pagina, cosi' l'allocatore le mette in sequenza), `SWAP_LEAF`, verifica con `FIBMAP`. Ripianifica solo quando i lanci osservati raddoppiano. |
+
+`hyperfsd analyze <cartella>` esegue classificazione, archiviazione simulata con prova di ripristino byte per byte e
+gruppi/dizionari su una cartella qualsiasi, senza modificarla.
+
+### Prove F5
+- `hyperfd-unittest` (`tools/test/daemon_unittest.cpp`, sull'host, nessun volume): limiti di dimensione e determinismo di FastCDC, resistenza
+  all'inserimento (>= 95% di chunk condivisi), dedup/dati grezzi/ripristino/rilascio dell'archivio, classificazione, tempi esatti e isteresi
+  della politica, qualita' del partizionamento (taglio migliore di una ripartizione non correlata, equilibrio, purezza >= 80%), dizionario
+  utile su posta simile e scartato su dati casuali o con pochi campioni, ordine mediano e finestra delle aree di lancio.
+- `tools/vm/run-vm-daemon-test.sh`: nella VM il demone gira su un volume vero; un programma eseguito 5 volte legge 150 pagine di un file
+  in ordine sparso; il demone ridispone il file (contenuto verificato dal kernel, ordine fisico verificato con `FIBMAP`), il contenuto
+  resta identico a caldo e a freddo, l'applicazione riparte, nessun file di appoggio resta; la posta inattiva viene "archiviata" in
+  simulazione e riportata in uso dopo tre letture; il database SQLite e il programma non vengono mai archiviati; `fsck` pulito.
+
+### Cosa NON c'e' in F5 (onesta')
+- **Mt-KaHyPar non e' integrato** (richiede TBB e hwloc, non installati): c'e' un partizionatore greedy interno dietro la stessa interfaccia.
+  Sul corpus sintetico fa meglio di una ripartizione a rotazione, ma non e' confrontato con Mt-KaHyPar ne' provato su posta reale.
+- **Archiviazione e ripristino NON modificano il volume:** il kernel non ha le foglie PACKED/CHUNK/DICT, quindi i file non occupano
+  meno spazio. I numeri (spazio risparmiato, guadagno dei dizionari) sono stime su dati letti, non misure su disco.
+- **Aree di lancio per singolo file:** niente regione fisica comune a piu' file; l'ordine e' ricavato dai soli eventi di `READAHEAD`
+  (se la pagina era gia' in cache non compare). Sul disco di prova (immagine su file, KVM) non e' stato misurato alcun guadagno di tempo.
+- Il demone non e' un servizio (nessun unit file); lo stato salvato non conserva l'archivio simulato (e' in memoria).
+- Nessuna prova su posta reale e nessuna misura di prestazioni: i criteri della fase F6 restano da soddisfare.
