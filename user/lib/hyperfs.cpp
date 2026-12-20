@@ -34,10 +34,10 @@ u32 crc32c(u32 seed, std::span<const u8> data) {
     return c;
 }
 
-u64 name_hash(std::string_view name) {   // FNV-1a 64 bit
+u64 name_hash(std::string_view name) {   // FNV-1a 64 bit, ridotto a 62 bit (cookie di readdir = loff_t)
     u64 h = 0xcbf29ce484222325ULL;
     for (unsigned char c : name) { h ^= c; h *= 0x100000001b3ULL; }
-    return h;
+    return h & HFS_NAME_HASH_MASK;
 }
 
 u64 now_ns() {

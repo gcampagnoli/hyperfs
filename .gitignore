@@ -1,0 +1,9 @@
+user/build/
+kmod/*.o
+kmod/*.ko
+kmod/*.mod
+kmod/*.mod.c
+kmod/.*.cmd
+kmod/modules.order
+kmod/Module.symvers
+kmod/.tmp_versions

@@ -35,6 +35,12 @@ typedef uint8_t hfs_u8;
 #define HFS_MAX_NAME		255
 #define HFS_FORMAT_VERSION	1
 
+/* Offset delle voci DIR_ENTRY = FNV-1a 64 bit del nome AND maschera (+ sondaggio lineare).
+ * 62 bit: il cookie di readdir (2 + offset) deve stare in un loff_t positivo. */
+#define HFS_NAME_HASH_MASK	0x3fffffffffffffffULL
+#define HFS_FNV_OFFSET		0xcbf29ce484222325ULL
+#define HFS_FNV_PRIME		0x100000001b3ULL
+
 /* Tipi di elemento (campo type della chiave). */
 enum hfs_item_type {
 	HFS_INODE_ITEM		= 1,
