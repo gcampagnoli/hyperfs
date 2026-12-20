@@ -19,8 +19,16 @@ static struct inode *hfs_alloc_inode(struct super_block *sb)
 
 	if (!hi)
 		return NULL;
+	int i;
+
 	hi->leaf_type = HFS_LEAF_PLAIN;
 	hi->gen = 0;
+	hi->class_id = 0;
+	atomic_set(&hi->opens, 0);
+	atomic_set(&hi->st_dirty, 0);
+	hi->st_persisted = jiffies;
+	for (i = 0; i < ST_N; i++)
+		atomic64_set(&hi->st[i], 0);
 	return &hi->vfs_inode;
 }
 
@@ -73,6 +81,7 @@ static void hfs_free_sbi(struct super_block *sb)
 	kvfree(sbi->used_map);
 	kvfree(sbi->pending_map);
 	kfree(sbi->orphans);
+	hfs_free_ring(sbi);
 	if (sbi->io)
 		hfs_io_put(sbi->io);
 	kfree(sbi);
@@ -139,6 +148,7 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -ENOMEM;
 	sbi->sb = sb;
 	init_rwsem(&sbi->tree_lock);
+	spin_lock_init(&sbi->ev_lock);
 	sbi->io = kzalloc(sizeof(*sbi->io), GFP_KERNEL);
 	if (!sbi->io)
 		return -ENOMEM;

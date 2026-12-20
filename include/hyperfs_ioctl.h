@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * HyperFS - interfaccia fra modulo e orchestratore (F4).
+ *
+ * Gli ioctl si emettono su un descrittore qualsiasi del volume (di solito la radice): gli inode si
+ * indicano per numero. Quelli che modificano richiedono CAP_SYS_ADMIN.
+ */
+#ifndef HYPERFS_IOCTL_H
+#define HYPERFS_IOCTL_H
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#include <linux/ioctl.h>
+#else
+#include <linux/types.h>
+#include <sys/ioctl.h>
+#endif
+
+#define HFS_IOC_MAGIC		'H'
+
+/* ---- eventi (anello per volume, 4096 voci; se l'orchestratore e' lento le voci vecchie si perdono) ---- */
+enum hfs_event_type {
+	HFS_EV_OPEN = 1,	/* apertura normale */
+	HFS_EV_OPEN_EXEC,	/* apertura per esecuzione (FMODE_EXEC) */
+	HFS_EV_MMAP_EXEC,	/* mmap con PROT_EXEC */
+	HFS_EV_READ,		/* off, len: intervallo letto dall'utente */
+	HFS_EV_WRITE,		/* off, len: intervallo scritto */
+	HFS_EV_READAHEAD,	/* off, len: pagina letta dal DISCO (non dalla cache) */
+	HFS_EV_CLOSE,
+};
+
+struct hfs_event {
+	__u64 seq;		/* numero progressivo, da 0 */
+	__u64 ns;		/* CLOCK_MONOTONIC */
+	__u64 ino;
+	__u64 gen;		/* generazione dell'inode */
+	__u64 off;
+	__u32 len;
+	__u32 pid;
+	__u32 comm_hash;	/* FNV-1a 32 bit del nome del processo */
+	__u16 type;
+	__u16 flags;
+};
+
+#define HFS_RING_ENTRIES	4096
+
+struct hfs_ioc_events {
+	__u64 since;		/* in: primo numero richiesto */
+	__u64 buf;		/* in: puntatore a hfs_event[max] */
+	__u32 max;		/* in */
+	__u32 nret;		/* out */
+	__u64 next;		/* out: da passare come since la prossima volta */
+	__u64 dropped;		/* out: voci perse (sovrascritte prima di essere lette) in totale */
+};
+
+/* ---- informazioni sul volume ---- */
+struct hfs_ioc_info {
+	__u64 gen;		/* generazione committata */
+	__u64 total_blocks;
+	__u64 free_blocks;	/* subito usabili */
+	__u64 pending_blocks;	/* liberati nella transazione corrente, usabili dopo il commit */
+	__u64 used_blocks;
+	__u64 ev_next;		/* prossimo numero di evento */
+	__u64 ev_dropped;
+	__u32 block_size;
+	__u32 telemetry;	/* 1 se attiva */
+	__u32 ring_entries;
+	__u32 rotational;	/* dal profilo del supporto */
+	__u32 profile_measured;
+	__u32 rand_read_ns;
+	__u32 seq_read_ns;
+	__u8  uuid[16];
+};
+
+/* ---- contatori per inode (persistenti: item STATS) ---- */
+struct hfs_ioc_stat {
+	__u64 ino;		/* in */
+	__u64 gen;		/* out: generazione (per SWAP_LEAF) */
+	__u64 size;
+	__u64 nbytes;
+	__u64 reads, writes, opens, execs;
+	__u64 bytes_read, bytes_written, disk_reads;
+	__u64 last_access_ns;	/* CLOCK_REALTIME */
+	__u64 last_write_ns;
+	__u32 leaf_type;
+	__u32 class_id;
+	__u32 open_count;	/* aperture in questo momento */
+	__u32 pad;
+};
+
+struct hfs_ioc_class { __u64 ino; __u32 class_id; __u32 pad; };
+
+/*
+ * Scambio verificato: l'inode `staging` contiene (scritto con scritture normali) la nuova disposizione
+ * dello stesso contenuto di `ino`. Il kernel richiede: stessa dimensione, generazione di `ino` uguale a
+ * expect_gen, nessuno dei due aperto, contenuto IDENTICO byte per byte (letto con verifica dei checksum);
+ * poi scambia le estensioni e il tipo di foglia in UNA transazione. `staging` conserva le vecchie
+ * estensioni (l'orchestratore lo cancella). Errori: ESTALE generazione, EBUSY aperto, EINVAL
+ * dimensione/tipo, EILSEQ contenuto diverso, ENOSPC, EPERM.
+ */
+struct hfs_ioc_swap {
+	__u64 ino;
+	__u64 expect_gen;
+	__u64 staging_ino;
+	__u32 flags;		/* 0 */
+	__u32 pad;
+};
+
+struct hfs_ioc_promote { __u64 ino; __u32 leaf_type; __u32 pad; };	/* out: tipo di foglia dopo */
+struct hfs_ioc_ino { __u64 ino; };
+
+#define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
+#define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
+#define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
+#define HYPERFS_IOC_GET_STATS		_IOWR(HFS_IOC_MAGIC, 4, struct hfs_ioc_stat)
+#define HYPERFS_IOC_SET_CLASS		_IOW(HFS_IOC_MAGIC, 5, struct hfs_ioc_class)
+#define HYPERFS_IOC_SWAP_LEAF		_IOW(HFS_IOC_MAGIC, 6, struct hfs_ioc_swap)
+#define HYPERFS_IOC_PROMOTE		_IOWR(HFS_IOC_MAGIC, 7, struct hfs_ioc_promote)
+#define HYPERFS_IOC_DROP_CACHED		_IOW(HFS_IOC_MAGIC, 8, struct hfs_ioc_ino)
+
+#endif

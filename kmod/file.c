@@ -164,6 +164,8 @@ static int hfs_read_block_folio(struct inode *inode, struct folio *folio)
 	bio->bi_end_io = hfs_end_read_bio;
 	bio->bi_private = (void *)(unsigned long)crc;
 	bio_add_folio_nofail(bio, folio, HFS_BLOCK_SIZE, 0);
+	hfs_stat_add(inode, ST_DISK_READS, 1);
+	hfs_tele(inode, HFS_EV_READAHEAD, folio_pos(folio), folio_size(folio));
 	submit_bio(bio);
 	return 0;
 }
@@ -405,12 +407,80 @@ const struct inode_operations hfs_file_iops = {
 	.listxattr	= hfs_listxattr,
 };
 
+static int hfs_file_open(struct inode *inode, struct file *file)
+{
+	struct hfs_inode_info *hi = HFS_I(inode);
+	bool exec = (file->f_mode & FMODE_EXEC) || (file->f_flags & __FMODE_EXEC);
+
+	atomic_inc(&hi->opens);
+	hfs_stat_add(inode, ST_OPENS, 1);
+	if (exec)
+		hfs_stat_add(inode, ST_EXECS, 1);
+	hfs_stats_touch(inode, false);
+	hfs_tele(inode, exec ? HFS_EV_OPEN_EXEC : HFS_EV_OPEN, 0, 0);
+	return 0;
+}
+
+static int hfs_file_release(struct inode *inode, struct file *file)
+{
+	atomic_dec(&HFS_I(inode)->opens);
+	hfs_tele(inode, HFS_EV_CLOSE, 0, 0);
+	return 0;
+}
+
+static ssize_t hfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t pos = iocb->ki_pos;
+	ssize_t ret = generic_file_read_iter(iocb, to);
+
+	if (ret > 0) {
+		hfs_stat_add(inode, ST_READS, 1);
+		hfs_stat_add(inode, ST_BYTES_R, ret);
+		hfs_stats_touch(inode, false);
+		hfs_tele(inode, HFS_EV_READ, pos, ret);
+	}
+	return ret;
+}
+
+static ssize_t hfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t pos = iocb->ki_pos;
+	ssize_t ret = generic_file_write_iter(iocb, from);
+
+	if (ret > 0) {
+		hfs_stat_add(inode, ST_WRITES, 1);
+		hfs_stat_add(inode, ST_BYTES_W, ret);
+		hfs_stats_touch(inode, true);
+		hfs_tele(inode, HFS_EV_WRITE, iocb->ki_flags & IOCB_APPEND ? i_size_read(inode) - ret : pos, ret);
+	}
+	return ret;
+}
+
+static int hfs_file_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct inode *inode = file_inode(file);
+	int ret = generic_file_mmap(file, vma);
+
+	if (!ret && (vma->vm_flags & VM_EXEC)) {
+		hfs_stat_add(inode, ST_EXECS, 1);
+		hfs_stats_touch(inode, false);
+		hfs_tele(inode, HFS_EV_MMAP_EXEC, (u64)vma->vm_pgoff << PAGE_SHIFT, vma->vm_end - vma->vm_start);
+	}
+	return ret;
+}
+
 const struct file_operations hfs_file_fops = {
 	.llseek		= generic_file_llseek,
-	.read_iter	= generic_file_read_iter,
-	.write_iter	= generic_file_write_iter,
-	.mmap		= generic_file_mmap,
+	.open		= hfs_file_open,
+	.release	= hfs_file_release,
+	.read_iter	= hfs_file_read_iter,
+	.write_iter	= hfs_file_write_iter,
+	.mmap		= hfs_file_mmap,
 	.splice_read	= filemap_splice_read,
 	.splice_write	= iter_file_splice_write,
 	.fsync		= hfs_fsync,
+	.unlocked_ioctl	= hfs_ioctl,
+	.compat_ioctl	= hfs_ioctl,
 };

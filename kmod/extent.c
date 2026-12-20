@@ -233,3 +233,129 @@ int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *
 	kfree(buf);
 	return ret;
 }
+
+/* ---- scambio delle estensioni fra due inode ---- */
+
+struct xitem {
+	u8 type;
+	u64 off;
+	u32 len;
+	u8 *data;
+};
+
+#define SWAP_MAX_ITEMS	8192
+
+static void free_items(struct xitem *v, u32 n)
+{
+	while (n--)
+		kfree(v[n].data);
+	kvfree(v);
+}
+
+/* Legge tutti gli elementi FILE_EXTENT e CSUM di un inode. */
+static int collect_items(struct super_block *sb, u64 ino, struct xitem **out, u32 *nout)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, 0);
+	struct xitem *v;
+	u32 n = 0;
+	int ret;
+
+	v = kvcalloc(SWAP_MAX_ITEMS, sizeof(*v), GFP_NOFS);
+	if (!v)
+		return -ENOMEM;
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	while (!ret) {
+		const void *data;
+		u32 len;
+
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (ret)
+			break;
+		if (le64_to_cpu(key.objectid) != ino || key.type < HFS_FILE_EXTENT_ITEM || key.type > HFS_CSUM_ITEM)
+			break;
+		if (n >= SWAP_MAX_ITEMS || len > HFS_MAX_ITEM_DATA + 32) {
+			ret = -EFBIG;
+			break;
+		}
+		v[n].data = kmemdup(data, len, GFP_NOFS);
+		if (!v[n].data) {
+			ret = -ENOMEM;
+			break;
+		}
+		v[n].type = key.type;
+		v[n].off = le64_to_cpu(key.offset);
+		v[n].len = len;
+		n++;
+		ret = hfs_cursor_next(&c);
+	}
+	hfs_cursor_release(&c);
+	if (ret == -ENOENT)
+		ret = 0;
+	if (ret) {
+		free_items(v, n);
+		return ret;
+	}
+	*out = v;
+	*nout = n;
+	return 0;
+}
+
+static int put_items(struct super_block *sb, u64 ino, struct xitem *v, u32 n)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		struct hfs_key k = hfs_mkkey(ino, v[i].type, v[i].off);
+
+		ret = hfs_item_insert(sb, &k, v[i].data, v[i].len);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int del_items(struct super_block *sb, u64 ino, struct xitem *v, u32 n)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		struct hfs_key k = hfs_mkkey(ino, v[i].type, v[i].off);
+
+		ret = hfs_item_delete(sb, &k);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+int hfs_swap_extents(struct super_block *sb, u64 a, u64 b)
+{
+	struct xitem *va = NULL, *vb = NULL;
+	u32 na = 0, nb = 0;
+	int ret;
+
+	if (HFS_SB(sb)->free_blocks < HFS_RESERVE_BLOCKS + 64)
+		return -ENOSPC;
+	ret = collect_items(sb, a, &va, &na);
+	if (ret)
+		return ret;
+	ret = collect_items(sb, b, &vb, &nb);
+	if (ret)
+		goto out;
+	ret = del_items(sb, a, va, na);
+	if (!ret)
+		ret = del_items(sb, b, vb, nb);
+	if (!ret)
+		ret = put_items(sb, a, vb, nb);
+	if (!ret)
+		ret = put_items(sb, b, va, na);
+out:
+	if (vb)
+		free_items(vb, nb);
+	free_items(va, na);
+	return ret;
+}

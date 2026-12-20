@@ -589,6 +589,8 @@ const struct file_operations hfs_dir_fops = {
 	.read		= generic_read_dir,
 	.iterate_shared	= hfs_readdir,
 	.fsync		= hfs_fsync,
+	.unlocked_ioctl	= hfs_ioctl,
+	.compat_ioctl	= hfs_ioctl,
 };
 
 const struct inode_operations hfs_symlink_iops = {

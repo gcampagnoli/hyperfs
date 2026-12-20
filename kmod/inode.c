@@ -127,8 +127,14 @@ static int hfs_fill_inode(struct inode *inode)
 	i_size_write(inode, le64_to_cpu(d.size));
 	inode->i_blocks = le64_to_cpu(d.nbytes) >> 9;
 	HFS_I(inode)->leaf_type = d.leaf_type;
+	HFS_I(inode)->class_id = d.class_id;
 	HFS_I(inode)->gen = le64_to_cpu(d.gen);
 	set_times(inode, &d);
+	if (S_ISREG(mode)) {
+		down_read(&sbi->tree_lock);
+		hfs_stats_load(inode);
+		up_read(&sbi->tree_lock);
+	}
 
 	switch (mode & S_IFMT) {
 	case S_IFREG: case S_IFDIR:
@@ -214,6 +220,7 @@ static void inode_to_item(struct inode *inode, struct hfs_inode_item *d)
 	d->uid = cpu_to_le32(i_uid_read(inode));
 	d->gid = cpu_to_le32(i_gid_read(inode));
 	d->leaf_type = HFS_I(inode)->leaf_type;
+	d->class_id = HFS_I(inode)->class_id;
 }
 
 /* Scrive (o crea) l'elemento INODE. tree_lock in scrittura. */
@@ -242,7 +249,9 @@ int hfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	ret = hfs_item_update(sb, &key, &d, sizeof(d));	/* se l'elemento non c'e' piu' l'inode e' stato cancellato */
 	if (ret == -ENOENT)
 		ret = 0;
-	else if (ret)
+	else if (!ret && inode->i_nlink)
+		ret = hfs_stats_store(inode);
+	if (ret)
 		hfs_abort(sb, "aggiornamento inode", ret);
 	hfs_end(sb);
 	return ret;
@@ -261,7 +270,7 @@ void hfs_evict_inode(struct inode *inode)
 			int ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
 
 			if (!ret)
-				ret = hfs_drop_xattrs(sb, inode->i_ino);
+				ret = hfs_drop_aux_items(sb, inode->i_ino);
 			if (!ret)
 				ret = hfs_item_delete(sb, &key);
 			if (ret && ret != -ENOENT)
@@ -275,7 +284,7 @@ void hfs_evict_inode(struct inode *inode)
 /* ------------------------------------------------------------------ truncate / setattr */
 
 /* Converte un file INLINE in PLAIN scrivendo subito la pagina 0 in un blocco (nella stessa transazione). */
-static int hfs_convert_inline(struct inode *inode)
+int hfs_convert_inline(struct inode *inode)
 {
 	struct folio *folio;
 	int ret;

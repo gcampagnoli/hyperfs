@@ -384,6 +384,11 @@ struct Fsck {
                     xattr_owners.insert(k.objectid);
                 } catch (Error& e) { err(e.what()); }
                 break;
+            case HFS_STATS_ITEM:
+                if (d.size() != sizeof(hfs_stats_item)) err("STATS di " + std::to_string(k.objectid) + ": lunghezza errata");
+                if (k.offset != 0) err("STATS con offset non zero");
+                xattr_owners.insert(k.objectid);
+                break;
             default: warn("elemento di tipo sconosciuto " + std::to_string(k.type)); break;
             }
             return true;
@@ -391,7 +396,7 @@ struct Fsck {
         if (!inodes.count(HFS_ROOT_INO)) { err("manca l'inode radice"); return; }
         if ((inodes[HFS_ROOT_INO].mode & S_IFMT) != S_IFDIR) err("la radice non e' una directory");
 
-        for (u64 o : xattr_owners) if (!inodes.count(o)) err("xattr di un inode inesistente: " + std::to_string(o));
+        for (u64 o : xattr_owners) if (!inodes.count(o)) err("xattr/STATS di un inode inesistente: " + std::to_string(o));
         for (auto& e : dents) {
             auto it = inodes.find(e.ino);
             if (it == inodes.end()) { err("voce in dir " + std::to_string(e.dir) + " punta all'inode inesistente " + std::to_string(e.ino)); continue; }

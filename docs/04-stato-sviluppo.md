@@ -1,5 +1,7 @@
 # HyperFS — stato dello sviluppo (server di prova, 20/12/2026)
 
+**Fasi chiuse: F0–F3 e F4 (interfaccia per l'orchestratore, vedi in fondo).**
+
 ## Fatto
 
 | Fase | Stato | Dove |
@@ -136,3 +138,56 @@ dist e 8 su quello di debug.
 - **Collisioni di hash nelle directory:** con nomi che collidono `readdir` puo' ripetere nomi se il buffer
   finisce a meta' elemento (probabilita' trascurabile con 62 bit).
 - Prestazioni: nessuna misura; il montaggio in scrittura visita l'intero albero.
+
+
+## F4: telemetria e interfaccia per l'orchestratore (fatto, con limiti dichiarati)
+
+Header condiviso `include/hyperfs_ioctl.h`; modulo `kmod/telemetry.c`; client C++23 `user/lib/hyperfs_ctl.hpp`
+(classe `hfs::Control`) e riga di comando `hyperfs-ctl`. Gli ioctl si emettono su un descrittore qualsiasi del
+volume; quelli che modificano richiedono `CAP_SYS_ADMIN` (verificato: un utente senza privilegi ottiene `EPERM`).
+
+| ioctl | Cosa fa |
+|---|---|
+| `INFO` | generazione, blocchi totali/liberi/in attesa/usati, stato della telemetria, profilo del supporto |
+| `SET_TELEMETRY` | accende/spegne l'anello (spento: nessun costo oltre ai contatori) |
+| `EVENTS` | legge dall'anello (4096 voci) a partire da un numero progressivo; dichiara le voci perse |
+| `GET_STATS` | contatori per inode, generazione, tipo di foglia, classe, aperture correnti |
+| `SET_CLASS` | assegna un numero di classe a un inode (campo `class_id` dell'inode) |
+| `SWAP_LEAF` | scambio verificato (vedi sotto) |
+| `PROMOTE` | riporta un file INLINE alla foglia di riserva PLAIN |
+| `DROP_CACHED` | scrive e scarta la page cache di un inode |
+
+**Eventi:** `OPEN`, `OPEN_EXEC`, `MMAP_EXEC`, `READ` e `WRITE` (con intervallo), `READAHEAD` (pagina letta dal
+disco, non dalla cache), `CLOSE`; ognuno con ns monotonico, inode, generazione, pid e hash FNV del nome del processo.
+
+**Contatori persistenti:** nuovo item `STATS` (tipo 6, chiave `(ino, STATS, 0)`) con letture, scritture, aperture,
+esecuzioni, byte, letture da disco, ultimo accesso/scrittura. Si scrivono quando l'inode viene salvato (writeback,
+`sync`, smontaggio): un inode solo letto viene segnato sporco, quindi **una lettura può causare una scrittura**.
+Eliminati con l'inode. `fsck` li valida. Il formato guadagna anche `class_id` nell'inode (era padding).
+
+**`SWAP_LEAF`:** il file di appoggio contiene, scritto con scritture normali, una nuova disposizione dello stesso
+contenuto. Il kernel richiede stessa dimensione, generazione attesa uguale (`ESTALE`), nessuno dei due aperto
+(`EBUSY`), poi **confronta il contenuto byte per byte** leggendo dalla page cache (quindi con i checksum verificati;
+`EILSEQ` se differisce) e scambia estensioni, checksum, tipo di foglia e `nbytes` in UNA transazione, seguita da commit.
+Il file di appoggio conserva le vecchie estensioni. Limite: 8192 elementi per file (~2 GiB di estensioni).
+
+### Prove F4
+| Script | Cosa verifica |
+|---|---|
+| `tools/vm/run-vm-ctl-test.sh` | Client C++ statico nella VM (`tools/test/ctltest.cpp`): eventi con offset/lunghezza/pid/comm corretti, `READAHEAD` dopo `DROP_CACHED`, `OPEN_EXEC` eseguendo un programma da HyperFS, `MMAP_EXEC`, anello che si sovrascrive con perdite dichiarate e sequenza contigua, telemetria spenta, contatori, persistenza dei contatori dopo rimontaggio, scambio file frammentato↔contiguo (blocchi fisici verificati con `FIBMAP`, contenuto a caldo e a freddo), scambio inline, scambio buco↔zeri, tutti i rifiuti (`EILSEQ`, `EINVAL`, `ESTALE`, `EBUSY`, `ENOENT`, `EPERM`), promozione, poi `fsck` pulito. |
+| `tools/vm/run-vm-reorder-test.sh` | Ora include 60–80 scambi verificati dentro il carico: a ogni punto di crash campionato (100 punti, riordino delle scritture) il file scambiato ha ancora lo sha annunciato e `fsck` è pulito. |
+
+Tutte le prove di F2/F3 sono state rieseguite dopo F4 (dist e debug, KASAN/lockdep): superate.
+
+### Cosa NON è stato fatto in F4 (onestà)
+- **Classi di spazio con riserva e limite:** c'è solo l'etichetta `class_id` per inode; la tabella nel superblocco e
+  l'applicazione dei limiti non esistono (richiedono contabilità dei blocchi per classe).
+- **`SET_LAUNCH_AREA`:** richiede l'item `LAUNCH_AREA` e la regione fisica; rimandato a F5.
+- **Foglie specializzate:** il kernel conosce solo PLAIN e INLINE. `SWAP_LEAF` scambia già con verifica, ma la
+  decompressione e la ricetta (PACKED, CHUNK, DICT, DB) non esistono: arriveranno con l'orchestratore.
+  Per questo oggi lo scambio è fra due disposizioni dello stesso tipo, non una vera archiviazione.
+- **Area di appoggio `/.hyperfs/staging/`:** non è creata dal kernel; l'orchestratore può usare qualunque file.
+- **Anello mappabile in memoria:** solo lettura via ioctl, niente `mmap`.
+- Il kernel crea INLINE solo i symlink (i file INLINE nascono da `hyperfs-import`); `PROMOTE` quindi agisce solo su quelli.
+- La generazione `gen` di un inode non cambia a ogni scrittura nella stessa transazione: la sicurezza dello
+  scambio poggia sul confronto dei byte, non sulla sola generazione.

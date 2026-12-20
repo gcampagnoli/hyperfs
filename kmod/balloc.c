@@ -206,7 +206,7 @@ int hfs_recover_orphans(struct super_block *sb)
 			break;
 		ret = hfs_truncate_extents(sb, sbi->orphans[i], 0, &freed);
 		if (!ret)
-			ret = hfs_drop_xattrs(sb, sbi->orphans[i]);
+			ret = hfs_drop_aux_items(sb, sbi->orphans[i]);
 		if (!ret)
 			ret = hfs_item_delete(sb, &k);
 		if (ret)

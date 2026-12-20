@@ -6,3 +6,4 @@
 ./namei.o
 ./file.o
 ./xattr.o
+./telemetry.o

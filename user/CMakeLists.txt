@@ -12,6 +12,12 @@ add_executable(hyperfs-cli tools/hyperfs.cpp)
 set_target_properties(hyperfs-cli PROPERTIES OUTPUT_NAME hyperfs)
 target_link_libraries(hyperfs-cli hyperfs)
 
+add_executable(hyperfs-ctl tools/ctl.cpp)
+target_link_libraries(hyperfs-ctl hyperfs -static)
+
+add_executable(hyperfs-ctltest ../tools/test/ctltest.cpp)
+target_link_libraries(hyperfs-ctltest hyperfs -static)
+
 foreach(n mkfs.hyperfs fsck.hyperfs hyperfs-import hyperfs-export hyperfs-dump)
   add_custom_command(TARGET hyperfs-cli POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E create_symlink hyperfs $<TARGET_FILE_DIR:hyperfs-cli>/${n})

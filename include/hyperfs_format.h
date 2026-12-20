@@ -48,6 +48,7 @@ enum hfs_item_type {
 	HFS_XATTR_ITEM		= 3,	/* riservato */
 	HFS_FILE_EXTENT_ITEM	= 4,
 	HFS_CSUM_ITEM		= 5,	/* crc32c per blocco di un'estensione */
+	HFS_STATS_ITEM		= 6,	/* contatori d'uso persistenti dell'inode */
 };
 
 /* Tipi di foglia (campo leaf_type dell'inode). */
@@ -125,7 +126,8 @@ struct hfs_inode_item {
 	hfs_le32 gid;
 	hfs_le32 flags;
 	hfs_u8   leaf_type;
-	hfs_u8   pad[3];
+	hfs_u8   class_id;	/* classe di spazio assegnata dall'orchestratore */
+	hfs_u8   pad[2];
 } __attribute__((packed));
 
 /*
@@ -159,6 +161,13 @@ struct hfs_xattr_entry {
 	hfs_le16 name_len;
 	hfs_le16 value_len;
 	/* nome, valore */
+} __attribute__((packed));
+
+/* Chiave (ino, STATS, 0). */
+struct hfs_stats_item {
+	hfs_le64 reads, writes, opens, execs;
+	hfs_le64 bytes_read, bytes_written, disk_reads;
+	hfs_le64 last_access_ns, last_write_ns;
 } __attribute__((packed));
 
 /* Chiave (ino, CSUM, offset logico dell'estensione): hfs_le32[nblocks]. */

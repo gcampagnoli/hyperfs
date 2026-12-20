@@ -269,8 +269,8 @@ out:
 	return ret ? ret : total;
 }
 
-/* Elimina tutti gli xattr di un inode (tree_lock in scrittura). */
-int hfs_drop_xattrs(struct super_block *sb, u64 ino)
+/* Elimina xattr e contatori (STATS) di un inode (tree_lock in scrittura). */
+int hfs_drop_aux_items(struct super_block *sb, u64 ino)
 {
 	struct hfs_key want = hfs_mkkey(ino, HFS_XATTR_ITEM, 0), key;
 	struct hfs_cursor c;
@@ -283,13 +283,16 @@ int hfs_drop_xattrs(struct super_block *sb, u64 ino)
 			ret = hfs_cursor_item(&c, &key, NULL, NULL);
 		hfs_cursor_release(&c);
 		if (ret == -ENOENT)
-			return 0;
+			break;
 		if (ret)
 			return ret;
 		if (le64_to_cpu(key.objectid) != ino || key.type != HFS_XATTR_ITEM)
-			return 0;
+			break;
 		ret = hfs_item_delete(sb, &key);
 		if (ret)
 			return ret;
 	}
+	want = hfs_mkkey(ino, HFS_STATS_ITEM, 0);
+	ret = hfs_item_delete(sb, &want);
+	return ret == -ENOENT ? 0 : ret;
 }

@@ -9,6 +9,7 @@
 #include <linux/workqueue.h>
 #include <linux/refcount.h>
 #include "hyperfs_format.h"
+#include "hyperfs_ioctl.h"
 
 #define HFS_MAGIC		0x48465331	/* "HFS1", s_magic / f_type */
 #define HFS_MAX_LEVEL		8
@@ -55,11 +56,26 @@ struct hfs_sb_info {
 	struct hfs_io *io;
 	atomic_t io_error;
 	struct delayed_work commit_work;
+
+	/* telemetria: anello di eventi (allocato alla prima attivazione) */
+	spinlock_t ev_lock;
+	struct hfs_event *ring;
+	u64 ev_head;				/* numero del prossimo evento */
+	u64 ev_dropped;
+	bool tele_on;
 };
+
+/* Contatori d'uso di un inode; persistiti nell'item STATS. */
+enum { ST_READS, ST_WRITES, ST_OPENS, ST_EXECS, ST_BYTES_R, ST_BYTES_W, ST_DISK_READS, ST_ATIME, ST_WTIME, ST_N };
 
 struct hfs_inode_info {
 	u8 leaf_type;
 	u64 gen;
+	u8 class_id;
+	atomic_t opens;				/* descrittori aperti ora */
+	atomic64_t st[ST_N];
+	atomic_t st_dirty;
+	unsigned long st_persisted;		/* jiffies dell'ultima scrittura su disco */
 	struct inode vfs_inode;
 };
 
@@ -117,12 +133,24 @@ int hfs_recover_orphans(struct super_block *sb);
 /* ---- xattr.c ---- */
 extern const struct xattr_handler * const hfs_xattr_handlers[];
 ssize_t hfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
-int hfs_drop_xattrs(struct super_block *sb, u64 ino);
+int hfs_drop_aux_items(struct super_block *sb, u64 ino);
+
+/* ---- telemetry.c ---- */
+void hfs_tele(struct inode *inode, u16 type, u64 off, u32 len);
+void hfs_stat_add(struct inode *inode, int idx, u64 n);
+void hfs_stats_touch(struct inode *inode, bool write);
+void hfs_stats_load(struct inode *inode);
+int hfs_stats_store(struct inode *inode);		/* tree_lock in scrittura */
+void hfs_free_ring(struct hfs_sb_info *sbi);
+long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+int hfs_convert_inline(struct inode *inode);
 
 /* ---- extent.c (tree_lock in scrittura) ---- */
 /* Mappa di un blocco logico (tree_lock in lettura): -ENOENT se e' un buco. */
 int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 crc);
 /* Elimina i blocchi con indice logico >= first (e l'eventuale estensione inline). Restituisce i blocchi liberati in *freed. */
+/* Scambia tutte le estensioni (e i checksum) dei due inode. tree_lock in scrittura. */
+int hfs_swap_extents(struct super_block *sb, u64 a, u64 b);
 int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed);
 
 /* ---- inode.c ---- */

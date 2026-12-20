@@ -23,6 +23,10 @@ while [ $n -lt ${ITER:-120} ]; do
   sync
   dmsetup message lw 0 mark f_$n
   echo "DURABLE f_$n $(sha256sum < /mnt/durable/f_$n | cut -d' ' -f1)"
+  if [ -x /hyperfs-ctl ]; then   # scambio verificato del file durevole con una copia: dopo ogni crash il contenuto deve restare quello annunciato
+    cp /mnt/durable/f_$n /mnt/churn/stg_$n && sync && /hyperfs-ctl /mnt swap /mnt/durable/f_$n /mnt/churn/stg_$n && echo "SWAPOK f_$n" || echo "FALLITO: swap f_$n"
+    rm -f /mnt/churn/stg_$n
+  fi
   d=/mnt/churn/d$((n % 7)); mkdir -p $d
   for k in 1 2 3 4 5 6; do
     f=$d/x$((RANDOM % 40))

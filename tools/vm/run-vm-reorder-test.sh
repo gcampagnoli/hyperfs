@@ -13,7 +13,7 @@ head -c 1048576 /dev/urandom > "$W/pat"
 "$HFS/mkfs.hyperfs" -L reorder -s 96 "$W/base.img" >/dev/null
 cp "$W/base.img" "$W/vol.img"; truncate -s 1G "$W/log.img"
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$DMLW" "$W/initrd/dm-log-writes.ko"
-cp "$(command -v dmsetup)" "$W/initrd/sbin/dmsetup"; cp "$W/pat" "$W/initrd/pat"
+cp "$(command -v dmsetup)" "$W/initrd/sbin/dmsetup"; cp "$W/pat" "$W/initrd/pat"; cp "$HFS/hyperfs-ctl" "$W/initrd/hyperfs-ctl"
 for b in "$BB" "$(command -v dmsetup)"; do for l in $(ldd "$b" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done; done
 sed "s/\${ITER:-120}/${ITER:-120}/" "$HERE/guest-reorder-init.sh" > "$W/initrd/init"; chmod +x "$W/initrd/init"
 ( cd "$W/initrd" && find . | cpio -o -H newc --quiet | gzip -1 > "$W/initrd.img" )
