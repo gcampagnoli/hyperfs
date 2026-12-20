@@ -1,0 +1,197 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * HyperFS - formato su disco (bozza v0, fase F1/F2).
+ *
+ * Condiviso fra modulo kernel (C) e user space (C++23). Tutti i campi sono
+ * little endian. Blocchi da 4 KiB.
+ *
+ * Checksum: crc32c (poli riflesso 0x82F63B78) con seme 0xFFFFFFFF e SENZA
+ * inversione finale, cioe' esattamente il valore restituito da crc32c() del
+ * kernel chiamata con seme ~0.
+ */
+#ifndef HYPERFS_FORMAT_H
+#define HYPERFS_FORMAT_H
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+typedef __le16 hfs_le16;
+typedef __le32 hfs_le32;
+typedef __le64 hfs_le64;
+typedef __u8 hfs_u8;
+#else
+#include <stdint.h>
+typedef uint16_t hfs_le16;
+typedef uint32_t hfs_le32;
+typedef uint64_t hfs_le64;
+typedef uint8_t hfs_u8;
+#endif
+
+#define HFS_BLOCK_SIZE		4096u
+#define HFS_BLOCK_SHIFT		12
+#define HFS_NODE_MAGIC		0x314e4648u	/* "HFN1" */
+#define HFS_SB_COPIES		2		/* blocchi 0 e 1 */
+#define HFS_FIRST_DATA_BLOCK	2
+#define HFS_ROOT_INO		1
+#define HFS_MAX_NAME		255
+#define HFS_FORMAT_VERSION	1
+
+/* Tipi di elemento (campo type della chiave). */
+enum hfs_item_type {
+	HFS_INODE_ITEM		= 1,
+	HFS_DIR_ENTRY_ITEM	= 2,
+	HFS_XATTR_ITEM		= 3,	/* riservato */
+	HFS_FILE_EXTENT_ITEM	= 4,
+	HFS_CSUM_ITEM		= 5,	/* crc32c per blocco di un'estensione */
+};
+
+/* Tipi di foglia (campo leaf_type dell'inode). */
+enum hfs_leaf_type {
+	HFS_LEAF_PLAIN		= 0,	/* estensioni semplici (riserva) */
+	HFS_LEAF_INLINE		= 1,
+};
+
+/* Tipo di estensione. */
+enum hfs_extent_kind {
+	HFS_EXT_INLINE		= 0,	/* dati subito dopo l'intestazione */
+	HFS_EXT_PLAIN		= 1,	/* intervallo fisico di blocchi */
+};
+
+/* Tipo del file nelle voci di directory (valori DT_*). */
+enum hfs_ftype {
+	HFS_FT_UNKNOWN = 0, HFS_FT_FIFO = 1, HFS_FT_CHR = 2, HFS_FT_DIR = 4,
+	HFS_FT_BLK = 6, HFS_FT_REG = 8, HFS_FT_LNK = 10, HFS_FT_SOCK = 12,
+};
+
+/* Un'estensione PLAIN non supera questo numero di blocchi (item CSUM <= ~2 KiB). */
+#define HFS_MAX_EXTENT_BLOCKS	512u
+/* File piu' piccoli o uguali a questo valore finiscono INLINE. */
+#define HFS_MAX_INLINE		2048u
+
+struct hfs_key {
+	hfs_le64 objectid;
+	hfs_le64 offset;
+	hfs_u8   type;
+	hfs_u8   pad[7];
+} __attribute__((packed));			/* 24 byte */
+
+struct hfs_node_header {
+	hfs_le32 csum;		/* crc32c dei byte [4, 4096) */
+	hfs_le32 magic;
+	hfs_le64 blocknr;
+	hfs_le64 gen;
+	hfs_le32 nritems;
+	hfs_u8   level;		/* 0 = foglia */
+	hfs_u8   pad[3];
+} __attribute__((packed));			/* 32 byte */
+
+/* Foglia: intestazione, poi hfs_leaf_item[], poi i dati, impilati dal fondo. */
+struct hfs_leaf_item {
+	struct hfs_key key;
+	hfs_le32 data_off;	/* dall'inizio del blocco */
+	hfs_le32 data_size;
+} __attribute__((packed));			/* 32 byte */
+
+/* Nodo interno: intestazione, poi hfs_node_ptr[]. */
+struct hfs_node_ptr {
+	struct hfs_key key;	/* chiave minima del sottoalbero */
+	hfs_le64 blocknr;
+	hfs_le64 gen;
+} __attribute__((packed));			/* 40 byte */
+
+#define HFS_LEAF_MAX_PAYLOAD	(HFS_BLOCK_SIZE - sizeof(struct hfs_node_header))
+#define HFS_NODE_MAX_PTRS	((HFS_BLOCK_SIZE - sizeof(struct hfs_node_header)) / sizeof(struct hfs_node_ptr))
+
+struct hfs_inode_item {
+	hfs_le64 gen;
+	hfs_le64 size;
+	hfs_le64 nbytes;	/* spazio occupato su disco */
+	hfs_le64 atime_ns;
+	hfs_le64 mtime_ns;
+	hfs_le64 ctime_ns;
+	hfs_le64 rdev;
+	hfs_le32 nlink;
+	hfs_le32 mode;
+	hfs_le32 uid;
+	hfs_le32 gid;
+	hfs_le32 flags;
+	hfs_u8   leaf_type;
+	hfs_u8   pad[3];
+} __attribute__((packed));
+
+/* Chiave (dir_ino, DIR_ENTRY, hash64(nome) + sondaggio lineare). */
+struct hfs_dir_entry {
+	hfs_le64 ino;
+	hfs_u8   ftype;
+	hfs_u8   pad;
+	hfs_le16 name_len;
+	/* nome, name_len byte */
+} __attribute__((packed));
+
+/* Chiave (ino, FILE_EXTENT, offset logico in byte, multiplo di 4096). */
+struct hfs_file_extent {
+	hfs_u8   kind;
+	hfs_u8   pad[7];
+	hfs_le64 len;		/* byte logici coperti */
+	hfs_le64 phys_block;	/* solo PLAIN */
+	hfs_le64 nblocks;	/* solo PLAIN */
+	/* INLINE: len byte di dati */
+} __attribute__((packed));
+
+/* Chiave (ino, CSUM, offset logico dell'estensione): hfs_le32[nblocks]. */
+
+/* Profilo del supporto, misurato alla creazione (0 = non misurato). */
+struct hfs_device_profile {
+	hfs_le32 measured;
+	hfs_le32 rotational;
+	hfs_le32 physical_block_size;
+	hfs_le32 optimal_io_size;
+	hfs_le32 discard_granularity;
+	hfs_le32 rand_read_ns;
+	hfs_le32 seq_read_ns;
+	hfs_le32 reserved[9];
+} __attribute__((packed));
+
+struct hfs_super_block {
+	hfs_le32 csum;		/* crc32c dei byte [4, 4096) */
+	hfs_le32 pad0;
+	hfs_le64 magic;
+	hfs_le32 version;
+	hfs_le32 block_size;
+	hfs_le32 feat_compat;
+	hfs_le32 feat_incompat;
+	hfs_le32 feat_ro_compat;
+	hfs_le32 pad1;
+	hfs_le64 total_blocks;
+	hfs_le64 used_blocks;
+	hfs_le64 gen;
+	hfs_le64 root_blocknr;
+	hfs_le64 root_gen;
+	hfs_le64 next_ino;
+	hfs_le64 ctime_ns;
+	hfs_u8   uuid[16];
+	hfs_u8   label[32];
+	struct hfs_device_profile profile;
+} __attribute__((packed));
+
+/* Magic: i byte "HYPERFS\1" letti come u64 little endian. */
+#define HFS_SB_MAGIC		0x0153465245505948ULL
+
+/* Feature incompat definite: nessuna per ora. Il kernel rifiuta bit sconosciuti. */
+#define HFS_INCOMPAT_SUPP	0u
+#define HFS_ROCOMPAT_SUPP	0u
+
+static inline int hfs_key_cmp(const struct hfs_key *a, const struct hfs_key *b)
+{
+#ifdef __KERNEL__
+	u64 ao = le64_to_cpu(a->objectid), bo = le64_to_cpu(b->objectid);
+	u64 af = le64_to_cpu(a->offset), bf = le64_to_cpu(b->offset);
+#else
+	uint64_t ao = a->objectid, bo = b->objectid, af = a->offset, bf = b->offset;
+#endif
+	if (ao != bo) return ao < bo ? -1 : 1;
+	if (a->type != b->type) return a->type < b->type ? -1 : 1;
+	if (af != bf) return af < bf ? -1 : 1;
+	return 0;
+}
+
+#endif /* HYPERFS_FORMAT_H */

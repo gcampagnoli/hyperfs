@@ -1,0 +1,1 @@
+savedcmd_hyperfs.ko := ld -r -m elf_x86_64 --compress-debug-sections=zlib -z noexecstack --no-warn-rwx-segments --build-id=sha1  -T /usr/src/linux-6.18.32-p2-gentoo-dist/scripts/module.lds -o hyperfs.ko hyperfs.o hyperfs.mod.o .module-common.o

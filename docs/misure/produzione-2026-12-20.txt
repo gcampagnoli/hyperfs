@@ -1,0 +1,107 @@
+Analizzo /dati (Ctrl+C per fermarti e avere un rapporto parziale)
+677.766 file, 95,0 GiB esaminati, 95,0 GiB letti (122,6 MiB/s), 13 min 13 s^C
+==============================================================================
+misura_fs 1.0 - rapporto
+==============================================================================
+Percorso:           /dati
+Sistema:            Linux 6.19.9 ('Gentoo Linux')
+Python:             3.12.13
+Data:               2026-12-20 12:52
+Compressione:       zstd livello 3 (modulo zstandard), una finestra da 64 KiB ogni 8
+Duplicati a blocchi: blocchi fissi da 4 KiB, campione di 1 su 64
+Soglia inattivi:    nessuna modifica da almeno 90 giorni
+Durata:             13 min 13 s   *** INTERROTTA: risultati parziali ***
+
+RIEPILOGO
+  File esaminati:          677.766
+  Byte totali:             95,0 GiB   (allocati sul disco: 96,5 GiB)
+  Inattivi:                94,9 GiB (99,9%)
+  Byte letti:              95,0 GiB in 677.766 file (100,0% del totale)
+  Modifica nel futuro:     1 file (contati come recenti)
+  Saltati:                 508 link simbolici
+
+STIME SUI BYTE LETTI          Tutti     Inattivi    Attivi
+  Risparmio compressione        37,4%       37,3%     57,9%
+  Duplicati (file interi)       15,7%       15,7%      0,0%
+  Duplicati (blocchi)           16,3%       16,3%      0,6%
+  Blocchi di soli zeri           0,1%        0,1%      0,0%
+  Riduzione combinata*          47,7%       47,6%     58,2%
+  Spazio stimato dopo dedup a blocchi e compressione: 49,7 GiB su 95,0 GiB letti
+  * Toglie zeri e blocchi duplicati, poi comprime il resto: stima grezza.
+    La compressione e' misurata solo sui dati non nulli.
+
+DATA DI ULTIMO ACCESSO
+  File system ext4 montato su /dati, opzioni sull'accesso: noatime
+  File con un accesso registrato almeno un giorno dopo la modifica: 79,5%
+
+PER ETA' (ultima modifica)
+                       File       Byte  % tot  Compr.  Dup file  Dup blocchi  Zeri
+  --------------------------------------------------------------------------------
+  meno di 1 giorno       20  509,0 KiB   0,0%   72,9%      0,0%         0,0%  0,0%
+  1-7 giorni            174   13,2 MiB   0,0%   61,4%      0,0%         0,0%  0,0%
+  7-30 giorni           509   24,9 MiB   0,0%   59,0%      0,0%         0,0%  0,0%
+  1-3 mesi            1.456   78,1 MiB   0,1%   56,9%      0,0%         1,0%  0,0%
+  3-12 mesi           6.087    1,7 GiB   1,8%   26,8%      0,0%         2,3%  0,0%
+  1-3 anni          127.638    7,6 GiB   8,0%   43,7%      1,5%         3,3%  0,2%
+  oltre 3 anni      541.882   85,6 GiB  90,1%   36,9%     17,3%        17,7%  0,1%
+
+PER ULTIMO ACCESSO
+                       File       Byte  % tot
+  -------------------------------------------
+  meno di 1 giorno       20  509,0 KiB   0,0%
+  1-7 giorni            171   11,7 MiB   0,0%
+  7-30 giorni           510   26,4 MiB   0,0%
+  1-3 mesi            1.456   78,1 MiB   0,1%
+  3-12 mesi           6.032    1,7 GiB   1,8%
+  1-3 anni          133.364   14,0 GiB  14,7%
+  oltre 3 anni      536.213   79,2 GiB  83,4%
+
+PER TIPO DI FILE
+                                 File       Byte  % tot  Inattivi  Compr.  Dup file  Dup blocchi  Zeri
+  ----------------------------------------------------------------------------------------------------
+  altro                       386.521   47,8 GiB  50,3%     99,8%   49,5%     23,9%        24,5%  0,1%
+  foto, audio e video         108.802   29,7 GiB  31,3%    100,0%    2,7%     10,5%        10,9%  0,1%
+  archivi e pacchetti           1.644   10,7 GiB  11,3%    100,0%   13,1%      0,2%         0,9%  0,0%
+  testo e codice              176.970    3,3 GiB   3,4%    100,0%   71,4%      8,8%        12,0%  0,0%
+  pdf                           1.149    1,2 GiB   1,3%    100,0%   10,2%      3,2%         4,0%  0,0%
+  dischi virtuali e immagini       10  900,7 MiB   0,9%    100,0%    0,8%      0,0%         0,0%  0,1%
+  programmi e librerie          2.467  898,9 MiB   0,9%    100,0%   64,4%      2,5%         3,4%  0,5%
+  documenti office                128  580,4 MiB   0,6%    100,0%   10,9%      0,2%         0,4%  0,0%
+  database                         75    4,0 MiB   0,0%    100,0%   36,3%     11,1%         0,0%  4,9%
+
+CARTELLE PIU' GRANDI (profondita' 3, prime 25)
+                                               File        Byte  % tot  Inattivi  Compr.  Dup file  Dup blocchi  Zeri
+  -------------------------------------------------------------------------------------------------------------------
+  posta/dominio-A                            73.367    21,7 GiB  22,9%    100,0%   39,1%     43,8%        44,0%  0,0%
+  posta/dominio-B                           226.276    21,6 GiB  22,8%     99,5%   54,8%      7,2%         8,1%  0,0%
+  web/cartella-01                               270    13,8 GiB  14,6%    100,0%    0,8%      0,0%         0,1%  0,0%
+  web/cartella-02                           155.120    10,7 GiB  11,3%    100,0%   39,4%      3,3%         4,9%  0,2%
+  web/cartella-03                            41.841     8,3 GiB   8,7%    100,0%   17,6%      2,1%         2,7%  0,3%
+  web/cartella-04                             31.078     2,7 GiB   2,9%    100,0%    9,6%     93,1%        93,0%  0,0%
+  web/cartella-05                               528     2,1 GiB   2,2%    100,0%    3,6%      0,1%         0,1%  0,0%
+  web/cartella-06                                87     1,6 GiB   1,7%    100,0%   12,6%      0,0%         0,0%  0,0%
+  web/cartella-07                                 4     1,3 GiB   1,3%    100,0%    0,3%      0,0%         2,1%  0,0%
+  web/cartella-08                             3.326  1004,7 MiB   1,0%    100,0%    4,5%      4,2%         3,9%  0,0%
+  web/cartella-09                             5.672   739,9 MiB   0,8%    100,0%    4,5%      5,1%         4,8%  0,0%
+  web/cartella-10                                26   694,5 MiB   0,7%    100,0%   50,1%      0,0%         0,0%  0,0%
+  web/cartella-11                             2.350   593,0 MiB   0,6%    100,0%   46,9%      6,4%         8,1%  0,0%
+  web/cartella-12                               100   533,4 MiB   0,5%    100,0%    1,0%      0,0%         0,0%  0,2%
+  web/cartella-13                               754   372,4 MiB   0,4%    100,0%    1,2%      0,0%         0,2%  0,0%
+  web/cartella-14                                   87   364,4 MiB   0,4%    100,0%    3,4%      0,5%         0,8%  0,0%
+  web/cartella-15                               315   318,2 MiB   0,3%    100,0%    1,7%     16,0%        15,3%  0,0%
+  web/cartella-16                               741   298,5 MiB   0,3%    100,0%    1,3%      0,0%         0,0%  0,0%
+  web/cartella-17                               615   276,0 MiB   0,3%    100,0%   22,4%      2,9%         3,2%  0,0%
+  web/cartella-18                                24   252,2 MiB   0,3%    100,0%   18,8%      0,0%         0,0%  0,0%
+  web/cartella-19                               254   248,9 MiB   0,3%    100,0%   10,6%      2,3%         1,4%  0,0%
+  web/cartella-20                               698   244,8 MiB   0,3%    100,0%    3,4%      0,0%         0,4%  0,0%
+  web/cartella-21                               620   233,4 MiB   0,2%    100,0%    1,6%      0,1%         0,2%  0,0%
+  web/cartella-22                                71   230,1 MiB   0,2%    100,0%    3,9%      1,1%         1,5%  0,0%
+  web/cartella-23                               494   225,7 MiB   0,2%    100,0%    1,4%      0,1%         0,0%  0,0%
+
+LIMITI DELLA MISURA
+  - I blocchi fissi non riconoscono i dati spostati di pochi byte: la
+    deduplicazione a contenuto variabile (CDC) troverebbe di piu'.
+  - Comprimere finestre da 64 KiB rende piu' di blocchi piccoli compressi
+    uno per uno: il risparmio reale per blocco sara' un po' minore.
+  - I duplicati sono attribuiti alla copia incontrata per seconda.
+  - I duplicati a blocchi sono stimati su un blocco ogni 64.

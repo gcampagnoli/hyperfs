@@ -1,0 +1,487 @@
+// hyperfs: mkfs / import / export / fsck / dump in un solo eseguibile.
+// Invocabile anche come mkfs.hyperfs, fsck.hyperfs, hyperfs-import, hyperfs-export, hyperfs-dump.
+#include "hyperfs.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <set>
+#include <unordered_map>
+
+using namespace hfs;
+namespace fs = std::filesystem;
+
+static u8 ftype_of(u32 mode) {
+    switch (mode & S_IFMT) {
+    case S_IFDIR: return HFS_FT_DIR; case S_IFREG: return HFS_FT_REG; case S_IFLNK: return HFS_FT_LNK;
+    case S_IFIFO: return HFS_FT_FIFO; case S_IFCHR: return HFS_FT_CHR; case S_IFBLK: return HFS_FT_BLK;
+    case S_IFSOCK: return HFS_FT_SOCK; default: return HFS_FT_UNKNOWN;
+    }
+}
+static u64 ts_ns(const timespec& t) { return u64(t.tv_sec) * 1000000000ULL + u64(t.tv_nsec); }
+
+// ------------------------------------------------------------------ mkfs
+static void create_image(const std::string& path, u64 size_bytes) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) return;   // dispositivo: non si tocca la dimensione
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+    if (fd < 0) throw Error("open " + path);
+    if (size_bytes && ftruncate(fd, off_t(size_bytes)) < 0) throw Error("ftruncate");
+    ::close(fd);
+}
+
+static hfs_inode_item new_inode(u32 mode, u32 uid, u32 gid, u32 nlink) {
+    hfs_inode_item in{};
+    u64 t = now_ns();
+    in.gen = 1; in.mode = mode; in.uid = uid; in.gid = gid; in.nlink = nlink;
+    in.atime_ns = in.mtime_ns = in.ctime_ns = t;
+    return in;
+}
+
+static int cmd_mkfs(std::vector<std::string> a) {
+    std::string label; u64 size_mb = 64;
+    std::vector<std::string> pos;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
+        else if (a[i] == "-s" && i + 1 < a.size()) size_mb = std::stoull(a[++i]);
+        else pos.push_back(a[i]);
+    }
+    if (pos.size() != 1) { fprintf(stderr, "uso: mkfs.hyperfs [-L etichetta] [-s MiB] <immagine|dispositivo>\n"); return 2; }
+    // sicurezza: su un dispositivo a blocchi l'utente deve passarlo esplicitamente e non deve essere montato
+    create_image(pos[0], size_mb << 20);
+    Image img(pos[0], true);
+    VolumeOptions o; o.label = label; o.slack_blocks = 0;
+    Builder b(img, o);
+    b.put_inode(HFS_ROOT_INO, new_inode(S_IFDIR | 0755, 0, 0, 2));
+    b.finish();
+    printf("creato volume HyperFS: %llu blocchi da 4 KiB\n", (unsigned long long)img.size_blocks());
+    return 0;
+}
+
+// ------------------------------------------------------------------ import
+struct Importer {
+    Builder& b;
+    std::map<std::pair<u64, u64>, u64> seen;          // (dev,ino) -> ino HyperFS
+    std::map<u64, hfs_inode_item> inodes;
+    u64 files = 0, dirs = 0, bytes = 0;
+
+    u64 import_dir(const std::string& path, u64 ino, const struct stat& st) {
+        hfs_inode_item in = new_inode(st.st_mode, st.st_uid, st.st_gid, 2);
+        in.atime_ns = ts_ns(st.st_atim); in.mtime_ns = ts_ns(st.st_mtim); in.ctime_ns = ts_ns(st.st_ctim);
+        DIR* d = opendir(path.c_str());
+        if (!d) throw Error("opendir " + path);
+        std::vector<std::string> names;
+        while (auto* e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n != "." && n != "..") names.push_back(n);
+        }
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        dirs++;
+        u32 sub = 0;
+        for (auto& n : names) {
+            std::string p = path + "/" + n;
+            struct stat cs{};
+            if (lstat(p.c_str(), &cs) < 0) { fprintf(stderr, "salto %s: %s\n", p.c_str(), strerror(errno)); continue; }
+            if (S_ISDIR(cs.st_mode)) {
+                u64 cino = b.alloc_ino();
+                b.add_dirent(ino, n, cino, HFS_FT_DIR);
+                import_dir(p, cino, cs);
+                sub++;
+            } else {
+                std::pair<u64, u64> key{cs.st_dev, cs.st_ino};
+                if (cs.st_nlink > 1 && !S_ISDIR(cs.st_mode)) {
+                    auto it = seen.find(key);
+                    if (it != seen.end()) {
+                        b.add_dirent(ino, n, it->second, ftype_of(cs.st_mode));
+                        inodes[it->second].nlink++;
+                        continue;
+                    }
+                }
+                u64 cino = b.alloc_ino();
+                if (cs.st_nlink > 1) seen[key] = cino;
+                b.add_dirent(ino, n, cino, ftype_of(cs.st_mode));
+                import_leaf(p, cino, cs);
+            }
+        }
+        in.nlink = 2 + sub;
+        inodes[ino] = in;
+        return ino;
+    }
+
+    void import_leaf(const std::string& p, u64 ino, const struct stat& st) {
+        hfs_inode_item in = new_inode(st.st_mode, st.st_uid, st.st_gid, 1);
+        in.atime_ns = ts_ns(st.st_atim); in.mtime_ns = ts_ns(st.st_mtim); in.ctime_ns = ts_ns(st.st_ctim);
+        in.rdev = st.st_rdev;
+        files++;
+        if (S_ISLNK(st.st_mode)) {
+            std::string t(4096, '\0');
+            ssize_t n = readlink(p.c_str(), t.data(), t.size());
+            if (n < 0) throw Error("readlink " + p);
+            if (size_t(n) > 3000) throw Error("symlink troppo lungo (v0): " + p);
+            b.put_inline(ino, {reinterpret_cast<const u8*>(t.data()), size_t(n)});
+            in.size = u64(n); in.leaf_type = HFS_LEAF_INLINE;
+        } else if (S_ISREG(st.st_mode)) {
+            int fd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW);
+            if (fd < 0) throw Error("open " + p + ": " + strerror(errno));
+            u64 size = u64(st.st_size);
+            in.size = size;
+            if (size && size <= HFS_MAX_INLINE) {
+                Bytes buf(size); size_t got = 0;
+                while (got < size) { ssize_t r = ::read(fd, buf.data() + got, size - got); if (r <= 0) break; got += size_t(r); }
+                buf.resize(got); in.size = got;
+                b.put_inline(ino, buf);
+                in.leaf_type = HFS_LEAF_INLINE;
+            } else if (size) {
+                in.nbytes = b.write_file_data(ino, size, [&](u8* dst, size_t n) {
+                    ssize_t r = ::read(fd, dst, n); if (r < 0) throw Error("read " + p); return size_t(r);
+                });
+            }
+            ::close(fd);
+            bytes += in.size;
+        }
+        inodes[ino] = in;
+    }
+};
+
+static int cmd_import(std::vector<std::string> a) {
+    std::string label; u64 slack_mb = 16;
+    std::vector<std::string> pos;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
+        else if (a[i] == "--slack-mb" && i + 1 < a.size()) slack_mb = std::stoull(a[++i]);
+        else pos.push_back(a[i]);
+    }
+    if (pos.size() != 2) { fprintf(stderr, "uso: hyperfs-import [-L etichetta] [--slack-mb N] <cartella> <immagine>\n"
+                                           "  l'immagine viene creata (o sovrascritta se e' un file regolare)\n"); return 2; }
+    struct stat st{};
+    if (lstat(pos[0].c_str(), &st) < 0 || !S_ISDIR(st.st_mode)) throw Error(pos[0] + " non e' una cartella");
+    struct stat os{};
+    if (stat(pos[1].c_str(), &os) == 0 && S_ISBLK(os.st_mode))
+        throw Error("import offline su dispositivo a blocchi non consentito dallo strumento (usare un file immagine)");
+    { int fd = ::open(pos[1].c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644); if (fd < 0) throw Error("creazione immagine"); ::close(fd); }
+    Image img(pos[1], true);
+    VolumeOptions o; o.label = label; o.slack_blocks = slack_mb * 256;
+    Builder b(img, o);
+    Importer imp{b, {}, {}, 0, 0, 0};
+    imp.import_dir(pos[0], HFS_ROOT_INO, st);
+    for (auto& [ino, in] : imp.inodes) b.put_inode(ino, in);
+    b.finish();
+    printf("importati %llu file, %llu directory, %llu byte; volume di %llu blocchi (%llu usati)\n",
+           (unsigned long long)imp.files, (unsigned long long)imp.dirs, (unsigned long long)imp.bytes,
+           (unsigned long long)img.size_blocks(), (unsigned long long)b.used_blocks());
+    return 0;
+}
+
+// ------------------------------------------------------------------ export
+struct Exporter {
+    Reader& r;
+    std::map<u64, std::string> done;   // ino -> percorso (hard link)
+    u64 files = 0;
+
+    void export_dir(u64 ino, const std::string& path) {
+        for (auto& e : r.readdir(ino)) {
+            std::string p = path + "/" + e.name;
+            auto in = r.inode(e.ino);
+            if (!in) throw Error("inode " + std::to_string(e.ino) + " mancante");
+            u32 mode = in->mode;
+            if (e.ftype == HFS_FT_DIR) {
+                if (mkdir(p.c_str(), 0700) < 0) throw Error("mkdir " + p);
+                export_dir(e.ino, p);
+                finish(p, *in, false);
+                continue;
+            }
+            if (auto it = done.find(e.ino); it != done.end()) {
+                if (link(it->second.c_str(), p.c_str()) < 0) throw Error("link " + p);
+                continue;
+            }
+            done[e.ino] = p;
+            files++;
+            switch (mode & S_IFMT) {
+            case S_IFREG: {
+                Bytes data = r.read_file(e.ino, *in);
+                int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+                if (fd < 0) throw Error("creat " + p);
+                size_t off = 0;
+                while (off < data.size()) { ssize_t w = ::write(fd, data.data() + off, data.size() - off); if (w <= 0) throw Error("write " + p); off += size_t(w); }
+                ::close(fd);
+                break;
+            }
+            case S_IFLNK: {
+                Bytes t = r.read_file(e.ino, *in);
+                std::string s(t.begin(), t.end());
+                if (symlink(s.c_str(), p.c_str()) < 0) throw Error("symlink " + p);
+                break;
+            }
+            case S_IFIFO: if (mkfifo(p.c_str(), 0600) < 0) throw Error("mkfifo " + p); break;
+            case S_IFCHR: case S_IFBLK:
+                if (mknod(p.c_str(), mode & S_IFMT, dev_t(in->rdev)) < 0) fprintf(stderr, "mknod %s: %s\n", p.c_str(), strerror(errno));
+                break;
+            default: fprintf(stderr, "salto %s (tipo non esportabile)\n", p.c_str()); continue;
+            }
+            finish(p, *in, S_ISLNK(mode));
+        }
+    }
+    static void finish(const std::string& p, const hfs_inode_item& in, bool link) {
+        if (lchown(p.c_str(), in.uid, in.gid) < 0) { /* non root: ignora */ }
+        if (!link) chmod(p.c_str(), in.mode & 07777);
+        timespec ts[2] = {{time_t(in.atime_ns / 1000000000ULL), long(in.atime_ns % 1000000000ULL)},
+                          {time_t(in.mtime_ns / 1000000000ULL), long(in.mtime_ns % 1000000000ULL)}};
+        utimensat(AT_FDCWD, p.c_str(), ts, AT_SYMLINK_NOFOLLOW);
+    }
+};
+
+static int cmd_export(std::vector<std::string> a) {
+    if (a.size() != 2) { fprintf(stderr, "uso: hyperfs-export <immagine> <cartella-vuota-da-creare>\n"); return 2; }
+    Image img(a[0]);
+    Reader r(img);
+    if (fs::exists(a[1])) throw Error(a[1] + " esiste gia'");
+    if (mkdir(a[1].c_str(), 0700) < 0) throw Error("mkdir " + a[1]);
+    Exporter ex{r, {}, 0};
+    ex.export_dir(HFS_ROOT_INO, a[1]);
+    auto root = r.inode(HFS_ROOT_INO);
+    if (root) Exporter::finish(a[1], *root, false);
+    printf("esportati %llu file\n", (unsigned long long)ex.files);
+    return 0;
+}
+
+// ------------------------------------------------------------------ fsck
+struct Fsck {
+    explicit Fsck(Reader& rr) : r(rr) {}
+    Reader& r;
+    u64 errors = 0, warnings = 0;
+    std::map<u64, u8> blockuse;      // blocco -> 1 nodo, 2 dati (solo per rilevare sovrapposizioni)
+    u64 nodes = 0, items = 0;
+
+    void err(const std::string& m) { errors++; fprintf(stderr, "ERRORE: %s\n", m.c_str()); }
+    void warn(const std::string& m) { warnings++; fprintf(stderr, "avviso: %s\n", m.c_str()); }
+
+    void claim(u64 b, u8 kind, const std::string& who) {
+        if (b < HFS_FIRST_DATA_BLOCK || b >= r.sb().used_blocks) { err(who + ": blocco " + std::to_string(b) + " fuori dall'area usata"); return; }
+        if (!blockuse.emplace(b, kind).second) err(who + ": blocco " + std::to_string(b) + " usato due volte");
+    }
+
+    void walk(u64 bn, int level, const Key* parent_first, Key& last, bool& have_last) {
+        Bytes b;
+        try { b = r.read_node(bn); } catch (Error& e) { err(e.what()); return; }
+        claim(bn, 1, "nodo");
+        nodes++;
+        hfs_node_header h; std::memcpy(&h, b.data(), sizeof h);
+        if (h.level != level) { err("nodo " + std::to_string(bn) + ": livello " + std::to_string(h.level) + " invece di " + std::to_string(level)); return; }
+        if (h.gen > r.sb().gen) err("nodo " + std::to_string(bn) + ": generazione nel futuro");
+        u32 n = h.nritems;
+        if (level == 0) {
+            if (sizeof h + u64(n) * sizeof(hfs_leaf_item) > HFS_BLOCK_SIZE) { err("foglia " + std::to_string(bn) + ": troppi elementi"); return; }
+            u32 lowest = HFS_BLOCK_SIZE;
+            for (u32 i = 0; i < n; i++) {
+                hfs_leaf_item it; std::memcpy(&it, b.data() + sizeof h + i * sizeof it, sizeof it);
+                Key k = from_disk(it.key);
+                if (i == 0 && parent_first && k != *parent_first) err("foglia " + std::to_string(bn) + ": prima chiave diversa da quella del genitore");
+                if (have_last && !(last < k)) err("foglia " + std::to_string(bn) + ": chiavi non ordinate");
+                last = k; have_last = true; items++;
+                if (u64(it.data_off) + it.data_size > HFS_BLOCK_SIZE || it.data_off < sizeof h + u64(n) * sizeof it)
+                    err("foglia " + std::to_string(bn) + ": dati dell'elemento fuori limite");
+                lowest = std::min(lowest, it.data_off);
+            }
+            return;
+        }
+        if (sizeof h + u64(n) * sizeof(hfs_node_ptr) > HFS_BLOCK_SIZE || n == 0) { err("nodo " + std::to_string(bn) + ": numero puntatori errato"); return; }
+        for (u32 i = 0; i < n; i++) {
+            hfs_node_ptr p; std::memcpy(&p, b.data() + sizeof h + i * sizeof p, sizeof p);
+            Key k = from_disk(p.key);
+            if (i == 0 && parent_first && k != *parent_first) err("nodo " + std::to_string(bn) + ": prima chiave diversa da quella del genitore");
+            walk(p.blocknr, level - 1, &k, last, have_last);
+        }
+    }
+
+    void run() {
+        const auto& sb = r.sb();
+        if (sb.used_blocks > sb.total_blocks) err("used_blocks > total_blocks");
+        if (sb.total_blocks > r.image().size_blocks()) err("il volume dichiara piu' blocchi del supporto");
+        Key last{}; bool have = false;
+        try {
+            Bytes root = r.read_node(sb.root_blocknr);
+            hfs_node_header h; std::memcpy(&h, root.data(), sizeof h);
+            walk(sb.root_blocknr, h.level, nullptr, last, have);
+        } catch (Error& e) { err(e.what()); return; }
+        printf("albero: %llu nodi, %llu elementi\n", (unsigned long long)nodes, (unsigned long long)items);
+
+        // pass 2: inode, directory, estensioni
+        std::map<u64, hfs_inode_item> inodes;
+        std::map<u64, std::vector<std::pair<Key, hfs_file_extent>>> extents;
+        std::map<u64, u64> refs, subdirs, parents;
+        std::map<u64, std::set<u64>> csums;     // ino -> offset estensioni con CSUM
+        struct DE { u64 dir, ino; u8 ftype; };
+        std::vector<DE> dents;
+        r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
+            switch (k.type) {
+            case HFS_INODE_ITEM:
+                if (d.size() != sizeof(hfs_inode_item)) { err("inode " + std::to_string(k.objectid) + ": elemento di dimensione errata"); break; }
+                hfs_inode_item in; std::memcpy(&in, d.data(), sizeof in); inodes[k.objectid] = in; break;
+            case HFS_DIR_ENTRY_ITEM:
+                try { auto e = parse_dirent(k, d); dents.push_back({k.objectid, e.ino, e.ftype}); }
+                catch (Error& e) { err(e.what()); }
+                break;
+            case HFS_FILE_EXTENT_ITEM:
+                if (d.size() < sizeof(hfs_file_extent)) { err("estensione troncata"); break; }
+                hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
+                extents[k.objectid].push_back({k, fe});
+                if (fe.kind == HFS_EXT_INLINE && d.size() != sizeof fe + fe.len) err("estensione inline di " + std::to_string(k.objectid) + ": lunghezza errata");
+                break;
+            case HFS_CSUM_ITEM: csums[k.objectid].insert(k.offset); break;
+            default: warn("elemento di tipo sconosciuto " + std::to_string(k.type)); break;
+            }
+            return true;
+        });
+        if (!inodes.count(HFS_ROOT_INO)) { err("manca l'inode radice"); return; }
+        if ((inodes[HFS_ROOT_INO].mode & S_IFMT) != S_IFDIR) err("la radice non e' una directory");
+
+        for (auto& e : dents) {
+            auto it = inodes.find(e.ino);
+            if (it == inodes.end()) { err("voce in dir " + std::to_string(e.dir) + " punta all'inode inesistente " + std::to_string(e.ino)); continue; }
+            if (ftype_of(it->second.mode) != e.ftype) err("tipo della voce diverso dall'inode " + std::to_string(e.ino));
+            if (!inodes.count(e.dir) || (inodes[e.dir].mode & S_IFMT) != S_IFDIR) err("voce dentro un inode che non e' directory: " + std::to_string(e.dir));
+            refs[e.ino]++;
+            if (e.ftype == HFS_FT_DIR) { subdirs[e.dir]++; if (parents.count(e.ino)) err("directory " + std::to_string(e.ino) + " con due genitori"); parents[e.ino] = e.dir; }
+        }
+        for (auto& [ino, in] : inodes) {
+            std::string w = "inode " + std::to_string(ino);
+            bool dir = (in.mode & S_IFMT) == S_IFDIR;
+            if (ino != HFS_ROOT_INO && !refs.count(ino)) err(w + ": orfano");
+            u64 want = dir ? 2 + subdirs[ino] : refs[ino];
+            if (ino == HFS_ROOT_INO && !dir) want = 0;
+            if (in.nlink != want) err(w + ": nlink " + std::to_string(in.nlink) + " invece di " + std::to_string(want));
+            if (dir) {
+                if (extents.count(ino)) err(w + ": directory con estensioni");
+                continue;
+            }
+            auto ex = extents[ino];
+            u64 end = 0, nbytes = 0;
+            for (auto& [k, fe] : ex) {
+                if (k.offset < end) err(w + ": estensioni sovrapposte");
+                if (k.offset % HFS_BLOCK_SIZE) err(w + ": estensione non allineata");
+                end = k.offset + fe.len;
+                if (end > in.size) err(w + ": estensione oltre la dimensione del file");
+                if (fe.kind == HFS_EXT_PLAIN) {
+                    if (fe.nblocks == 0 || fe.nblocks > HFS_MAX_EXTENT_BLOCKS || fe.nblocks * HFS_BLOCK_SIZE < fe.len) { err(w + ": estensione PLAIN incoerente"); continue; }
+                    if (!csums[ino].count(k.offset)) { err(w + ": estensione senza CSUM"); continue; }
+                    auto cs = r.get(Key{ino, HFS_CSUM_ITEM, k.offset});
+                    if (!cs || cs->size() != fe.nblocks * 4) { err(w + ": CSUM di dimensione errata"); continue; }
+                    Bytes blk(HFS_BLOCK_SIZE);
+                    for (u64 i = 0; i < fe.nblocks; i++) {
+                        claim(fe.phys_block + i, 2, w);
+                        if (fe.phys_block + i >= sb.total_blocks) continue;
+                        r.image().read_block(fe.phys_block + i, blk.data());
+                        u32 want_c; std::memcpy(&want_c, cs->data() + i * 4, 4);
+                        if (want_c != crc32c(~0u, blk)) err(w + ": checksum dati errato al blocco " + std::to_string(fe.phys_block + i));
+                    }
+                    nbytes += fe.nblocks * HFS_BLOCK_SIZE;
+                }
+            }
+            if (in.nbytes != nbytes) err(w + ": nbytes " + std::to_string(in.nbytes) + " invece di " + std::to_string(nbytes));
+            if ((in.mode & S_IFMT) == S_IFLNK && (ex.size() != 1 || in.size != ex[0].second.len)) err(w + ": symlink malformato");
+        }
+        for (auto& [ino, cs] : csums) for (auto off : cs) {
+            bool ok = false;
+            for (auto& [k, fe] : extents[ino]) if (k.offset == off && fe.kind == HFS_EXT_PLAIN) ok = true;
+            if (!ok) err("CSUM orfano per inode " + std::to_string(ino));
+        }
+        // raggiungibilita' delle directory
+        for (auto& [ino, in] : inodes) {
+            if ((in.mode & S_IFMT) != S_IFDIR) continue;
+            u64 cur = ino; int depth = 0;
+            while (cur != HFS_ROOT_INO && depth++ < 100000) { auto p = parents.find(cur); if (p == parents.end()) { err("directory " + std::to_string(ino) + " non raggiungibile dalla radice"); break; } cur = p->second; }
+            if (depth >= 100000) err("ciclo nelle directory");
+        }
+        u64 used = blockuse.size() + HFS_FIRST_DATA_BLOCK;
+        if (used != sb.used_blocks) warn("blocchi referenziati " + std::to_string(used) + " diversi da used_blocks " + std::to_string(sb.used_blocks));
+        printf("inode: %zu, voci di directory: %zu\n", inodes.size(), dents.size());
+    }
+
+    static Reader::DirEnt parse_dirent(const Key& k, std::span<const u8> d) {
+        if (d.size() < sizeof(hfs_dir_entry)) throw Error("voce di directory troncata");
+        hfs_dir_entry de; std::memcpy(&de, d.data(), sizeof de);
+        if (sizeof de + de.name_len != d.size()) throw Error("voce di directory: lunghezza nome errata");
+        return {de.ino, de.ftype, std::string(reinterpret_cast<const char*>(d.data() + sizeof de), de.name_len), k.offset};
+    }
+};
+
+static int cmd_fsck(std::vector<std::string> a) {
+    if (a.size() != 1) { fprintf(stderr, "uso: fsck.hyperfs <immagine|dispositivo>\n"); return 2; }
+    Image img(a[0]);
+    Reader r(img);
+    Fsck f(r);
+    f.run();
+    printf("%s: %llu errori, %llu avvisi\n", f.errors ? "FALLITO" : "pulito", (unsigned long long)f.errors, (unsigned long long)f.warnings);
+    return f.errors ? 4 : 0;
+}
+
+// ------------------------------------------------------------------ dump
+static int cmd_dump(std::vector<std::string> a) {
+    bool items = false; std::vector<std::string> pos;
+    for (auto& s : a) { if (s == "--items") items = true; else pos.push_back(s); }
+    if (pos.size() != 1) { fprintf(stderr, "uso: hyperfs-dump [--items] <immagine|dispositivo>\n"); return 2; }
+    Image img(pos[0]);
+    Reader r(img);
+    const auto& s = r.sb();
+    char uuid[40];
+    snprintf(uuid, sizeof uuid, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             s.uuid[0], s.uuid[1], s.uuid[2], s.uuid[3], s.uuid[4], s.uuid[5], s.uuid[6], s.uuid[7],
+             s.uuid[8], s.uuid[9], s.uuid[10], s.uuid[11], s.uuid[12], s.uuid[13], s.uuid[14], s.uuid[15]);
+    printf("HyperFS versione %u, blocco %u, uuid %s, etichetta '%.32s'\n", s.version, s.block_size, uuid, (const char*)s.label);
+    printf("generazione %llu, radice blocco %llu, blocchi totali %llu, usati %llu, prossimo ino %llu\n",
+           (unsigned long long)s.gen, (unsigned long long)s.root_blocknr, (unsigned long long)s.total_blocks,
+           (unsigned long long)s.used_blocks, (unsigned long long)s.next_ino);
+    if (!items) return 0;
+    r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
+        printf("(%llu, %u, %llu) len=%zu", (unsigned long long)k.objectid, k.type, (unsigned long long)k.offset, d.size());
+        if (k.type == HFS_DIR_ENTRY_ITEM && d.size() >= sizeof(hfs_dir_entry)) {
+            hfs_dir_entry de; std::memcpy(&de, d.data(), sizeof de);
+            printf("  DIR_ENTRY -> ino %llu '%.*s'", (unsigned long long)de.ino, int(d.size() - sizeof de), (const char*)d.data() + sizeof de);
+        } else if (k.type == HFS_INODE_ITEM && d.size() == sizeof(hfs_inode_item)) {
+            hfs_inode_item in; std::memcpy(&in, d.data(), sizeof in);
+            printf("  INODE mode=%o size=%llu nlink=%u", in.mode, (unsigned long long)in.size, in.nlink);
+        } else if (k.type == HFS_FILE_EXTENT_ITEM && d.size() >= sizeof(hfs_file_extent)) {
+            hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
+            printf("  EXTENT %s len=%llu phys=%llu nblk=%llu", fe.kind == HFS_EXT_INLINE ? "inline" : "plain",
+                   (unsigned long long)fe.len, (unsigned long long)fe.phys_block, (unsigned long long)fe.nblocks);
+        }
+        printf("\n");
+        return true;
+    });
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        std::string prog = fs::path(argv[0]).filename().string();
+        std::vector<std::string> args(argv + 1, argv + argc);
+        std::string cmd;
+        if (prog == "mkfs.hyperfs") cmd = "mkfs";
+        else if (prog == "fsck.hyperfs") cmd = "fsck";
+        else if (prog == "hyperfs-import") cmd = "import";
+        else if (prog == "hyperfs-export") cmd = "export";
+        else if (prog == "hyperfs-dump") cmd = "dump";
+        else {
+            if (args.empty()) { fprintf(stderr, "uso: hyperfs {mkfs|import|export|fsck|dump} ...\n"); return 2; }
+            cmd = args[0]; args.erase(args.begin());
+        }
+        if (cmd == "mkfs") return cmd_mkfs(args);
+        if (cmd == "import") return cmd_import(args);
+        if (cmd == "export") return cmd_export(args);
+        if (cmd == "fsck") return cmd_fsck(args);
+        if (cmd == "dump") return cmd_dump(args);
+        fprintf(stderr, "comando sconosciuto: %s\n", cmd.c_str());
+        return 2;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "errore: %s\n", e.what());
+        return 1;
+    }
+}

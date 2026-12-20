@@ -1,0 +1,2 @@
+obj-m := hyperfs.o
+hyperfs-y := hello.o

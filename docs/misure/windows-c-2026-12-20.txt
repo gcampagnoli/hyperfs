@@ -1,0 +1,110 @@
+:\>python misura_fs.py c:\windows
+Analizzo c:\windows (Ctrl+C per fermarti e avere un rapporto parziale)
+15.409 file, 2,4 GiB esaminati, 2,4 GiB letti (2,9 MiB/s), 14 min 11 s
+==============================================================================
+misura_fs 1.0 - rapporto
+==============================================================================
+Percorso:           c:\windows
+Sistema:            Windows-10-10.0.19045-SP0
+Python:             3.11.9
+Data:               2026-12-20 12:50
+Compressione:       zlib livello 6 (zstd non disponibile: risparmio sottostimato), una finestra da 64 KiB ogni 8
+Duplicati a blocchi: blocchi fissi da 4 KiB, campione di 1 su 64
+Soglia inattivi:    nessuna modifica da almeno 90 giorni
+Durata:             14 min 11 s   *** INTERROTTA: risultati parziali ***
+
+RIEPILOGO
+  File esaminati:          15.409
+  Hard link ripetuti:      403 (contati una volta sola)
+  Byte totali:             2,4 GiB
+  Inattivi:                2,4 GiB (99,9%)
+  Byte letti:              2,4 GiB in 15.406 file (100,0% del totale)
+  Non leggibili:           837,4 KiB in 3 file (permessi o file in uso)
+  Errori di accesso:       0 cartelle o voci, 3 letture
+                           (con root o amministratore se ne leggono di piu')
+
+STIME SUI BYTE LETTI          Tutti     Inattivi    Attivi
+  Risparmio compressione        51,7%       51,7%     95,0%
+  Duplicati (file interi)        0,5%        0,5%      0,0%
+  Duplicati (blocchi)           15,9%       15,9%      0,0%
+  Blocchi di soli zeri           0,1%        0,1%      0,2%
+  Riduzione combinata*          59,5%       59,5%     95,1%
+  Spazio stimato dopo dedup a blocchi e compressione: 1005,0 MiB su 2,4 GiB letti
+  * Toglie zeri e blocchi duplicati, poi comprime il resto: stima grezza.
+    La compressione e' misurata solo sui dati non nulli.
+
+DATA DI ULTIMO ACCESSO
+  Registro NtfsDisableLastAccessUpdate = 0x80000002
+  fsutil: DisableLastAccess = 2 (Gestito dal sistema, disabilitato)
+  File con un accesso registrato almeno un giorno dopo la modifica: 82,2%
+
+PER ETA' (ultima modifica)
+                      File       Byte  % tot  Compr.  Dup file  Dup blocchi  Zeri
+  -------------------------------------------------------------------------------
+  meno di 1 giorno       1      276 B   0,0%   25,0%      0,0%         0,0%  0,0%
+  1-7 giorni             1   66,0 KiB   0,0%   89,9%      0,0%         0,0%  6,1%
+  7-30 giorni            1    1,7 MiB   0,1%   96,4%      0,0%         0,0%  0,0%
+  3-12 mesi              5    2,7 MiB   0,1%   60,8%      0,0%         0,0%  0,0%
+  1-3 anni           4.049  939,1 MiB  37,9%   41,3%      0,4%         6,6%  0,1%
+  oltre 3 anni      11.352    1,5 GiB  62,0%   57,4%      0,5%        21,7%  0,2%
+
+PER ULTIMO ACCESSO
+                     File        Byte  % tot
+  ------------------------------------------
+  meno di 1 giorno     12    12,2 MiB   0,5%
+  1-7 giorni            8   956,2 KiB   0,0%
+  7-30 giorni          10     4,8 MiB   0,2%
+  1-3 mesi              9     5,5 MiB   0,2%
+  3-12 mesi           735   363,7 MiB  14,7%
+  1-3 anni          5.381  1007,3 MiB  40,6%
+  oltre 3 anni      9.254     1,1 GiB  43,8%
+
+PER TIPO DI FILE
+                          File       Byte  % tot  Inattivi  Compr.  Dup file  Dup blocchi  Zeri
+  ---------------------------------------------------------------------------------------------
+  programmi e librerie  12.627    2,3 GiB  96,4%    100,0%   51,0%      0,3%        16,2%  0,1%
+  altro                  2.272   72,4 MiB   2,9%     99,9%   61,4%      3,1%         9,8%  1,2%
+  testo e codice           401   15,3 MiB   0,6%     88,7%   76,5%      2,8%         3,3%  0,0%
+  documenti office          43    2,3 MiB   0,1%    100,0%   60,5%     54,8%        21,9%  0,0%
+  foto, audio e video       65  166,1 KiB   0,0%    100,0%   27,8%     28,9%         0,0%  0,0%
+  archivi e pacchetti        1   69,3 KiB   0,0%    100,0%    9,6%      0,0%         0,0%  0,0%
+
+CARTELLE PIU' GRANDI (profondita' 3, prime 25)
+                                            File      Byte  % tot  Inattivi  Compr.  Dup file  Dup blocchi  Zeri
+  --------------------------------------------------------------------------------------------------------------
+  ...10.0.19041.3636_none_13e1b2c6a171ba1c     2  30,1 MiB   1,2%    100,0%   68,7%      0,0%         0,0%  0,0%
+  ...35_10.0.19041.1_none_e585f901f9ce93e6     3  29,5 MiB   1,2%    100,0%    7,9%      0,0%         0,0%  0,1%
+  ..._10.0.19041.571_none_13c86422fcdc755b     6  25,6 MiB   1,0%    100,0%   52,9%      0,0%         0,0%  0,4%
+  ..._10.0.19041.329_none_14067242fcacba10     6  25,5 MiB   1,0%    100,0%   52,4%      0,0%         2,0%  0,4%
+  ...11.0.19041.4474_none_d601381b353f4095     4  23,1 MiB   0,9%    100,0%   57,6%      0,0%         0,0%  0,0%
+  ...a_4.0.15805.642_none_163991ff8a1fdd36     1  20,4 MiB   0,8%    100,0%   58,9%      0,0%         0,0%  0,3%
+  ...a_4.0.15840.200_none_12fa0bea0dced657     1  20,3 MiB   0,8%    100,0%   59,5%      0,0%         0,0%  0,3%
+  ...a_4.0.15840.287_none_13010cd00dc88a40     1  20,3 MiB   0,8%    100,0%   59,0%      0,0%         0,0%  0,3%
+  ...a3a_4.0.15805.0_none_1e6bbce5cf1b362e     1  20,1 MiB   0,8%    100,0%   58,5%      0,0%         0,0%  0,3%
+  ...11.0.19041.4522_none_d4e095bdc5787527     2  17,4 MiB   0,7%    100,0%   54,0%      0,0%         0,0%  0,0%
+  ...10.0.19041.4467_none_21f0e85cc42ea84f    25  15,4 MiB   0,6%    100,0%   58,2%      0,0%         0,0%  0,0%
+  (radice)                                    35  15,3 MiB   0,6%     88,3%   64,0%      0,0%         0,0%  0,0%
+  ...10.0.19041.4289_none_22085b38c41cd65d    22  14,2 MiB   0,6%    100,0%   55,7%      0,0%        45,8%  0,0%
+  ...10.0.19041.4163_none_2211b340c415edf8    22  14,2 MiB   0,6%    100,0%   55,7%      0,0%        58,1%  0,0%
+  ...10.0.19041.4351_none_21fb40aec426d941    22  14,2 MiB   0,6%    100,0%   55,7%      0,0%        54,6%  0,0%
+  ...10.0.19041.3562_none_21e68872c43646f4    22  14,2 MiB   0,6%    100,0%   55,5%      0,0%        44,1%  0,0%
+  ...10.0.19041.3745_none_21cea3aec448990b    22  14,2 MiB   0,6%    100,0%   55,7%      0,0%        45,8%  0,0%
+  ...10.0.19041.3684_none_21dd8b8ac43cc8d5    22  14,2 MiB   0,6%    100,0%   55,5%      0,0%        58,2%  0,0%
+  ...10.0.19041.3989_none_21bca9dec4559ccd    22  14,2 MiB   0,6%    100,0%   55,8%      0,0%        52,9%  0,0%
+  ...10.0.19041.3385_none_21fde486c4248ea3    22  14,2 MiB   0,6%    100,0%   55,6%      0,0%        44,1%  0,0%
+  ...10.0.19041.3025_none_2218528ec411a2c6    22  14,2 MiB   0,6%    100,0%   55,6%      0,0%        49,4%  0,0%
+  ...10.0.19041.3266_none_22069d16c41e59a5    22  14,2 MiB   0,6%    100,0%   55,6%      0,0%        47,7%  0,0%
+  ...10.0.19041.3205_none_2200b222c423a7fa    22  14,2 MiB   0,6%    100,0%   55,6%      0,0%        56,5%  0,0%
+  ...10.0.19041.2780_none_21d314d8c444811b    22  14,2 MiB   0,6%    100,0%   55,6%      0,0%        38,9%  0,0%
+  ...10.0.19041.2905_none_21b500c8c45c6e6a    22  14,1 MiB   0,6%    100,0%   55,6%      0,0%        35,4%  0,0%
+
+LIMITI DELLA MISURA
+  - I blocchi fissi non riconoscono i dati spostati di pochi byte: la
+    deduplicazione a contenuto variabile (CDC) troverebbe di piu'.
+  - Comprimere finestre da 64 KiB rende piu' di blocchi piccoli compressi
+    uno per uno: il risparmio reale per blocco sara' un po' minore.
+  - I duplicati sono attribuiti alla copia incontrata per seconda.
+  - I duplicati a blocchi sono stimati su un blocco ogni 64.
+  - Su Windows leggere un file puo' aggiornarne la data di ultimo accesso.
+
+C:\>
