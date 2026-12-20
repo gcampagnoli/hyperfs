@@ -260,3 +260,7 @@ Misura: corpus sintetico 17,19 -> 14,5 MB di chunk con un dizionario. Prove: dic
 ## F9: compattamento dei segmenti (fatto, da automatizzare)
 Vedi `docs/06-foglia-packed.md` (sezione F9). `SEG_LIST`/`CHUNK_MOVE` nel kernel, `hyperfs-ctl compact`. Spazio morto 41 % -> 3,8 % nella prova di cancellazione; verde su dist, debug e crash con riordino.
 - NON fatto: compattamento lanciato dal demone, politica "tutto PACKED tranne database/incomprimibili", ordinamento dei chunk per localita' di lettura.
+
+## F10: politica del demone (fatto)
+Tutto PACKED tranne database, contenuti incomprimibili (intestazione + campionamento) e file attivi (ripristinati ripetutamente); eseguibili compresi; compattamento a fine periodo (`--compact`). Vedi `docs/06-foglia-packed.md` (F10).
+- NON fatto: prova in VM di eseguibile archiviato + ridisposizione per lancio, taratura delle soglie su dati reali, ordinamento per localita' di lettura, misure di lettura a freddo su SSD/HDD.

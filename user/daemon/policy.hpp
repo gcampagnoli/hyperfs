@@ -8,13 +8,16 @@
 
 namespace hfs {
 
-enum class Kind : uint8_t { Other = 0, Mail, Sqlite, Elf };
+// Sqlite = database (formato riconosciuto o accesso troppo frequente); Compressed = contenuto gia' compresso/incomprimibile;
+// Hot = file che il comportamento ha mostrato troppo attivo (ripristinato ripetutamente): non si archivia piu'.
+enum class Kind : uint8_t { Other = 0, Mail, Sqlite, Elf, Compressed, Hot };
 
 inline const char* kind_name(Kind k) {
-    switch (k) { case Kind::Mail: return "posta"; case Kind::Sqlite: return "sqlite"; case Kind::Elf: return "elf"; default: return "altro"; }
+    switch (k) { case Kind::Mail: return "posta"; case Kind::Sqlite: return "sqlite"; case Kind::Elf: return "elf"; case Kind::Compressed: return "compresso"; case Kind::Hot: return "attivo"; default: return "altro"; }
 }
 
-// Classificazione alla nascita: intestazione SQLite, ELF, Maildir (o intestazioni RFC 5322 tipiche).
+// Classificazione: database (intestazione SQLite, estensioni note), formati gia' compressi, ELF, Maildir (RFC 5322).
+// Politica: si archivia tutto tranne database e contenuti incomprimibili (anche gli eseguibili).
 inline Kind classify(const std::string& path, std::span<const uint8_t> head) {
     auto starts = [&](const char* s) {
         size_t n = __builtin_strlen(s);
@@ -26,6 +29,17 @@ inline Kind classify(const std::string& path, std::span<const uint8_t> head) {
     };
     if (starts("SQLite format 3")) return Kind::Sqlite;
     if (ends("-wal") || ends("-shm") || ends("-journal")) return Kind::Sqlite;   // ausiliari di un database
+    // altri database (per estensione)
+    for (const char* e : {".db", ".sqlite", ".sqlite3", ".mdb", ".lmdb", ".ldb", ".ibd", ".myd", ".myi", ".frm", ".dbf", ".kch", ".rdb", ".aof"})
+        if (ends(e)) return Kind::Sqlite;
+    // formati gia' compressi: la compressione non guadagna
+    auto b = [&](size_t i) { return i < head.size() ? head[i] : 0; };
+    if ((b(0) == 0xff && b(1) == 0xd8 && b(2) == 0xff) || starts("\x89PNG") || starts("GIF8") || starts("PK\x03\x04") || (b(0) == 0x1f && b(1) == 0x8b) ||
+        starts("\xfd" "7zXZ") || starts("BZh") || starts("\x28\xb5\x2f\xfd") || starts("7z\xbc\xaf") || starts("Rar!") || starts("OggS") ||
+        starts("ID3") || (b(0) == 0xff && (b(1) & 0xe0) == 0xe0 && (b(1) & 0x06) != 0) || starts("\x1a\x45\xdf\xa3") ||
+        (head.size() >= 12 && __builtin_memcmp(head.data() + 4, "ftyp", 4) == 0) || (b(0) == 0 && b(1) == 0 && b(2) == 1 && (b(3) == 0xba || b(3) == 0xb3)) ||
+        starts("fLaC") || (starts("RIFF") && head.size() >= 12 && __builtin_memcmp(head.data() + 8, "WEBP", 4) == 0))
+        return Kind::Compressed;
     if (head.size() >= 4 && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F') return Kind::Elf;
     bool maildir = path.find("/cur/") != std::string::npos || path.find("/new/") != std::string::npos ||
                    path.find("/tmp/") != std::string::npos;
@@ -41,7 +55,8 @@ struct PolicyCfg {
     uint32_t restore_hits = 3;         // accessi nella finestra che riportano il file in uso
     uint32_t window = 24;              // ampiezza della finestra di ripristino (periodi)
     uint32_t cooldown_factor = 2;      // dopo un ripristino: nessuna archiviazione per factor * idle_periods
-    uint64_t min_size = 4096;          // file piu' piccoli non si archiviano
+    uint64_t min_size = 1024;          // file piu' piccoli non si archiviano (il kernel tiene inline quelli fino a 1021 byte)
+    uint32_t hot_restores = 2;         // dopo tanti ripristini il file e' considerato attivo (come un database): non si archivia piu'
 };
 
 struct FileState {
@@ -53,6 +68,7 @@ struct FileState {
     std::deque<uint32_t> hits;         // accessi per periodo, ultimi `window`
     uint32_t cur_hits = 0;             // accessi nel periodo in corso
     bool cur_wrote = false;
+    uint32_t restores = 0;             // ripristini subiti
 };
 
 enum class Decision { None, Archive, Restore };
@@ -72,12 +88,13 @@ inline Decision end_period(FileState& s, const PolicyCfg& c) {
             s.archived = false;
             s.cooldown = c.cooldown_factor * c.idle_periods;
             s.idle = 0;
+            if (++s.restores >= c.hot_restores) s.kind = Kind::Hot;
             return Decision::Restore;
         }
         return Decision::None;
     }
     if (s.cooldown) s.cooldown--;
-    bool eligible = (s.kind == Kind::Mail || s.kind == Kind::Other) && s.size >= c.min_size;
+    bool eligible = (s.kind == Kind::Mail || s.kind == Kind::Other || s.kind == Kind::Elf) && s.size >= c.min_size;
     if (eligible && !s.cooldown && s.idle >= c.idle_periods) {
         s.archived = true;
         return Decision::Archive;

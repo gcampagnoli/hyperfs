@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "hyperfs_ctl.hpp"
+#include "compactor.hpp"
 #include "packer.hpp"
 
 using namespace hfs;
@@ -146,49 +147,13 @@ int main(int argc, char** argv) try {
             else if (o == "--dry-run") dry = true;
             else throw std::runtime_error("opzione sconosciuta: " + o);
         }
-        c.sync();                                              // chiude il segmento aperto: tutti i chunk diventano spostabili
-        auto before = c.info();
-        uint64_t total_moved = 0, total_bytes = 0, total_skipped = 0; unsigned segs_done = 0, passes = 0;
-        for (; passes < 4; passes++) {
-            auto segs = c.seg_list();
-            std::map<uint64_t, uint64_t> live;                 // byte vivi per segmento
-            std::map<uint64_t, std::vector<uint64_t>> members;
-            uint64_t since = 0;
-            do { for (auto& ch : c.chunk_list(since)) { live[ch.seg_start] += ch.comp_len; members[ch.seg_start].push_back(ch.id); } } while (since);
-            struct Cand { uint64_t start, dead, alloc; };
-            std::vector<Cand> cand;
-            uint64_t dead_all = 0, alloc_all = 0;
-            for (auto& sg : segs) {
-                uint64_t alloc = (uint64_t)sg.nblocks * 4096, lv = live[sg.start];
-                uint64_t dead = alloc > lv ? alloc - lv : 0;
-                dead_all += dead; alloc_all += alloc;
-                if (alloc && dead * 100.0 >= alloc * mind && dead >= 4096) cand.push_back({sg.start, dead, alloc});
-            }
-            std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.dead > b.dead; });
-            if (passes == 0)
-                printf("segmenti %zu, spazio %llu byte, morto %llu (%.1f%%), candidati (>= %.0f%% morto) %zu\n", segs.size(), (unsigned long long)alloc_all,
-                       (unsigned long long)dead_all, alloc_all ? 100.0 * dead_all / alloc_all : 0.0, mind, cand.size());
-            if (dry || cand.empty() || segs_done >= maxseg) break;
-            uint64_t moved_pass = 0;
-            for (size_t ci = 0; ci < cand.size() && segs_done < maxseg; ci++) {
-                auto& ids = members[cand[ci].start];
-                for (size_t i = 0; i < ids.size(); i += 256) {
-                    std::vector<uint64_t> b(ids.begin() + i, ids.begin() + std::min(ids.size(), i + 256));
-                    auto m = c.chunk_move(b);
-                    total_moved += m.moved; total_bytes += m.bytes_moved; total_skipped += m.skipped; moved_pass += m.moved;
-                }
-                segs_done++;
-                if (segs_done % 16 == 0) c.sync();            // libera i segmenti svuotati: serve spazio per i successivi
-            }
-            c.sync();
-            if (!moved_pass) break;
-        }
-        if (!dry) {
-            auto after = c.info();
-            printf("spostati %llu chunk (%llu byte), saltati %llu, blocchi usati %llu -> %llu (liberati %lld)\n", (unsigned long long)total_moved, (unsigned long long)total_bytes,
-                   (unsigned long long)total_skipped, (unsigned long long)before.used_blocks, (unsigned long long)after.used_blocks,
-                   (long long)before.used_blocks - (long long)after.used_blocks);
-        }
+        CompactOpts o; o.min_dead = mind; o.max_seg = maxseg; o.dry = dry;
+        auto r = compact(c, o);
+        printf("segmenti %zu, spazio %llu byte, morto %llu (%.1f%%), candidati (>= %.0f%% morto) %zu\n", r.segments, (unsigned long long)r.alloc,
+               (unsigned long long)r.dead, r.dead_pct(), mind, r.candidates);
+        if (!dry)
+            printf("spostati %llu chunk (%llu byte), saltati %llu, blocchi usati %llu -> %llu (liberati %lld)\n", (unsigned long long)r.moved, (unsigned long long)r.bytes,
+                   (unsigned long long)r.skipped, (unsigned long long)r.used_before, (unsigned long long)r.used_after, (long long)r.used_before - (long long)r.used_after);
     } else if (cmd == "recomp-lie") {
         // prova negativa: si offre per il primo chunk un contenuto compresso DIVERSO; il kernel deve rifiutare (EILSEQ)
         uint64_t since = 0; auto v = c.chunk_list(since, 1);

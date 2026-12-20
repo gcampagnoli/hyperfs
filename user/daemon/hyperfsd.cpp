@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include "chunkstore.hpp"
 #include "groups.hpp"
+#include "compactor.hpp"
 #include "launch.hpp"
 #include "policy.hpp"
 #include "throttle.hpp"
@@ -39,7 +40,8 @@ static Mode parse_mode(const std::string& s) {
 
 struct Config {
     std::string mnt;
-    Mode archive = Mode::Sim, restore = Mode::Sim, groups = Mode::Sim, launch = Mode::Sim;
+    Mode archive = Mode::Sim, restore = Mode::Sim, groups = Mode::Sim, launch = Mode::Sim, compact = Mode::Sim;
+    double compact_min_dead = 25.0; unsigned compact_max_seg = 64;   // soglia di spazio morto per segmento, segmenti per periodo
     double period_s = 3600;
     double run_for_s = 0;           // 0 = fino al segnale
     std::string state;
@@ -77,7 +79,7 @@ static int cmd_analyze(const std::string& dir, unsigned ngroups, Throttle* th = 
         nbytes += data.size();
         by_kind[k].first++;
         by_kind[k].second += data.size();
-        if (k == Kind::Sqlite || k == Kind::Elf) continue;      // non si archiviano
+        if (k == Kind::Sqlite || k == Kind::Compressed || k == Kind::Hot) continue;      // non si archiviano: database e contenuti incomprimibili
         recipes.push_back({p, store.add(data, st)});
         if (k == Kind::Mail) { mails.push_back(std::move(data)); mail_names.push_back(p); }
     }
@@ -129,6 +131,7 @@ struct Tracked {
     Recipe recipe;                 // solo in simulazione di archiviazione
     bool has_recipe = false;
     uint64_t layout_sig = 0;       // firma dell'ultimo piano di lancio applicato
+    uint64_t incompressible_size = 0;   // dimensione alla quale il campione e' risultato incomprimibile
     bool no_pack = false;          // il kernel ha rifiutato per sempre l'archiviazione (dimensione, tipo)
 };
 
@@ -271,6 +274,11 @@ private:
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
             auto content = read_whole(t.path);
             if (content.empty()) { t.no_pack = true; return false; }
+            if (looks_incompressible(content)) {
+                t.st.kind = Kind::Compressed; t.incompressible_size = content.size();
+                log("%s resta com'e': contenuto incomprimibile (campione)", t.path.c_str());
+                return false;
+            }
             auto plan = make_pack_plan(content, 3, 0.05, dicts());
             // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
             // si rilegge dopo. Se un'applicazione scrive nel frattempo il kernel lo vede (contenuto diverso: EILSEQ).
@@ -308,7 +316,11 @@ private:
             struct stat sb;
             if (::lstat(t.path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
                 t.st.size = sb.st_size;
-                if (!t.st.archived) t.st.kind = classify(t.path, head_of(t.path));
+                if (!t.st.archived && t.st.kind != Kind::Hot) {
+                    Kind nk = classify(t.path, head_of(t.path));
+                    // un contenuto risultato incomprimibile al campionamento resta tale finche' il file non cambia dimensione
+                    if (!(t.st.kind == Kind::Compressed && nk == Kind::Other && t.incompressible_size == t.st.size)) t.st.kind = nk;
+                }
             }
             Decision d = end_period(t.st, cfg_.pol);
             if (d == Decision::Archive) {
@@ -342,6 +354,20 @@ private:
             }
         }
         if (cfg_.groups != Mode::Off) groups_report();
+        if (cfg_.compact != Mode::Off) maybe_compact();
+    }
+
+    // Compattamento dei segmenti PACKED: a fine periodo, un po' alla volta e con la stessa cortesia delle altre operazioni.
+    void maybe_compact() {
+        try {
+            CompactOpts o; o.min_dead = cfg_.compact_min_dead; o.max_seg = cfg_.compact_max_seg; o.dry = cfg_.compact == Mode::Sim;
+            o.pause = [&] { th_.checkpoint(); };
+            auto r = compact(ctl_, o);
+            if (!r.candidates) return;
+            if (o.dry) log("SIMULA compattamento: %zu segmenti con >= %.0f%% di spazio morto su %zu (morto totale %.1f%%)", r.candidates, o.min_dead, r.segments, r.dead_pct());
+            else log("COMPATTATO: %llu chunk (%llu byte) spostati, blocchi usati %llu -> %llu, saltati %llu", (unsigned long long)r.moved, (unsigned long long)r.bytes,
+                     (unsigned long long)r.used_before, (unsigned long long)r.used_after, (unsigned long long)r.skipped);
+        } catch (const std::exception& e) { log("compattamento non riuscito: %s", e.what()); }
     }
 
     void groups_report() {
@@ -389,6 +415,15 @@ private:
                 if (cfg_.launch == Mode::Sim) { log("SIMULA ridisponi %s secondo la traccia (%zu pagine)", pit->second.c_str(), order.size()); continue; }
                 if (layout_matches(pit->second, order)) { log("%s e' gia' nell'ordine di lancio", pit->second.c_str()); continue; }
                 if (ctl_.stats(ino).open_count) { all_done = false; continue; }          // in uso: riprova piu' tardi
+                if (cfg_.launch == Mode::Apply && ctl_.stats(ino).leaf_type == HFS_LEAF_PACKED) {
+                    // un programma lanciato spesso e' per definizione in uso: lo si riporta PLAIN (poi si ridispone)
+                    try {
+                        ctl_.unpack(ino, ctl_.stats(ino).gen);
+                        log("RIPRISTINATO %s (programma lanciato spesso: serve l'ordine di lancio)", pit->second.c_str());
+                        auto ft = files_.find(ino);
+                        if (ft != files_.end()) { ft->second.st.archived = false; ft->second.st.cooldown = cfg_.pol.cooldown_factor * cfg_.pol.idle_periods; ft->second.st.idle = 0; }
+                    } catch (const std::exception& e) { log("ripristino di %s non riuscito: %s", pit->second.c_str(), e.what()); all_done = false; continue; }
+                }
                 auto r = apply_layout(ctl_, cfg_.mnt, pit->second, ino, order);
                 if (r.applied) {
                     log("RIDISPOSTO %s: %zu pagine in ordine di lancio (contenuto verificato dal kernel)", pit->second.c_str(), order.size());
@@ -429,7 +464,9 @@ static int usage() {
         "uso: hyperfsd analyze <cartella> [gruppi] [--throttle <cartella-di-prova>] [--loop]   simulazione offline (nessuna modifica)\n"
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
+        "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
+        "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
 }
@@ -456,9 +493,13 @@ int main(int argc, char** argv) try {
         else if (o == "--restore") c.restore = parse_mode(need());
         else if (o == "--groups") c.groups = parse_mode(need());
         else if (o == "--launch") c.launch = parse_mode(need());
+        else if (o == "--compact") c.compact = parse_mode(need());
+        else if (o == "--compact-min-dead") c.compact_min_dead = atof(need().c_str());
+        else if (o == "--compact-max-seg") c.compact_max_seg = (unsigned)atoi(need().c_str());
         else if (o == "--period") c.period_s = atof(need().c_str());
         else if (o == "--run-for") c.run_for_s = atof(need().c_str());
         else if (o == "--state") c.state = need();
+        else if (o == "--hot-restores") c.pol.hot_restores = (unsigned)atoi(need().c_str());
         else if (o == "--min-launches") c.min_launches = (unsigned)atoi(need().c_str());
         else if (o == "--idle-periods") c.pol.idle_periods = (unsigned)atoi(need().c_str());
         else if (o == "--restore-hits") c.pol.restore_hits = (unsigned)atoi(need().c_str());

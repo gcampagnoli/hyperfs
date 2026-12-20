@@ -108,9 +108,25 @@ static void test_policy() {
     CHECK(end_period(w, c) == Decision::Restore, "scrittura su file archiviato");
     // mai archiviati
     FileState db; db.kind = Kind::Sqlite; db.size = 1 << 20;
-    FileState bin; bin.kind = Kind::Elf; bin.size = 1 << 20;
+    FileState jpg; jpg.kind = Kind::Compressed; jpg.size = 1 << 20;
+    FileState hot; hot.kind = Kind::Hot; hot.size = 1 << 20;
     FileState small; small.kind = Kind::Mail; small.size = 50;
-    for (int p = 0; p < 50; p++) CHECK(end_period(db, c) == Decision::None && end_period(bin, c) == Decision::None && end_period(small, c) == Decision::None, "mai archiviare db/elf/piccoli");
+    for (int p = 0; p < 50; p++) CHECK(end_period(db, c) == Decision::None && end_period(jpg, c) == Decision::None && end_period(hot, c) == Decision::None && end_period(small, c) == Decision::None, "mai archiviare db/compressi/attivi/piccoli");
+    // gli eseguibili si archiviano come gli altri file
+    FileState bin; bin.kind = Kind::Elf; bin.size = 1 << 20;
+    bool bin_arch = false;
+    for (int p = 0; p < 20; p++) if (end_period(bin, c) == Decision::Archive) bin_arch = true;
+    CHECK(bin_arch, "un eseguibile inattivo si archivia");
+    // un file ripristinato due volte diventa 'attivo' e non si archivia piu'
+    PolicyCfg hc = c; hc.hot_restores = 2;
+    FileState fl; fl.kind = Kind::Other; fl.size = 5000; fl.archived = true;
+    fl.cur_wrote = true; CHECK(end_period(fl, hc) == Decision::Restore && fl.kind == Kind::Other, "primo ripristino");
+    fl.archived = true; fl.cur_wrote = true; CHECK(end_period(fl, hc) == Decision::Restore && fl.kind == Kind::Hot, "secondo ripristino: attivo");
+    for (int p = 0; p < 50; p++) CHECK(end_period(fl, hc) == Decision::None, "un file attivo non si archivia");
+    // classificazione: database per estensione, formati compressi
+    { std::vector<uint8_t> jp = {0xff, 0xd8, 0xff, 0xe0, 0, 0x10}, zp = {'P', 'K', 3, 4}, mp = {0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, tx = {'h', 'e', 'l', 'l', 'o'};
+      CHECK(classify("/a/foto.jpg", jp) == Kind::Compressed && classify("/a/x.zip", zp) == Kind::Compressed && classify("/a/v.mp4", mp) == Kind::Compressed, "formati compressi");
+      CHECK(classify("/var/lib/x/data.ldb", tx) == Kind::Sqlite && classify("/a/b.txt", tx) == Kind::Other, "database per estensione"); }
     // un file usato regolarmente non si archivia mai
     FileState act; act.kind = Kind::Mail; act.size = 1000;
     for (int p = 0; p < 100; p++) { if (p % 4 == 0) act.cur_hits = 1; CHECK(end_period(act, c) == Decision::None, "file attivo"); }

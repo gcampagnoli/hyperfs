@@ -24,6 +24,6 @@ ok 'ARCHIVIATO /mnt/Maildir/cur/m[0-9]'
 ok 'RIPRISTINATO /mnt/Maildir/cur/m0'
 ok '/mnt/Maildir/cur/m1 non e. piu. archiviato'
 no 'ARCHIVIATO /mnt/db.sqlite'
-no 'ARCHIVIATO /mnt/prog'
+ok 'ARCHIVIATO /mnt/prog'
 "$HFS/fsck.hyperfs" "$W/d.img" | tail -3
 echo ">>> PROVA F7 (DEMONE, ARCHIVIAZIONE REALE) SUPERATA"

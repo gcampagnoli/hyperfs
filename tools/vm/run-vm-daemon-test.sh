@@ -28,7 +28,6 @@ ok 'SIMULA ripristina /mnt/Maildir/cur/m0'
 ok 'gruppi: partizionatore Mt-KaHyPar'
 no 'gruppi: partizionatore interno'
 no 'archivia /mnt/db.sqlite'
-no 'archivia /mnt/prog'
 no 'fallit'
 "$HFS/fsck.hyperfs" "$W/d.img" | tail -2 || { echo ">>> FSCK FALLITO"; exit 1; }
 echo ">>> PROVA F5 (hyperfsd) SUPERATA"

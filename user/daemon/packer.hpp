@@ -115,6 +115,19 @@ inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, 
     return p;
 }
 
+// Stima rapida: il contenuto e' gia' compresso (o casuale)? Comprime a livello 1 quattro campioni da 16 KiB.
+inline bool looks_incompressible(std::span<const uint8_t> d) {
+    constexpr size_t S = 16384;
+    if (d.size() < 2 * S) return false;
+    size_t total = 0, comp = 0;
+    for (size_t at : {size_t(0), d.size() / 3, 2 * d.size() / 3, d.size() - S}) {
+        std::vector<uint8_t> z(ZSTD_compressBound(S));
+        size_t n = ZSTD_compress(z.data(), z.size(), d.data() + at, S, 1);
+        total += S; comp += ZSTD_isError(n) ? S : n;
+    }
+    return comp >= total * 0.95;
+}
+
 inline std::vector<uint8_t> read_whole_file(const std::string& path) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw CtlError(errno, "open " + path);

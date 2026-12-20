@@ -104,7 +104,7 @@ Il dizionario e' stato addestrato sul corpus stesso (sintetico): il -20 % di F6 
 - La ricompressione lascia byte morti nei segmenti: si recuperano con `hyperfs-ctl compact` (F9).
 - Il kernel non e' provato in VM con un dizionario corrotto (solo `fsck`/`dictstat` offline): il percorso di lettura verifica il crc32c e risponde EIO, ma non l'ho esercitato.
 - Id dizionari a 16 bit; `dict-del` non e' atomico rispetto a un `pack` concorrente che sceglie quel dizionario (il pack fallisce con ENOENT).
-- Politica "tutto PACKED tranne database e incomprimibili" **non ancora applicata** al demone (oggi esclude anche gli eseguibili e archivia i file incomprimibili con chunk grezzi).
+- ~~Politica "tutto PACKED tranne database e incomprimibili" non applicata~~: applicata in F10.
 
 # F9: compattamento dei segmenti (20/12/2026)
 
@@ -118,6 +118,31 @@ I file puntano ai chunk per **id** e non per posizione; i chunk puntano al segme
 Archiviati tutti i 3376 file, cancellati 2 su 3: spazio dei segmenti 15,6 MB di cui **41,0 % morto** (239 segmenti); dopo `compact`: 149 segmenti, **3,8 % morto**; blocchi usati 4756 -> 3285 (-1471, 2177 chunk e 3,2 MB spostati); un secondo `compact` non trova nulla da fare; contenuto dei file superstiti identico a freddo, dopo rimontaggio e dopo modifica e riarchiviazione; `fsck` pulito. Stesso esito sul kernel di debug (KASAN/lockdep). Crash con riordino (63 punti) con `compact` e cancellazioni nel carico: tutti consistenti.
 
 ## Limiti
-- Non e' un processo in background: il demone non lo lancia ancora (decisione di politica: quando, con quale soglia, con quale cortesia verso l'I/O).
+- Il demone lo lancia a fine periodo (F10), ma soglia e numero di segmenti per periodo sono valori di partenza non tarati.
 - Sposta chunk interi; non riordina i chunk di un file per contiguita' (ordine fisico = ordine di arrivo): il compattamento e' la sede naturale del posizionamento per localita' di lettura, ma oggi non lo fa.
 - Durante `compact` il modulo tiene il lock dell'albero per ogni gruppo di 256 chunk: latenza visibile per altre scritture (non misurata).
+
+# F10: politica "tutto PACKED tranne database e incomprimibili" nel demone (20/12/2026)
+
+Il tipo di file non decide piu' da solo: la fase PLAIN iniziale (inattivita' per `--idle-periods` periodi) serve a osservare l'uso, poi si archivia tutto cio' che non e' escluso.
+
+**Non si archivia:**
+- **Database** (`Kind::Sqlite`): intestazione SQLite, file ausiliari (`-wal`, `-shm`, `-journal`) ed estensioni `.db .sqlite .sqlite3 .mdb .lmdb .ldb .ibd .myd .myi .frm .dbf .kch .rdb .aof`.
+- **Contenuti gia' compressi** (`Kind::Compressed`): per intestazione (JPEG, PNG, GIF, ZIP/OOXML, gzip, xz, bzip2, zstd, 7z, RAR, Ogg, MP3, Matroska, MP4/MOV, MPEG, FLAC, WebP) **e per campionamento**: quattro campioni da 16 KiB compressi a livello 1; se il risultato e' >= 95 % del campione il file resta com'e'. Il verdetto resta valido finche' il file non cambia dimensione.
+- **File attivi** (`Kind::Hot`): un file ripristinato `--hot-restores` volte (2 predefinito) e' trattato come un database per comportamento e non viene piu' archiviato. Questo e' il modo in cui il comportamento, non il nome, esclude cio' che si usa troppo spesso.
+- File sotto `min_size` (1024 byte; il kernel tiene comunque inline quelli fino a 1021).
+
+**Si archivia, e prima non succedeva:** gli **eseguibili** (ELF). Un programma lanciato spesso (`--min-launches`) viene riportato PLAIN dal demone prima della ridisposizione per l'ordine di lancio.
+
+**Compattamento nel demone:** `--compact off|sim|apply` (predefinito sim = solo misura), `--compact-min-dead %` (25), `--compact-max-seg N` (64 per periodo). Gira a fine periodo con la stessa cortesia (nice/SCHED_IDLE/ioprio idle, sospensione sotto carico) delle altre operazioni.
+
+## Verifiche
+- Prove unitarie: eseguibili archiviati, database/compressi/attivi/piccoli mai, ripristini ripetuti rendono il file attivo, classificazione per intestazione ed estensione.
+- VM (dist; debug per daemon-pack): `hyperfsd` archivia 15 messaggi e l'eseguibile di 2,4 MB (1,12 MB memorizzati), lascia com'e' un file JPEG, un file casuale (rilevato dal campione, nessuna intestazione) e un `.ldb`; dopo aver cancellato 15 messaggi il demone compatta (`COMPATTATO: 32 chunk spostati`); tutti i contenuti identici e dopo il rimontaggio.
+
+## Limiti
+- **Non provato in VM:** il percorso "programma lanciato spesso archiviato -> ripristinato -> ridisposto" (e' scritto, e' coperto solo dalla compilazione e dalle prove F5 senza archivio).
+- Un file incomprimibile identico a un altro (stessa copia) non viene deduplicato: il campione lo scarta prima. Si perde la dedup di allegati gia' compressi presenti in copie.
+- Le soglie (95 %, 2 ripristini, 25 % di spazio morto, 64 segmenti per periodo) sono valori ragionevoli non tarati su dati reali.
+- L'esclusione per estensione puo' sbagliare nome (`.db` che non e' un database); l'errore costa solo un file non archiviato.
+- L'ordinamento per localita' di lettura dei chunk non e' implementato.
