@@ -206,6 +206,8 @@ int hfs_recover_orphans(struct super_block *sb)
 			break;
 		ret = hfs_truncate_extents(sb, sbi->orphans[i], 0, &freed);
 		if (!ret)
+			ret = hfs_drop_xattrs(sb, sbi->orphans[i]);
+		if (!ret)
 			ret = hfs_item_delete(sb, &k);
 		if (ret)
 			hfs_abort(sb, "recupero inode orfano", ret);
@@ -282,7 +284,7 @@ static int do_commit(struct super_block *sb)
 	if (!sbi->rw_ready || !sbi->txn_dirty)
 		return 0;
 
-	wait_event(sbi->bio_wq, atomic_read(&sbi->inflight) == 0);
+	wait_event(sbi->io->wq, atomic_read(&sbi->io->inflight) == 0);
 	if (atomic_read(&sbi->io_error)) {
 		hfs_abort(sb, "errore di scrittura dei dati", -EIO);
 		return -EIO;

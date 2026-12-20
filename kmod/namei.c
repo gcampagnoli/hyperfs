@@ -581,6 +581,7 @@ const struct inode_operations hfs_dir_iops = {
 	.rmdir		= hfs_rmdir,
 	.rename		= hfs_rename,
 	.setattr	= hfs_setattr,
+	.listxattr	= hfs_listxattr,
 };
 
 const struct file_operations hfs_dir_fops = {
@@ -593,4 +594,10 @@ const struct file_operations hfs_dir_fops = {
 const struct inode_operations hfs_symlink_iops = {
 	.get_link	= simple_get_link,
 	.setattr	= hfs_setattr,
+	.listxattr	= hfs_listxattr,
+};
+
+const struct inode_operations hfs_special_iops = {
+	.setattr	= hfs_setattr,
+	.listxattr	= hfs_listxattr,
 };

@@ -226,6 +226,30 @@ std::optional<Reader::DirEnt> Reader::lookup(u64 dir, std::string_view name) con
     return std::nullopt;
 }
 
+std::vector<Reader::Xattr> parse_xattrs(std::span<const u8> d) {
+    std::vector<Reader::Xattr> out;
+    size_t pos = 0;
+    while (pos < d.size()) {
+        if (d.size() - pos < sizeof(hfs_xattr_entry)) throw Error("xattr troncato");
+        hfs_xattr_entry e; std::memcpy(&e, d.data() + pos, sizeof e);
+        if (e.name_len == 0 || pos + sizeof e + e.name_len + e.value_len > d.size()) throw Error("xattr: lunghezze errate");
+        const char* p = reinterpret_cast<const char*>(d.data() + pos + sizeof e);
+        out.push_back({std::string(p, e.name_len), std::string(p + e.name_len, e.value_len)});
+        pos += sizeof e + e.name_len + e.value_len;
+    }
+    if (out.empty()) throw Error("elemento xattr vuoto");
+    return out;
+}
+
+std::vector<Reader::Xattr> Reader::xattrs(u64 ino) const {
+    std::vector<Xattr> out;
+    scan_range(ino, HFS_XATTR_ITEM, 0, [&](const Key&, std::span<const u8> d) {
+        for (auto& x : parse_xattrs(d)) out.push_back(std::move(x));
+        return true;
+    });
+    return out;
+}
+
 Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
     Bytes out(in.size, 0);
     scan_range(ino, HFS_FILE_EXTENT_ITEM, 0, [&](const Key& k, std::span<const u8> d) {
@@ -294,6 +318,23 @@ void Builder::add_dirent(u64 dir, std::string_view name, u64 ino, u8 ftype) {
     if (it == items_.end()) { items_.emplace(k, std::move(d)); return; }
     if (it->second.size() + d.size() > HFS_MAX_ITEM_DATA) throw Error("troppe collisioni di hash in " + std::string(name));
     it->second.insert(it->second.end(), d.begin(), d.end());   // collisione: voce impacchettata
+}
+
+void Builder::add_xattr(u64 ino, std::string_view name, std::string_view value) {
+    if (name.empty() || name.size() > 255) throw Error("nome xattr non valido");
+    hfs_xattr_entry e{}; e.name_len = u32(name.size()); e.value_len = u32(value.size());
+    Bytes d(sizeof e + name.size() + value.size());
+    std::memcpy(d.data(), &e, sizeof e);
+    std::memcpy(d.data() + sizeof e, name.data(), name.size());
+    if (!value.empty()) std::memcpy(d.data() + sizeof e + name.size(), value.data(), value.size());
+    Key k{ino, HFS_XATTR_ITEM, name_hash(name)};
+    auto it = items_.find(k);
+    if (it == items_.end()) {
+        if (d.size() > HFS_MAX_ITEM_DATA) throw Error("xattr troppo grande (v0: ~1 KiB): " + std::string(name));
+        items_.emplace(k, std::move(d)); return;
+    }
+    if (it->second.size() + d.size() > HFS_MAX_ITEM_DATA) throw Error("troppe collisioni xattr");
+    it->second.insert(it->second.end(), d.begin(), d.end());
 }
 
 void Builder::put_inline(u64 ino, std::span<const u8> data) {

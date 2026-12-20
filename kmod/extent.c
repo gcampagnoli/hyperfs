@@ -205,3 +205,31 @@ int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed)
 	kfree(buf);
 	return ret;
 }
+
+/* Blocco fisico e checksum atteso per il blocco logico lblk. tree_lock in lettura o scrittura. */
+int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *crc)
+{
+	struct ext e;
+	u32 *buf;
+	bool inl;
+	int ret;
+
+	buf = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	e.cs = buf;
+	ret = get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl);
+	if (!ret && (inl || lblk >= e.lblk + e.nblk))
+		ret = -ENOENT;
+	if (!ret) {
+		if (e.phys + (lblk - e.lblk) < HFS_FIRST_DATA_BLOCK ||
+		    e.phys + e.nblk > HFS_SB(sb)->total_blocks) {
+			ret = -EUCLEAN;
+		} else {
+			*phys = e.phys + (lblk - e.lblk);
+			*crc = e.cs[lblk - e.lblk];
+		}
+	}
+	kfree(buf);
+	return ret;
+}

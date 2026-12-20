@@ -84,6 +84,8 @@ public:
 
     struct Inode { hfs_inode_item d; };
     std::optional<hfs_inode_item> inode(u64 ino) const;
+    struct Xattr { std::string name; std::string value; };
+    std::vector<Xattr> xattrs(u64 ino) const;
     struct DirEnt { u64 ino; u8 ftype; std::string name; u64 cookie; };
     std::vector<DirEnt> readdir(u64 dir_ino) const;
     std::optional<DirEnt> lookup(u64 dir_ino, std::string_view name) const;
@@ -115,6 +117,7 @@ public:
     // 'read' riempie il buffer e restituisce i byte letti (0 = fine).
     u64 write_file_data(u64 ino, u64 size, const std::function<size_t(u8*, size_t)>& read);
     void put_inline(u64 ino, std::span<const u8> data);
+    void add_xattr(u64 ino, std::string_view name, std::string_view value);
     // Chiude il volume: scrive i nodi e i due superblocchi.
     void finish();
     u64 used_blocks() const { return next_block_; }
@@ -131,6 +134,8 @@ private:
 
 // Voci di un elemento DIR_ENTRY (possono essere piu' di una se i nomi collidono).
 std::vector<Reader::DirEnt> parse_dirents(const Key& k, std::span<const u8> d);
+
+std::vector<Reader::Xattr> parse_xattrs(std::span<const u8> d);
 
 u64 now_ns();
 

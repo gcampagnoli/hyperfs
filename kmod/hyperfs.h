@@ -7,6 +7,7 @@
 #include <linux/crc32c.h>
 #include <linux/rwsem.h>
 #include <linux/workqueue.h>
+#include <linux/refcount.h>
 #include "hyperfs_format.h"
 
 #define HFS_MAGIC		0x48465331	/* "HFS1", s_magic / f_type */
@@ -16,6 +17,19 @@
 /* Minimo assoluto per le operazioni che liberano spazio (cancellazioni, truncate). */
 #define HFS_MIN_FREE_BLOCKS	24
 #define HFS_COMMIT_DELAY	(5 * HZ)
+
+/* Stato dei bio di dati in volo; ha vita propria cosi' un bio che finisce durante lo smontaggio e' sicuro. */
+struct hfs_io {
+	atomic_t inflight;
+	wait_queue_head_t wq;
+	refcount_t ref;
+};
+
+static inline void hfs_io_put(struct hfs_io *io)
+{
+	if (refcount_dec_and_test(&io->ref))
+		kfree(io);
+}
 
 struct hfs_sb_info {
 	struct super_block *sb;
@@ -38,8 +52,7 @@ struct hfs_sb_info {
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
-	atomic_t inflight;			/* bio di dati in volo */
-	wait_queue_head_t bio_wq;
+	struct hfs_io *io;
 	atomic_t io_error;
 	struct delayed_work commit_work;
 };
@@ -101,7 +114,13 @@ void hfs_end(struct super_block *sb);			/* rilascia e programma il commit differ
 void hfs_commit_work(struct work_struct *w);
 int hfs_recover_orphans(struct super_block *sb);
 
+/* ---- xattr.c ---- */
+extern const struct xattr_handler * const hfs_xattr_handlers[];
+ssize_t hfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+int hfs_drop_xattrs(struct super_block *sb, u64 ino);
+
 /* ---- extent.c (tree_lock in scrittura) ---- */
+/* Mappa di un blocco logico (tree_lock in lettura): -ENOENT se e' un buco. */
 int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 crc);
 /* Elimina i blocchi con indice logico >= first (e l'eventuale estensione inline). Restituisce i blocchi liberati in *freed. */
 int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed);
@@ -122,6 +141,8 @@ int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 		    unsigned int len, u64 *ino);
 
 /* ---- file.c ---- */
+int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *crc);
+int hfs_convert_inline_folio(struct inode *inode, struct folio *folio);
 int hfs_get_block(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create);
 
 extern const struct inode_operations hfs_dir_iops;
@@ -130,5 +151,6 @@ extern const struct inode_operations hfs_file_iops;
 extern const struct file_operations hfs_file_fops;
 extern const struct address_space_operations hfs_aops;
 extern const struct inode_operations hfs_symlink_iops;
+extern const struct inode_operations hfs_special_iops;
 
 #endif

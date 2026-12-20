@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/time.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <set>
 #include <unordered_map>
@@ -113,7 +114,27 @@ struct Importer {
         }
         in.nlink = 2 + sub;
         inodes[ino] = in;
+        copy_xattrs(path, ino);
         return ino;
+    }
+
+    void copy_xattrs(const std::string& p, u64 ino) {
+        ssize_t n = llistxattr(p.c_str(), nullptr, 0);
+        if (n <= 0) return;
+        std::string names(size_t(n), '\0');
+        n = llistxattr(p.c_str(), names.data(), names.size());
+        for (size_t i = 0; n > 0 && i < size_t(n);) {
+            std::string nm(names.c_str() + i);
+            i += nm.size() + 1;
+            if (nm.rfind("user.", 0) && nm.rfind("trusted.", 0) && nm.rfind("security.", 0)) continue;   // niente ACL (system.*)
+            ssize_t vn = lgetxattr(p.c_str(), nm.c_str(), nullptr, 0);
+            if (vn < 0) continue;
+            std::string v(size_t(vn), '\0');
+            vn = lgetxattr(p.c_str(), nm.c_str(), v.data(), v.size());
+            if (vn < 0) continue;
+            v.resize(size_t(vn));
+            try { b.add_xattr(ino, nm, v); } catch (Error& e) { fprintf(stderr, "salto xattr %s di %s: %s\n", nm.c_str(), p.c_str(), e.what()); }
+        }
     }
 
     void import_leaf(const std::string& p, u64 ino, const struct stat& st) {
@@ -148,6 +169,7 @@ struct Importer {
             bytes += in.size;
         }
         inodes[ino] = in;
+        copy_xattrs(p, ino);
     }
 };
 
@@ -195,6 +217,7 @@ struct Exporter {
             if (e.ftype == HFS_FT_DIR) {
                 if (mkdir(p.c_str(), 0700) < 0) throw Error("mkdir " + p);
                 export_dir(e.ino, p);
+                set_xattrs(p, e.ino);
                 finish(p, *in, false);
                 continue;
             }
@@ -226,8 +249,14 @@ struct Exporter {
                 break;
             default: fprintf(stderr, "salto %s (tipo non esportabile)\n", p.c_str()); continue;
             }
+            set_xattrs(p, e.ino);
             finish(p, *in, S_ISLNK(mode));
         }
+    }
+    void set_xattrs(const std::string& p, u64 ino) {
+        for (auto& x : r.xattrs(ino))
+            if (lsetxattr(p.c_str(), x.name.c_str(), x.value.data(), x.value.size(), 0) < 0)
+                fprintf(stderr, "avviso: xattr %s su %s: %s\n", x.name.c_str(), p.c_str(), strerror(errno));
     }
     static void finish(const std::string& p, const hfs_inode_item& in, bool link) {
         if (lchown(p.c_str(), in.uid, in.gid) < 0) { /* non root: ignora */ }
@@ -247,6 +276,7 @@ static int cmd_export(std::vector<std::string> a) {
     Exporter ex{r, {}, 0};
     ex.export_dir(HFS_ROOT_INO, a[1]);
     auto root = r.inode(HFS_ROOT_INO);
+    ex.set_xattrs(a[1], HFS_ROOT_INO);
     if (root) Exporter::finish(a[1], *root, false);
     printf("esportati %llu file\n", (unsigned long long)ex.files);
     return 0;
@@ -318,6 +348,7 @@ struct Fsck {
         std::map<u64, std::vector<std::pair<Key, hfs_file_extent>>> extents;
         std::map<u64, u64> refs, subdirs, parents;
         std::map<u64, std::set<u64>> csums;     // ino -> offset estensioni con CSUM
+        std::set<u64> xattr_owners;
         struct DE { u64 dir, ino; u8 ftype; };
         std::vector<DE> dents;
         r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
@@ -342,6 +373,17 @@ struct Fsck {
                 if (fe.kind == HFS_EXT_INLINE && d.size() != sizeof fe + fe.len) err("estensione inline di " + std::to_string(k.objectid) + ": lunghezza errata");
                 break;
             case HFS_CSUM_ITEM: csums[k.objectid].insert(k.offset); break;
+            case HFS_XATTR_ITEM:
+                try {
+                    if (d.size() > HFS_MAX_ITEM_DATA) err("elemento xattr troppo grande");
+                    std::set<std::string> seen;
+                    for (auto& x : parse_xattrs(d)) {
+                        if (name_hash(x.name) != k.offset) err("hash xattr diverso dalla chiave: " + x.name);
+                        if (!seen.insert(x.name).second) err("xattr duplicato: " + x.name);
+                    }
+                    xattr_owners.insert(k.objectid);
+                } catch (Error& e) { err(e.what()); }
+                break;
             default: warn("elemento di tipo sconosciuto " + std::to_string(k.type)); break;
             }
             return true;
@@ -349,6 +391,7 @@ struct Fsck {
         if (!inodes.count(HFS_ROOT_INO)) { err("manca l'inode radice"); return; }
         if ((inodes[HFS_ROOT_INO].mode & S_IFMT) != S_IFDIR) err("la radice non e' una directory");
 
+        for (u64 o : xattr_owners) if (!inodes.count(o)) err("xattr di un inode inesistente: " + std::to_string(o));
         for (auto& e : dents) {
             auto it = inodes.find(e.ino);
             if (it == inodes.end()) { err("voce in dir " + std::to_string(e.dir) + " punta all'inode inesistente " + std::to_string(e.ino)); continue; }
@@ -452,6 +495,8 @@ static int cmd_dump(std::vector<std::string> a) {
         } else if (k.type == HFS_INODE_ITEM && d.size() == sizeof(hfs_inode_item)) {
             hfs_inode_item in; std::memcpy(&in, d.data(), sizeof in);
             printf("  INODE mode=%o size=%llu nlink=%u", in.mode, (unsigned long long)in.size, in.nlink);
+        } else if (k.type == HFS_XATTR_ITEM && d.size() >= sizeof(hfs_xattr_entry)) {
+            for (auto& x : parse_xattrs(d)) printf("  XATTR %s (%zu byte)", x.name.c_str(), x.value.size());
         } else if (k.type == HFS_FILE_EXTENT_ITEM && d.size() >= sizeof(hfs_file_extent)) {
             hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
             printf("  EXTENT %s len=%llu phys=%llu nblk=%llu", fe.kind == HFS_EXT_INLINE ? "inline" : "plain",

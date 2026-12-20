@@ -142,6 +142,7 @@ static int hfs_fill_inode(struct inode *inode)
 		break;
 	case S_IFCHR: case S_IFBLK: case S_IFIFO: case S_IFSOCK:
 		init_special_inode(inode, mode, decode_rdev(le64_to_cpu(d.rdev)));
+		inode->i_op = &hfs_special_iops;
 		break;
 	default:
 		return -EUCLEAN;
@@ -185,7 +186,10 @@ struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev)
 	set_nlink(inode, 1);
 	hfs_set_ops(inode);
 	if (!S_ISREG(mode) && !S_ISDIR(mode) && !S_ISLNK(mode))
+	{
 		init_special_inode(inode, mode, rdev);
+		inode->i_op = &hfs_special_iops;
+	}
 	if (S_ISDIR(mode))
 		set_nlink(inode, 2);
 	return inode;
@@ -257,6 +261,8 @@ void hfs_evict_inode(struct inode *inode)
 			int ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
 
 			if (!ret)
+				ret = hfs_drop_xattrs(sb, inode->i_ino);
+			if (!ret)
 				ret = hfs_item_delete(sb, &key);
 			if (ret && ret != -ENOENT)
 				hfs_abort(sb, "eliminazione inode", ret);
@@ -268,11 +274,9 @@ void hfs_evict_inode(struct inode *inode)
 
 /* ------------------------------------------------------------------ truncate / setattr */
 
-/* Converte un file INLINE in PLAIN: la pagina 0 resta sporca e verra' scritta in un blocco. */
+/* Converte un file INLINE in PLAIN scrivendo subito la pagina 0 in un blocco (nella stessa transazione). */
 static int hfs_convert_inline(struct inode *inode)
 {
-	struct super_block *sb = inode->i_sb;
-	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
 	struct folio *folio;
 	int ret;
 
@@ -282,27 +286,15 @@ static int hfs_convert_inline(struct inode *inode)
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
 	folio_lock(folio);
-	if (!folio_test_uptodate(folio)) {
-		ret = -EIO;
-		goto out;
+	if (!folio_test_uptodate(folio) || HFS_I(inode)->leaf_type != HFS_LEAF_INLINE) {
+		ret = folio_test_uptodate(folio) ? 0 : -EIO;
+		folio_unlock(folio);
+		folio_put(folio);
+		return ret;
 	}
-	ret = hfs_begin(sb);
-	if (ret)
-		goto out;
-	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
-		ret = hfs_item_delete(sb, &key);
-		if (!ret) {
-			HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
-			ret = hfs_update_inode(inode);
-		}
-		if (ret)
-			hfs_abort(sb, "conversione inline", ret);
-	}
-	hfs_end(sb);
+	ret = hfs_convert_inline_folio(inode, folio);	/* sblocca la pagina */
 	if (!ret)
-		folio_mark_dirty(folio);
-out:
-	folio_unlock(folio);
+		folio_wait_writeback(folio);
 	folio_put(folio);
 	return ret;
 }

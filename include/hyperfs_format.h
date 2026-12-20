@@ -151,6 +151,16 @@ struct hfs_file_extent {
 	/* INLINE: len byte di dati */
 } __attribute__((packed));
 
+/*
+ * Chiave (ino, XATTR, hash62(nome completo, p.es. "user.foo")). Dati: sequenza di voci
+ * (hfs_xattr_entry + nome + valore); piu' voci solo se i nomi collidono. Totale <= HFS_MAX_ITEM_DATA.
+ */
+struct hfs_xattr_entry {
+	hfs_le16 name_len;
+	hfs_le16 value_len;
+	/* nome, valore */
+} __attribute__((packed));
+
 /* Chiave (ino, CSUM, offset logico dell'estensione): hfs_le32[nblocks]. */
 
 /* Profilo del supporto, misurato alla creazione (0 = non misurato). */

@@ -63,7 +63,7 @@ static int hfs_sync_fs(struct super_block *sb, int wait)
 	return hfs_commit(sb);
 }
 
-static void hfs_put_super(struct super_block *sb)
+static void hfs_free_sbi(struct super_block *sb)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 
@@ -73,8 +73,21 @@ static void hfs_put_super(struct super_block *sb)
 	kvfree(sbi->used_map);
 	kvfree(sbi->pending_map);
 	kfree(sbi->orphans);
+	if (sbi->io)
+		hfs_io_put(sbi->io);
 	kfree(sbi);
 	sb->s_fs_info = NULL;
+}
+
+static void hfs_put_super(struct super_block *sb)
+{
+	hfs_free_sbi(sb);
+}
+
+static void hfs_kill_sb(struct super_block *sb)
+{
+	kill_block_super(sb);
+	hfs_free_sbi(sb);	/* montaggio fallito: put_super non e' stato chiamato */
 }
 
 static const struct super_operations hfs_sops = {
@@ -126,14 +139,18 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -ENOMEM;
 	sbi->sb = sb;
 	init_rwsem(&sbi->tree_lock);
-	init_waitqueue_head(&sbi->bio_wq);
-	atomic_set(&sbi->inflight, 0);
+	sbi->io = kzalloc(sizeof(*sbi->io), GFP_KERNEL);
+	if (!sbi->io)
+		return -ENOMEM;
+	init_waitqueue_head(&sbi->io->wq);
+	refcount_set(&sbi->io->ref, 1);
 	atomic_set(&sbi->io_error, 0);
 	INIT_DELAYED_WORK(&sbi->commit_work, hfs_commit_work);
 	sb->s_fs_info = sbi;
 	sb->s_flags |= SB_NODIRATIME;
 	sb->s_magic = HFS_MAGIC;
 	sb->s_op = &hfs_sops;
+	sb->s_xattr = hfs_xattr_handlers;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_time_min = 0;
@@ -242,7 +259,7 @@ static struct file_system_type hfs_fs_type = {
 	.owner			= THIS_MODULE,
 	.name			= "hyperfs",
 	.init_fs_context	= hfs_init_fs_context,
-	.kill_sb		= kill_block_super,
+	.kill_sb		= hfs_kill_sb,
 	.fs_flags		= FS_REQUIRES_DEV,
 };
 MODULE_ALIAS_FS("hyperfs");

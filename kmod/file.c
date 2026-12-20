@@ -6,7 +6,6 @@
  * checksum, e solo allora la mappa viene aggiornata nella transazione corrente.
  */
 #include "hyperfs.h"
-#include <linux/mpage.h>
 #include <linux/highmem.h>
 #include <linux/bio.h>
 #include <linux/pagemap.h>
@@ -113,6 +112,62 @@ static int hfs_read_inline(struct folio *folio)
 	return 0;
 }
 
+static void hfs_end_read_bio(struct bio *bio)
+{
+	struct folio *folio = bio_first_folio_all(bio);
+	u32 want = (u32)(unsigned long)bio->bi_private;
+	bool ok = !bio->bi_status;
+
+	if (!ok) {
+		pr_err_ratelimited("hyperfs: errore di lettura del blocco %llu\n",
+				   (u64)bio->bi_iter.bi_sector >> (HFS_BLOCK_SHIFT - SECTOR_SHIFT));
+	} else {
+		void *addr = kmap_local_folio(folio, 0);
+		u32 got = crc32c(~0u, addr, HFS_BLOCK_SIZE);
+
+		kunmap_local(addr);
+		if (got != want) {
+			ok = false;
+			pr_err_ratelimited("hyperfs: CHECKSUM DATI ERRATO inode %lu pagina %lu (atteso %08x, letto %08x)\n",
+					   folio->mapping->host->i_ino, folio->index, want, got);
+		}
+	}
+	folio_end_read(folio, ok);
+	bio_put(bio);
+}
+
+/* Legge un blocco di dati verificandone il checksum. La pagina e' bloccata: la sblocca l'end_io. */
+static int hfs_read_block_folio(struct inode *inode, struct folio *folio)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct bio *bio;
+	u64 phys;
+	u32 crc;
+	int ret;
+
+	down_read(&sbi->tree_lock);
+	ret = hfs_lookup_block(sb, inode->i_ino, folio->index, &phys, &crc);
+	up_read(&sbi->tree_lock);
+	if (ret == -ENOENT) {			/* buco: zeri */
+		folio_zero_range(folio, 0, HFS_BLOCK_SIZE);
+		folio_mark_uptodate(folio);
+		folio_unlock(folio);
+		return 0;
+	}
+	if (ret) {
+		folio_unlock(folio);
+		return ret;
+	}
+	bio = bio_alloc(sb->s_bdev, 1, REQ_OP_READ, GFP_NOFS);
+	bio->bi_iter.bi_sector = phys << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+	bio->bi_end_io = hfs_end_read_bio;
+	bio->bi_private = (void *)(unsigned long)crc;
+	bio_add_folio_nofail(bio, folio, HFS_BLOCK_SIZE, 0);
+	submit_bio(bio);
+	return 0;
+}
+
 static int hfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
@@ -123,16 +178,18 @@ static int hfs_read_folio(struct file *file, struct folio *folio)
 	}
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE)
 		return hfs_read_inline(folio);
-	return block_read_full_folio(folio, hfs_get_block);
+	return hfs_read_block_folio(inode, folio);
 }
 
 static void hfs_readahead(struct readahead_control *rac)
 {
 	struct inode *inode = rac->mapping->host;
+	struct folio *folio;
 
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE)
 		return;
-	mpage_readahead(rac, hfs_get_block);
+	while ((folio = readahead_folio(rac)))
+		hfs_read_block_folio(inode, folio);
 }
 
 static sector_t hfs_bmap(struct address_space *mapping, sector_t block)
@@ -219,7 +276,8 @@ static int hfs_write_end(const struct kiocb *iocb, struct address_space *mapping
 static void hfs_end_write_bio(struct bio *bio)
 {
 	struct folio *folio = bio_first_folio_all(bio);
-	struct hfs_sb_info *sbi = bio->bi_private;
+	struct hfs_io *io = bio->bi_private;
+	struct hfs_sb_info *sbi = HFS_SB(folio->mapping->host->i_sb);
 
 	if (bio->bi_status) {
 		mapping_set_error(folio->mapping, -EIO);
@@ -227,46 +285,60 @@ static void hfs_end_write_bio(struct bio *bio)
 	}
 	folio_end_writeback(folio);
 	bio_put(bio);
-	if (atomic_dec_and_test(&sbi->inflight))
-		wake_up_all(&sbi->bio_wq);
+	if (atomic_dec_and_test(&io->inflight))
+		wake_up_all(&io->wq);
+	hfs_io_put(io);
 }
 
-static int hfs_write_folio(struct folio *folio, struct writeback_control *wbc)
+/*
+ * Alloca un blocco nuovo per la pagina bloccata, aggiorna mappa e inode nella transazione e invia la
+ * scrittura. Se 'convert' e' vero elimina anche l'elemento inline dello stesso file nella stessa
+ * transazione (conversione inline -> normale senza finestre). Sblocca sempre la pagina.
+ */
+static int hfs_write_folio_core(struct folio *folio, struct writeback_control *wbc, bool convert)
 {
 	struct inode *inode = folio->mapping->host;
 	struct super_block *sb = inode->i_sb;
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	loff_t pos = folio_pos(folio), isize = i_size_read(inode);
+	struct hfs_io *io;
 	struct bio *bio;
 	void *addr;
 	u64 newb;
 	u32 crc;
 	int ret;
 
-	if (pos >= isize) {		/* troncata nel frattempo */
+	if (pos >= isize && !convert) {		/* troncata nel frattempo */
 		folio_unlock(folio);
 		return 0;
 	}
 	if (isize - pos < HFS_BLOCK_SIZE)
-		folio_zero_segment(folio, isize - pos, HFS_BLOCK_SIZE);
+		folio_zero_segment(folio, max_t(loff_t, isize - pos, 0), HFS_BLOCK_SIZE);
 	if (folio_buffers(folio))
-		try_to_free_buffers(folio);	/* i buffer_head di lettura non servono piu' */
+		try_to_free_buffers(folio);
 	addr = kmap_local_folio(folio, 0);
 	crc = crc32c(~0u, addr, HFS_BLOCK_SIZE);
 	kunmap_local(addr);
 
 	ret = hfs_begin(sb);
-	if (ret) {
-		folio_redirty_for_writepage(wbc, folio);
-		folio_unlock(folio);
-		return ret;
+	if (ret)
+		goto redirty;
+	if (convert && HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
+		struct hfs_key k = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
+
+		ret = hfs_item_delete(sb, &k);
+		if (ret) {
+			hfs_abort(sb, "conversione inline", ret);
+			hfs_end(sb);
+			goto redirty;
+		}
+		HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
 	}
 	newb = hfs_alloc_block(sb);
 	if (!newb) {
 		hfs_end(sb);
-		folio_redirty_for_writepage(wbc, folio);
-		folio_unlock(folio);
-		return -ENOSPC;
+		ret = -ENOSPC;
+		goto redirty;
 	}
 	ret = hfs_map_block(sb, inode, folio->index, newb, crc);
 	if (!ret)
@@ -274,11 +346,11 @@ static int hfs_write_folio(struct folio *folio, struct writeback_control *wbc)
 	if (ret) {
 		hfs_abort(sb, "mappatura blocco", ret);
 		hfs_end(sb);
-		folio_redirty_for_writepage(wbc, folio);
-		folio_unlock(folio);
-		return ret;
+		goto redirty;
 	}
-	atomic_inc(&sbi->inflight);		/* il commit aspettera' questo bio */
+	io = sbi->io;
+	refcount_inc(&io->ref);
+	atomic_inc(&io->inflight);		/* il commit aspettera' questo bio */
 	folio_start_writeback(folio);
 	hfs_end(sb);
 	folio_unlock(folio);
@@ -286,10 +358,26 @@ static int hfs_write_folio(struct folio *folio, struct writeback_control *wbc)
 	bio = bio_alloc(sb->s_bdev, 1, REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
 	bio->bi_iter.bi_sector = newb << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
 	bio->bi_end_io = hfs_end_write_bio;
-	bio->bi_private = sbi;
+	bio->bi_private = io;
 	bio_add_folio_nofail(bio, folio, HFS_BLOCK_SIZE, 0);
 	submit_bio(bio);
 	return 0;
+redirty:
+	if (wbc)
+		folio_redirty_for_writepage(wbc, folio);
+	folio_unlock(folio);
+	return ret;
+}
+
+static int hfs_write_folio(struct folio *folio, struct writeback_control *wbc)
+{
+	return hfs_write_folio_core(folio, wbc, false);
+}
+
+/* Converte un file inline in normale: la pagina 0 (bloccata) viene scritta subito. */
+int hfs_convert_inline_folio(struct inode *inode, struct folio *folio)
+{
+	return hfs_write_folio_core(folio, NULL, true);
 }
 
 static int hfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
@@ -314,6 +402,7 @@ const struct address_space_operations hfs_aops = {
 
 const struct inode_operations hfs_file_iops = {
 	.setattr	= hfs_setattr,
+	.listxattr	= hfs_listxattr,
 };
 
 const struct file_operations hfs_file_fops = {
