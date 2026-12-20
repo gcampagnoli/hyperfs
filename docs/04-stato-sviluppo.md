@@ -105,21 +105,34 @@ Risultati su 6.18.32 dist **e** sul kernel di debug (KASAN, lockdep, `DEBUG_ATOM
 nessun BUG/WARNING/KASAN/lockdep. Il crash test ha fatto 12 giri (4144 file durevoli verificati) sul kernel
 dist e 8 su quello di debug.
 
+### Chiusura di F3 (20/12/2026)
+- **xattr** `user.*`, `trusted.*`, `security.*`: item `XATTR` (chiave = hash del nome completo), voci
+  impacchettate, limite v0 ~1 KiB per nome+valore (`ENOSPC` oltre). Eliminati con l'inode (evict e recupero
+  orfani). `fsck` valida gli item; `hyperfs-import`/`export` li copiano (non le ACL `system.*`).
+- **Checksum dei dati verificati in lettura** dal kernel: un blocco alterato dà `EIO` e un avviso nel log,
+  i blocchi sani restano leggibili (`run-vm-corrupt-test.sh`).
+- **Finestre chiuse:** conversione inline → normale in una sola transazione; i bio di dati tengono un
+  riferimento a `struct hfs_io`, sicuro anche con smontaggio concorrente; `hfs_kill_sb` evita la perdita di
+  memoria su montaggio fallito.
+- **Sostituti di fsx/fsstress/attr** (`tools/test/hfstest.c`, nessuna dipendenza): `fsx` (letture, scritture,
+  truncate, mmap, fsync, riaperture contro un modello in memoria), `diff` (stesse operazioni casuali su
+  HyperFS e su tmpfs, confronto di errno e albero finale) e `xattr`. Script: `run-vm-posix-test.sh`.
+- **Crash con riordino delle scritture:** `run-vm-reorder-test.sh` registra tutte le scritture con
+  `dm-log-writes` (kernel dist), poi `tools/test/replay_log.py` ricostruisce l'immagine in punti di crash
+  campionati, persistendo solo le scritture protette da flush/FUA piu' un sottoinsieme casuale in ordine
+  casuale delle altre; ogni punto: `fsck` pulito e file durevoli presenti con lo sha atteso.
+  Risultato: 23 punti (seme 1) e 120 punti (seme 7, 3060 scritture) tutti consistenti.
+- Tutte le prove (write, crash, stress, posix, corrupt, F2) superate sul kernel dist e sul kernel di debug
+  (KASAN/lockdep): nessun BUG/WARNING.
+
 ### Cosa NON è stato fatto o verificato (onestà)
-- **xattr:** non implementati (né lettura né scrittura). La spunta «scrittura degli xattr» di F3 resta aperta.
-- **fsx, fsstress, xfstests «quick»:** non installati; il criterio di uscita di F3 chiede di farli passare.
-  Al loro posto ci sono le tre prove sopra, che sono più deboli.
-- **Il crash test non riordina le scritture:** uccidere QEMU con `kill -9` conserva tutto ciò che il guest
-  ha inviato al disco; prova la logica di recupero a punti di commit arbitrari, non la tenuta ai riordini
-  sotto una barriera di flush. Per quello serve `dm-log-writes` (da installare e provare).
-- **Checksum dei dati in lettura:** il kernel ancora non li verifica (lo fanno `fsck` ed `export`).
-- **ENOSPC sulle pagine sporche:** non c'è prenotazione dello spazio; se il writeback trova il volume
-  pieno la scrittura fallisce (EIO/ENOSPC al `fsync`). `write_begin` rifiuta solo sotto la riserva.
-- **Conversione inline → normale:** fra la conversione e il writeback della prima pagina c'è una piccola
-  finestra in cui un commit potrebbe fissare un file senza dati; da chiudere scrivendo subito il blocco.
-- **Bio di dati:** `hfs_end_write_bio` chiama `wake_up_all` dopo il decremento; in teoria uno smontaggio
-  concorrente potrebbe liberare `sbi` prima. Da rendere sicuro con un riferimento al superblocco.
-- **Collisioni di hash nelle directory:** se piu' nomi collidono (probabilità trascurabile con 62 bit)
-  `readdir` può ripetere dei nomi quando il buffer finisce a metà elemento.
-- Prestazioni: nessuna misura; ogni blocco scritto costa alcune operazioni sull'albero, e il montaggio
-  in scrittura visita l'intero albero.
+- **xfstests/fsx/fsstress originali** non sono stati eseguiti (non pacchettizzati): i sostituti sopra sono
+  piu' semplici. Non c'e' copertura di hole punching, `fallocate`, `O_DIRECT`, ACL POSIX, quote.
+- **xattr:** limite ~1 KiB per voce; nessuna ACL (`system.posix_acl_*`).
+- **Modello di riordino** del replay: assume che FUA/flush siano rispettati dal dispositivo; non simula
+  scritture parziali di un singolo blocco (torn write).
+- **ENOSPC sulle pagine sporche:** non c'e' prenotazione dello spazio; se il writeback trova il volume pieno
+  la scrittura fallisce (EIO/ENOSPC al `fsync`). `write_begin` rifiuta solo sotto la riserva.
+- **Collisioni di hash nelle directory:** con nomi che collidono `readdir` puo' ripetere nomi se il buffer
+  finisce a meta' elemento (probabilita' trascurabile con 62 bit).
+- Prestazioni: nessuna misura; il montaggio in scrittura visita l'intero albero.

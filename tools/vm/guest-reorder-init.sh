@@ -1,0 +1,42 @@
+#!/bin/busybox sh
+# Carico di scrittura su un volume HyperFS che passa da dm-log-writes (vda = volume, vdb = log).
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin:/sbin:/usr/bin
+mkdir -p /etc /mnt; ln -sf /proc/mounts /etc/mtab
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+echo 3 > /proc/sys/kernel/printk 2>/dev/null
+trap 'echo "HYPERFS_GUEST_DONE"; poweroff -f' EXIT
+fail() { echo "FALLITO: $*"; exit 1; }
+insmod /dm-log-writes.ko || fail "dm-log-writes"
+insmod /hyperfs.ko || fail insmod
+SECT=$(cat /sys/block/vda/size)
+dmsetup create lw --noudevsync --table "0 $SECT log-writes /dev/vda /dev/vdb" || fail "dmsetup"
+DEV=/dev/dm-0; [ -b $DEV ] || { mknod $DEV b $(cut -d: -f1 /sys/block/dm-0/dev) $(cut -d: -f2 /sys/block/dm-0/dev); }
+mount -t hyperfs $DEV /mnt || fail mount
+echo "MONTATO"
+dmsetup message lw 0 mark inizio
+mkdir -p /mnt/durable /mnt/churn
+n=0
+while [ $n -lt ${ITER:-120} ]; do
+  n=$((n+1))
+  dd if=/pat bs=4096 skip=$((n % 200)) count=$((1 + n % 9)) of=/mnt/durable/f_$n 2>/dev/null
+  sync
+  dmsetup message lw 0 mark f_$n
+  echo "DURABLE f_$n $(sha256sum < /mnt/durable/f_$n | cut -d' ' -f1)"
+  d=/mnt/churn/d$((n % 7)); mkdir -p $d
+  for k in 1 2 3 4 5 6; do
+    f=$d/x$((RANDOM % 40))
+    case $((RANDOM % 7)) in
+      0) dd if=/pat bs=4096 skip=$((RANDOM % 200)) count=$((1 + RANDOM % 20)) of=$f 2>/dev/null ;;
+      1) echo "riga $n $k" >> $f ;;
+      2) mv -f $f $d/y$((RANDOM % 40)) 2>/dev/null ;;
+      3) rm -f $f ;;
+      4) truncate -s $((RANDOM % 50000)) $f 2>/dev/null ;;
+      5) ln -f $f $d/h$((RANDOM % 10)) 2>/dev/null ;;
+      6) [ $((RANDOM % 5)) = 0 ] && rm -rf $d ;;
+    esac
+  done
+done
+sync
+dmsetup message lw 0 mark fine
+# nessun umount: lo stato finale e' quello di un arresto brusco
