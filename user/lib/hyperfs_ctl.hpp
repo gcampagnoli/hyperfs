@@ -52,6 +52,16 @@ public:
         hfs_ioc_swap s{ino, expect_gen, staging, 0, 0}; call(HYPERFS_IOC_SWAP_LEAF, s, "SWAP_LEAF");
     }
     uint32_t promote(uint64_t ino) const { hfs_ioc_promote p{ino, 0, 0}; call(HYPERFS_IOC_PROMOTE, p, "PROMOTE"); return p.leaf_type; }
+    // Archiviazione PACKED. Il file non deve essere aperto da nessuno (neanche da noi).
+    hfs_ioc_pack pack(uint64_t ino, uint64_t expect_gen, const std::vector<hfs_pack_chunk>& chunks, const std::vector<uint8_t>& data) const {
+        hfs_ioc_pack p{};
+        p.ino = ino; p.expect_gen = expect_gen;
+        p.chunks = reinterpret_cast<uintptr_t>(chunks.data()); p.nchunks = (uint32_t)chunks.size();
+        p.data = reinterpret_cast<uintptr_t>(data.data()); p.data_len = data.size();
+        call(HYPERFS_IOC_PACK, p, "PACK");
+        return p;
+    }
+    void unpack(uint64_t ino, uint64_t expect_gen) const { hfs_ioc_unpack u{ino, expect_gen, 0, 0}; call(HYPERFS_IOC_UNPACK, u, "UNPACK"); }
     void drop_cached(uint64_t ino) const { hfs_ioc_ino i{ino}; call(HYPERFS_IOC_DROP_CACHED, i, "DROP_CACHED"); }
 
     static uint64_t ino_of(const std::string& path) {

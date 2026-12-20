@@ -36,6 +36,52 @@ u64 hfs_alloc_block(struct super_block *sb)
 	return b;
 }
 
+u64 hfs_alloc_run(struct super_block *sb, u32 min, u32 max, u32 *got)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 pos, start = 0, end;
+	int pass;
+
+	if (!sbi->rw_ready || !min || min > max || sbi->free_blocks < min)
+		return 0;
+	pos = max_t(u64, sbi->alloc_hint, HFS_FIRST_DATA_BLOCK);
+	for (pass = 0; pass < 2; pass++) {
+		u64 stop = sbi->total_blocks;
+		u64 cur = pass ? HFS_FIRST_DATA_BLOCK : pos;
+
+		while (cur < stop) {
+			start = find_next_zero_bit(sbi->used_map, stop, cur);
+			if (start >= stop)
+				break;
+			end = find_next_bit(sbi->used_map, sbi->total_blocks, start);
+			if (end - start >= min) {
+				u32 n = min_t(u64, end - start, max);
+				u32 i;
+
+				for (i = 0; i < n; i++)
+					__set_bit(start + i, sbi->used_map);
+				sbi->free_blocks -= n;
+				sbi->alloc_hint = start + n;
+				sbi->txn_dirty = true;
+				*got = n;
+				return start;
+			}
+			cur = end;
+		}
+	}
+	return 0;
+}
+
+void hfs_unalloc_run(struct super_block *sb, u64 start, u32 n)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		__clear_bit(start + i, sbi->used_map);
+	sbi->free_blocks += n;
+}
+
 void hfs_free_block(struct super_block *sb, u64 b)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
@@ -134,7 +180,20 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 				ret = -EUCLEAN;
 				break;
 			}
-			if (it[i].key.type == HFS_FILE_EXTENT_ITEM && sz >= sizeof(struct hfs_file_extent)) {
+			if (it[i].key.type == HFS_SEGMENT_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
+			    sz == sizeof(struct hfs_segment_item)) {
+				const struct hfs_segment_item *sg = (void *)(bh->b_data + off);
+
+				ret = mark(x, le64_to_cpu(it[i].key.offset), le32_to_cpu(sg->nblocks));
+			} else if (it[i].key.type == HFS_CHUNK_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
+				   sz == sizeof(struct hfs_chunk_item)) {
+				const struct hfs_chunk_item *ci = (void *)(bh->b_data + off);
+
+				sbi->st_chunks++;
+				sbi->st_chunk_refs += le32_to_cpu(ci->refs);
+				sbi->st_chunk_raw += le32_to_cpu(ci->raw_len);
+				sbi->st_chunk_stored += le32_to_cpu(ci->comp_len);
+			} else if (it[i].key.type == HFS_FILE_EXTENT_ITEM && sz >= sizeof(struct hfs_file_extent)) {
 				const struct hfs_file_extent *fe = (void *)(bh->b_data + off);
 
 				if (fe->kind == HFS_EXT_PLAIN)
@@ -142,6 +201,8 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 			} else if (it[i].key.type == HFS_INODE_ITEM && sz == sizeof(struct hfs_inode_item)) {
 				const struct hfs_inode_item *in = (void *)(bh->b_data + off);
 
+				if (in->leaf_type == HFS_LEAF_PACKED)
+					sbi->st_packed_files++;
 				if (!le32_to_cpu(in->nlink) && le64_to_cpu(it[i].key.objectid) != HFS_ROOT_INO)
 					ret = add_orphan(sbi, le64_to_cpu(it[i].key.objectid));
 			}
@@ -284,6 +345,11 @@ static int do_commit(struct super_block *sb)
 	if (!sbi->rw_ready || !sbi->txn_dirty)
 		return 0;
 
+	ret = hfs_seg_close(sb);			/* restituisce la coda inutilizzata del segmento aperto */
+	if (ret) {
+		hfs_abort(sb, "chiusura del segmento", ret);
+		return ret;
+	}
 	wait_event(sbi->io->wq, atomic_read(&sbi->io->inflight) == 0);
 	if (atomic_read(&sbi->io_error)) {
 		hfs_abort(sb, "errore di scrittura dei dati", -EIO);

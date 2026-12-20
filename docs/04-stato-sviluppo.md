@@ -1,6 +1,6 @@
 # HyperFS — stato dello sviluppo (server di prova, 20/12/2026)
 
-**Fasi chiuse: F0–F3, F4 (interfaccia per l'orchestratore) e F5 (orchestratore `hyperfsd`, con i limiti dichiarati in fondo).**
+**Fasi chiuse: F0–F3, F4 (interfaccia per l'orchestratore), F5 (orchestratore `hyperfsd`), F6 (prove, verdetto: dati reali NO) e F7 (foglia PACKED), con i limiti dichiarati in fondo.**
 
 ## Fatto
 
@@ -234,7 +234,7 @@ gruppi/dizionari su una cartella qualsiasi, senza modificarla.
 - Il demone non e' un servizio (nessun unit file); lo stato salvato non conserva l'archivio simulato (e' in memoria).
 - Nessuna prova su posta reale e nessuna misura di prestazioni: i criteri della fase F6 restano da soddisfare.
 
-## F6: prove A-F (eseguite, verdetto: dati reali NO)
+## F6: prove A-F (eseguite, verdetto: dati reali NO; aggiornato dopo F7 in docs/05)
 
 Rapporto completo in `docs/05-rapporto-prove-F6.md`, numeri grezzi in `docs/f6-risultati/`, ripetibile con `tools/f6/run-f6.sh`.
 Corpus sintetico (`tools/f6/gen_corpus.py`); analizzatore offline `hyperfs-f6` (B-E); `tools/vm/run-vm-f6-test.sh` (prova F, traffico `tools/test/mailload.c`).
@@ -242,3 +242,12 @@ Corpus sintetico (`tools/f6/gen_corpus.py`); analizzatore offline `hyperfs-f6` (
 - Demone: `--throttle on|off` (predefinito on): priorita' minima e sospensione quando altri processi usano il volume (da telemetria); `hyperfsd analyze ... --throttle <dir> --loop`.
 - Risultati sul corpus sintetico: B 18,6 %, D 14,9 %, C +0,3 % (non conviene), E non meglio di D per tipo (meglio del raggruppamento per dominio: -7,8 %).
 - NON fatto: foglia PACKED, contatori dei chunk, persistenza dei dizionari, confini fra utenti, energia/usura, prova del demone sotto pressione di memoria; cortesia con reazione di secondi, non millisecondi.
+
+## F7: foglia PACKED (fatto, con limiti dichiarati)
+
+Dettagli e numeri in `docs/06-foglia-packed.md`. Il kernel conserva file come sequenze di chunk zstd con conteggio dei riferimenti (elementi CHUNK e SEGMENT, bit di feature incompatibile),
+legge con decompressione e crc32c per chunk, **verifica byte per byte ogni chunk contro il file** anche quando deduplica, e ripristina da solo (scrittura, truncate, mmap scrivibile, `HYPERFS_IOC_UNPACK`).
+`fsck` verifica contatori, segmenti e BLAKE3 di ogni chunk; `libhyperfs`/`hyperfs-export` leggono i file PACKED. `hyperfsd --archive apply --restore apply` archivia e ripristina davvero.
+Prove: packed, daemon-pack, packcorpus (corpus sintetico 98 MB), reorder con PACK/UNPACK, regressione completa, kernel di debug; correzione preesistente `migrate_folio`.
+- NON fatto: compattamento dei segmenti, dizionari zstd persistiti, cache di chunk nel kernel, confini di condivisione fra utenti, misure di energia/usura, demone sotto pressione di memoria.
+- `hyperfs-ctl` e' ora dinamico (dipende da zstd/BLAKE3 tramite libhyperfs): gli initramfs copiano le librerie con `ldd` (anche piatte in `/lib64`).

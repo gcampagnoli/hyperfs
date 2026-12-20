@@ -70,6 +70,12 @@ struct hfs_ioc_info {
 	__u32 rand_read_ns;
 	__u32 seq_read_ns;
 	__u8  uuid[16];
+	/* foglia PACKED */
+	__u64 chunks;		/* chunk distinti */
+	__u64 chunk_refs;	/* riferimenti ai chunk */
+	__u64 chunk_raw_bytes;	/* byte decompressi dei chunk distinti */
+	__u64 chunk_stored_bytes; /* byte memorizzati */
+	__u64 packed_files;
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */
@@ -109,6 +115,48 @@ struct hfs_ioc_swap {
 struct hfs_ioc_promote { __u64 ino; __u32 leaf_type; __u32 pad; };	/* out: tipo di foglia dopo */
 struct hfs_ioc_ino { __u64 ino; };
 
+/*
+ * Archiviazione (foglia PACKED). L'orchestratore ha gia' diviso il file in chunk, calcolato BLAKE3 e compresso;
+ * il kernel NON si fida: ricostruisce ogni chunk e lo confronta byte per byte con il file (anche quando il chunk
+ * esiste gia': la deduplicazione e' verificata, non presunta). Poi, in UNA transazione, crea i chunk nuovi, aumenta i
+ * riferimenti di quelli esistenti e sostituisce le estensioni PLAIN con quelle PACKED. Non forza il commit: fino al commit
+ * differito (o a un fsync) resta valido lo stato vecchio, e archiviazioni ravvicinate condividono lo stesso segmento.
+ * Requisiti: file regolare PLAIN (non inline), dimensione 1..16 MiB, generazione uguale a expect_gen, nessuno lo ha
+ * aperto, la somma dei raw_len e' la dimensione. `data` contiene, in ordine, i comp_len byte di ogni chunk con
+ * comp_len > 0 (con comp_len == 0 il chunk deve esistere gia'). Errori: ESTALE, EBUSY, EINVAL, EILSEQ (contenuto
+ * diverso), EEXIST (stesso id, impronta diversa), EFBIG, ENOSPC (anche per frammentazione: servono run contigue),
+ * EPERM.
+ */
+struct hfs_pack_chunk {
+	__u8  hash[32];
+	__u32 raw_len;
+	__u32 comp_len;
+	__u8  codec;		/* enum hfs_codec (stesso valore del formato su disco) */
+	__u8  pad[7];
+};
+
+struct hfs_ioc_pack {
+	__u64 ino;
+	__u64 expect_gen;
+	__u64 chunks;		/* puntatore a hfs_pack_chunk[nchunks] */
+	__u64 data;		/* puntatore ai byte compressi */
+	__u64 data_len;
+	__u32 nchunks;
+	__u32 flags;		/* 0 */
+	__u32 new_chunks;	/* out */
+	__u32 dedup_chunks;	/* out: chunk gia' presenti (anche piu' occorrenze nello stesso file) */
+	__u64 stored_bytes;	/* out: byte scritti per i chunk nuovi */
+	__u64 pad[2];
+};
+
+/* Ripristino: il file torna PLAIN (il kernel decomprime, verifica i crc32c e ricostruisce i checksum dei blocchi). */
+struct hfs_ioc_unpack {
+	__u64 ino;
+	__u64 expect_gen;
+	__u32 flags;		/* 0 */
+	__u32 pad;
+};
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -117,5 +165,7 @@ struct hfs_ioc_ino { __u64 ino; };
 #define HYPERFS_IOC_SWAP_LEAF		_IOW(HFS_IOC_MAGIC, 6, struct hfs_ioc_swap)
 #define HYPERFS_IOC_PROMOTE		_IOWR(HFS_IOC_MAGIC, 7, struct hfs_ioc_promote)
 #define HYPERFS_IOC_DROP_CACHED		_IOW(HFS_IOC_MAGIC, 8, struct hfs_ioc_ino)
+#define HYPERFS_IOC_PACK		_IOWR(HFS_IOC_MAGIC, 9, struct hfs_ioc_pack)
+#define HYPERFS_IOC_UNPACK		_IOW(HFS_IOC_MAGIC, 10, struct hfs_ioc_unpack)
 
 #endif

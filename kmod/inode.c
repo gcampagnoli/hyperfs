@@ -336,6 +336,29 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 	u64 freed;
 	int ret;
 
+	if (S_ISREG(inode->i_mode) && HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {
+		if (newsize == 0) {
+			ret = hfs_begin_free(sb);
+			if (ret)
+				return ret;
+			ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);	/* elimina i riferimenti PACKED */
+			if (!ret) {
+				HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
+				inode->i_blocks = 0;
+				i_size_write(inode, 0);
+				ret = hfs_update_inode(inode);
+			}
+			if (ret)
+				hfs_abort(sb, "truncate PACKED", ret);
+			hfs_end(sb);
+			if (!ret)
+				truncate_pagecache(inode, 0);
+			return ret;
+		}
+		ret = hfs_unpack_inode(inode);
+		if (ret)
+			return ret;
+	}
 	if (S_ISREG(inode->i_mode) && HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
 		if (newsize == 0) {
 			ret = hfs_begin(sb);

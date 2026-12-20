@@ -1,4 +1,6 @@
 #include "hyperfs.hpp"
+#include <zstd.h>
+#include <blake3.h>
 
 #include <algorithm>
 #include <array>
@@ -253,8 +255,13 @@ std::vector<Reader::Xattr> Reader::xattrs(u64 ino) const {
 Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
     Bytes out(in.size, 0);
     scan_range(ino, HFS_FILE_EXTENT_ITEM, 0, [&](const Key& k, std::span<const u8> d) {
-        if (d.size() < sizeof(hfs_file_extent)) throw Error("estensione troncata");
-        hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
+        if (d.empty()) throw Error("estensione vuota");
+        hfs_file_extent fe{};
+        if (d[0] == HFS_EXT_PACKED) fe.kind = HFS_EXT_PACKED;
+        else {
+            if (d.size() < sizeof(hfs_file_extent)) throw Error("estensione troncata");
+            std::memcpy(&fe, d.data(), sizeof fe);
+        }
         if (fe.kind == HFS_EXT_INLINE) {
             if (k.offset + fe.len > in.size) throw Error("estensione oltre la fine del file");
             if (d.size() != sizeof fe + fe.len) throw Error("estensione inline: lunghezza errata");
@@ -281,10 +288,58 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                 if (pos >= in.size) break;
                 std::memcpy(out.data() + pos, blk.data(), std::min<u64>(HFS_BLOCK_SIZE, in.size - pos));
             }
+        } else if (fe.kind == HFS_EXT_PACKED) {
+            hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
+            if (d.size() < sizeof pe || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) throw Error("estensione PACKED: lunghezza errata");
+            u64 pos = k.offset;
+            for (u32 i = 0; i < pe.nrefs; i++) {
+                hfs_packed_ref r; std::memcpy(&r, d.data() + sizeof pe + i * sizeof r, sizeof r);
+                if (pos + r.len > in.size) throw Error("chunk oltre la fine del file");
+                Bytes raw = read_chunk(r.id);
+                if (raw.size() != r.len) throw Error("chunk: lunghezza diversa dal riferimento");
+                std::memcpy(out.data() + pos, raw.data(), r.len);
+                pos += r.len;
+            }
         } else throw Error("tipo di estensione sconosciuto");
         return true;
     });
     return out;
+}
+
+std::array<u8, 32> blake3_32(std::span<const u8> data) {
+    blake3_hasher h; blake3_hasher_init(&h);
+    blake3_hasher_update(&h, data.data(), data.size());
+    std::array<u8, 32> o; blake3_hasher_finalize(&h, o.data(), 32);
+    return o;
+}
+
+Bytes Reader::read_chunk_stored(const hfs_chunk_item& ci) const {
+    if (!ci.comp_len || ci.comp_len > HFS_MAX_CHUNK || ci.seg_off >= HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE) throw Error("chunk: posizione non valida");
+    u64 byte0 = ci.seg_start * HFS_BLOCK_SIZE + ci.seg_off;
+    if (ci.seg_start < HFS_FIRST_DATA_BLOCK || (byte0 + ci.comp_len + HFS_BLOCK_SIZE - 1) / HFS_BLOCK_SIZE > sb_.total_blocks) throw Error("chunk: fuori dal volume");
+    Bytes st(ci.comp_len);
+    img_.read_bytes(byte0, st.data(), st.size());
+    if (crc32c(~0u, st) != ci.crc) throw Error("chunk: crc32c dei byte memorizzati errato (segmento " + std::to_string(ci.seg_start) + ")");
+    return st;
+}
+
+Bytes Reader::read_chunk(u64 id, hfs_chunk_item* out) const {
+    auto it = get(Key{HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, id});
+    if (!it || it->size() != sizeof(hfs_chunk_item)) throw Error("chunk " + std::to_string(id) + " mancante o malformato");
+    hfs_chunk_item ci; std::memcpy(&ci, it->data(), sizeof ci);
+    if (out) *out = ci;
+    if (!ci.raw_len || ci.raw_len > HFS_MAX_CHUNK || chunk_id(ci.hash) != id) throw Error("chunk " + std::to_string(id) + ": intestazione incoerente");
+    Bytes st = read_chunk_stored(ci), raw(ci.raw_len);
+    if (ci.codec == HFS_CODEC_RAW) {
+        if (st.size() != raw.size()) throw Error("chunk RAW: lunghezze diverse");
+        raw = st;
+    } else if (ci.codec == HFS_CODEC_ZSTD) {
+        size_t n = ZSTD_decompress(raw.data(), raw.size(), st.data(), st.size());
+        if (ZSTD_isError(n) || n != raw.size()) throw Error("chunk " + std::to_string(id) + ": decompressione zstd fallita");
+    } else throw Error("chunk: codifica sconosciuta");
+    auto h = blake3_32(raw);
+    if (std::memcmp(h.data(), ci.hash, 32)) throw Error("chunk " + std::to_string(id) + ": impronta BLAKE3 diversa dal contenuto");
+    return raw;
 }
 
 // ---------------------------------------------------------------- Builder

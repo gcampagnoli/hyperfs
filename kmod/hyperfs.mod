@@ -7,3 +7,4 @@
 ./file.o
 ./xattr.o
 ./telemetry.o
+./packed.o

@@ -162,6 +162,13 @@ int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed)
 	int ret = 0;
 
 	*freed = 0;
+	if (first == 0) {			/* file PACKED: via gli elementi e i riferimenti ai chunk */
+		bool had;
+
+		ret = hfs_packed_drop(sb, ino, &had);
+		if (ret || had)
+			return ret;
+	}
 	buf = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
 	if (!buf)
 		return -ENOMEM;

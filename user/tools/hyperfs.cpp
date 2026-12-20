@@ -349,6 +349,10 @@ struct Fsck {
         std::map<u64, u64> refs, subdirs, parents;
         std::map<u64, std::set<u64>> csums;     // ino -> offset estensioni con CSUM
         std::set<u64> xattr_owners;
+        std::map<u64, hfs_chunk_item> chunks;           // foglia PACKED
+        std::map<u64, hfs_segment_item> segs;
+        std::map<u64, u64> chunk_refs;                  // riferimenti contati dagli elementi PACKED
+        std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> packed;   // ino -> (offset, riferimenti)
         struct DE { u64 dir, ino; u8 ftype; };
         std::vector<DE> dents;
         r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
@@ -367,12 +371,35 @@ struct Fsck {
                 } catch (Error& e) { err(e.what()); }
                 break;
             case HFS_FILE_EXTENT_ITEM:
+                if (d.empty()) { err("estensione vuota"); break; }
+                hfs_file_extent fe; std::memset(&fe, 0, sizeof fe);
+                if (d[0] == HFS_EXT_PACKED) {
+                    hfs_packed_extent pe;
+                    if (d.size() < sizeof pe) { err("estensione PACKED troncata"); break; }
+                    std::memcpy(&pe, d.data(), sizeof pe);
+                    if (!pe.nrefs || pe.nrefs > HFS_PACKED_MAX_REFS || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) { err("estensione PACKED di " + std::to_string(k.objectid) + ": lunghezza errata"); break; }
+                    std::vector<hfs_packed_ref> v(pe.nrefs);
+                    std::memcpy(v.data(), d.data() + sizeof pe, pe.nrefs * sizeof(hfs_packed_ref));
+                    u64 sum = 0; for (auto& r : v) sum += r.len;
+                    if (sum != pe.len) err("estensione PACKED di " + std::to_string(k.objectid) + ": len diversa dalla somma dei chunk");
+                    for (auto& r : v) chunk_refs[r.id]++;
+                    packed[k.objectid].push_back({k.offset, std::move(v)});
+                    break;
+                }
                 if (d.size() < sizeof(hfs_file_extent)) { err("estensione troncata"); break; }
-                hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
+                std::memcpy(&fe, d.data(), sizeof fe);
                 extents[k.objectid].push_back({k, fe});
                 if (fe.kind == HFS_EXT_INLINE && d.size() != sizeof fe + fe.len) err("estensione inline di " + std::to_string(k.objectid) + ": lunghezza errata");
                 break;
             case HFS_CSUM_ITEM: csums[k.objectid].insert(k.offset); break;
+            case HFS_CHUNK_ITEM:
+                if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_chunk_item)) { err("elemento CHUNK malformato"); break; }
+                hfs_chunk_item ci; std::memcpy(&ci, d.data(), sizeof ci);
+                if (chunk_id(ci.hash) != k.offset) err("chunk " + std::to_string(k.offset) + ": id diverso dall'impronta");
+                chunks[k.offset] = ci; break;
+            case HFS_SEGMENT_ITEM:
+                if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_segment_item)) { err("elemento SEGMENT malformato"); break; }
+                hfs_segment_item sg; std::memcpy(&sg, d.data(), sizeof sg); segs[k.offset] = sg; break;
             case HFS_XATTR_ITEM:
                 try {
                     if (d.size() > HFS_MAX_ITEM_DATA) err("elemento xattr troppo grande");
@@ -422,6 +449,27 @@ struct Fsck {
             }
             auto ex = extents[ino];
             u64 end = 0, nbytes = 0;
+            if (in.leaf_type == HFS_LEAF_PACKED) {
+                if (!ex.empty()) err(w + ": foglia PACKED con estensioni non PACKED");
+                if (csums.count(ino)) err(w + ": foglia PACKED con elementi CSUM");
+                if (!(sb.feat_incompat & HFS_INCOMPAT_PACKED)) err(w + ": foglia PACKED ma il volume non dichiara la feature");
+                u64 pos = 0, comp = 0;
+                for (auto& [off, refs] : packed[ino]) {
+                    if (off != pos) err(w + ": elementi PACKED non contigui (offset " + std::to_string(off) + " invece di " + std::to_string(pos) + ")");
+                    for (auto& r : refs) {
+                        pos += r.len;
+                        auto c = chunks.find(r.id);
+                        if (c == chunks.end()) { err(w + ": riferimento a un chunk inesistente " + std::to_string(r.id)); continue; }
+                        if (c->second.raw_len != r.len) err(w + ": lunghezza del riferimento diversa da quella del chunk " + std::to_string(r.id));
+                        comp += c->second.comp_len;
+                    }
+                }
+                if (pos != in.size) err(w + ": i chunk coprono " + std::to_string(pos) + " byte invece di " + std::to_string(in.size));
+                u64 want_nb = (comp + 511) / 512 * 512;
+                if (in.nbytes != want_nb) err(w + ": nbytes " + std::to_string(in.nbytes) + " invece di " + std::to_string(want_nb));
+                continue;
+            }
+            if (packed.count(ino)) err(w + ": elementi PACKED in un inode non PACKED");
             for (auto& [k, fe] : ex) {
                 if (k.offset < end) err(w + ": estensioni sovrapposte");
                 if (k.offset % HFS_BLOCK_SIZE) err(w + ": estensione non allineata");
@@ -451,6 +499,36 @@ struct Fsck {
             bool ok = false;
             for (auto& [k, fe] : extents[ino]) if (k.offset == off && fe.kind == HFS_EXT_PLAIN) ok = true;
             if (!ok) err("CSUM orfano per inode " + std::to_string(ino));
+        }
+        // foglia PACKED: chunk, segmenti, riferimenti
+        for (auto& [ino, v] : packed) if (!inodes.count(ino)) err("elementi PACKED di un inode inesistente: " + std::to_string(ino));
+        {
+            std::map<u64, u64> seg_live;
+            std::map<u64, std::vector<std::pair<u32, u32>>> seg_chunks;
+            for (auto& [id, ci] : chunks) {
+                std::string w = "chunk " + std::to_string(id);
+                u64 want = chunk_refs.count(id) ? chunk_refs[id] : 0;
+                if (ci.refs != want) err(w + ": refs " + std::to_string(ci.refs) + " invece di " + std::to_string(want));
+                if (!want) err(w + ": nessun riferimento (dovrebbe essere stato eliminato)");
+                auto sg = segs.find(ci.seg_start);
+                if (sg == segs.end()) { err(w + ": segmento " + std::to_string(ci.seg_start) + " inesistente"); continue; }
+                if (u64(ci.seg_off) + ci.comp_len > u64(sg->second.nblocks) * HFS_BLOCK_SIZE) err(w + ": esce dal segmento");
+                if (u64(ci.seg_off) + ci.comp_len > sg->second.used) err(w + ": oltre i byte usati del segmento");
+                seg_live[ci.seg_start]++;
+                seg_chunks[ci.seg_start].push_back({u32(ci.seg_off), u32(ci.comp_len)});
+                try { r.read_chunk(id); } catch (Error& e) { err(w + ": " + e.what()); }
+            }
+            for (auto& [start, sg] : segs) {
+                std::string w = "segmento " + std::to_string(start);
+                if (!sg.nblocks || sg.nblocks > HFS_SEG_MAX_BLOCKS) err(w + ": nblocks " + std::to_string(sg.nblocks) + " non valido");
+                for (u64 i = 0; i < sg.nblocks; i++) claim(start + i, 3, w);
+                if (sg.live != seg_live[start]) err(w + ": live " + std::to_string(sg.live) + " invece di " + std::to_string(seg_live[start]));
+                if (!sg.live) err(w + ": vuoto (dovrebbe essere stato liberato)");
+                auto& v = seg_chunks[start]; std::sort(v.begin(), v.end());
+                for (size_t i = 1; i < v.size(); i++) if (v[i].first < v[i-1].first + v[i-1].second) err(w + ": chunk sovrapposti");
+            }
+            u64 files = 0; for (auto& [ino, in] : inodes) if (in.leaf_type == HFS_LEAF_PACKED) files++;
+            if (files || !chunks.empty()) printf("PACKED: %llu file, %zu chunk, %zu segmenti\n", (unsigned long long)files, chunks.size(), segs.size());
         }
         // raggiungibilita' delle directory
         for (auto& [ino, in] : inodes) {
@@ -502,6 +580,15 @@ static int cmd_dump(std::vector<std::string> a) {
             printf("  INODE mode=%o size=%llu nlink=%u", in.mode, (unsigned long long)in.size, in.nlink);
         } else if (k.type == HFS_XATTR_ITEM && d.size() >= sizeof(hfs_xattr_entry)) {
             for (auto& x : parse_xattrs(d)) printf("  XATTR %s (%zu byte)", x.name.c_str(), x.value.size());
+        } else if (k.type == HFS_CHUNK_ITEM && d.size() == sizeof(hfs_chunk_item)) {
+            hfs_chunk_item c; std::memcpy(&c, d.data(), sizeof c);
+            printf("  CHUNK raw=%u comp=%u codec=%u refs=%u seg=%llu+%u", c.raw_len, c.comp_len, c.codec, c.refs, (unsigned long long)c.seg_start, c.seg_off);
+        } else if (k.type == HFS_SEGMENT_ITEM && d.size() == sizeof(hfs_segment_item)) {
+            hfs_segment_item g; std::memcpy(&g, d.data(), sizeof g);
+            printf("  SEGMENT nblocks=%u live=%u used=%u", g.nblocks, g.live, g.used);
+        } else if (k.type == HFS_FILE_EXTENT_ITEM && d.size() >= 16 && d[0] == HFS_EXT_PACKED) {
+            hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
+            printf("  EXTENT packed len=%llu chunk=%u", (unsigned long long)pe.len, pe.nrefs);
         } else if (k.type == HFS_FILE_EXTENT_ITEM && d.size() >= sizeof(hfs_file_extent)) {
             hfs_file_extent fe; std::memcpy(&fe, d.data(), sizeof fe);
             printf("  EXTENT %s len=%llu phys=%llu nblk=%llu", fe.kind == HFS_EXT_INLINE ? "inline" : "plain",

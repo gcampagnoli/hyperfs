@@ -126,3 +126,20 @@ Traffico: consegna con `fsync` + rinomina in `cur/` + lettura, ~3 ms di pausa fr
 
 **I dati reali NON vanno usati.** Mancano la foglia PACKED nel kernel (archiviazione e ripristino reali), il ciclo di vita dei chunk (contatori, cancellazione), la persistenza dei dizionari, i confini fra utenti e le soglie misurate su hardware reale.
 Le stime offline giustificano di proseguire con B e D (risparmio ~85 % sul corpus sintetico), non con C; E (ipergrafo) va tenuta come opzione e non e' dimostrata migliore del raggruppamento per tipo.
+
+## Aggiornamento dopo F7 (foglia PACKED)
+
+La foglia PACKED (docs/06) cambia lo stato di alcuni criteri; il verdetto resta **no ai dati reali**.
+
+| Criterio | Stato dopo F7 |
+|---|---|
+| Ricostruzione byte per byte | **Fatta su archivio reale**: 3056 file del corpus sintetico archiviati nel volume; letti a freddo dal kernel, dopo rimontaggio e ricostruiti da `hyperfs-export` (decompressione + BLAKE3 + crc32c) identici. |
+| Interruzione durante archiviazione/ripristino | **Fatta**: 64 e 80 punti di crash con scritture riordinate, PACK/UNPACK e scritture su file PACKED dentro il carico; `fsck` (con verifica BLAKE3 di ogni chunk) pulito in tutti. Non fatta: cambio di dizionario (non implementato). |
+| Verifica dei contatori dalle radici vive | **Fatta**: `fsck` ricalcola `refs` di ogni chunk da tutti gli elementi PACKED e verifica `live` dei segmenti. |
+| Blocco corrotto | Fatta anche per i chunk: crc32c per chunk, EIO solo per i file coinvolti. |
+| Pressione di memoria | Fatta per il kernel (VM da 128 MB: ha trovato e corretto un difetto di `migrate_folio`); **non** per il demone. |
+| Dizionario mancante | Non applicabile: i dizionari non sono ancora persistiti. |
+| Confini di condivisione, soglie di latenza/energia/usura | Invariati: non definiti / non misurati. |
+
+Nuovi limiti da tenere presenti: nessun compattamento dei segmenti (spazio recuperato solo a segmento intero morto), run contigue richieste, dizionari non persistiti.
+Lo spazio reale (21,6 MB per il corpus rappresentativo) e' circa il 15 % sopra la stima di F6 (18,3 MB): vedi docs/06.

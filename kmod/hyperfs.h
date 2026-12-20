@@ -57,6 +57,18 @@ struct hfs_sb_info {
 	atomic_t io_error;
 	struct delayed_work commit_work;
 
+	/* foglia PACKED */
+	struct mutex zlock;			/* protegge lo spazio di lavoro zstd */
+	void *zws;
+	size_t zws_size;
+	struct hfs_oseg {			/* segmento aperto: esiste solo dentro una transazione */
+		bool open;
+		u64 start;
+		u32 nblocks, used;
+		u8 *buf;			/* HFS_SEG_MAX_BLOCKS * 4096 */
+	} oseg;
+	u64 st_chunks, st_chunk_refs, st_chunk_raw, st_chunk_stored, st_packed_files;
+
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */
 	spinlock_t ev_lock;
 	struct hfs_event *ring;
@@ -73,6 +85,7 @@ struct hfs_inode_info {
 	u64 gen;
 	u8 class_id;
 	atomic_t opens;				/* descrittori aperti ora */
+	struct mutex pack_lock;			/* serializza il ripristino PACKED -> PLAIN */
 	atomic64_t st[ST_N];
 	atomic_t st_dirty;
 	unsigned long st_persisted;		/* jiffies dell'ultima scrittura su disco */
@@ -120,6 +133,10 @@ int hfs_item_update(struct super_block *sb, const struct hfs_key *key, const voi
 
 /* ---- balloc.c ---- */
 u64 hfs_alloc_block(struct super_block *sb);		/* 0 = spazio esaurito */
+/* Run contigua di almeno min e al piu' max blocchi (first fit). 0 = nessuna; *got = lunghezza. */
+u64 hfs_alloc_run(struct super_block *sb, u32 min, u32 max, u32 *got);
+/* Restituisce una run appena presa e MAI usata (annulla l'allocazione senza passare dal commit). */
+void hfs_unalloc_run(struct super_block *sb, u64 start, u32 n);
 void hfs_free_block(struct super_block *sb, u64 blocknr);
 int hfs_prepare_rw(struct super_block *sb);
 int hfs_commit(struct super_block *sb);
@@ -144,6 +161,16 @@ int hfs_stats_store(struct inode *inode);		/* tree_lock in scrittura */
 void hfs_free_ring(struct hfs_sb_info *sbi);
 long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int hfs_convert_inline(struct inode *inode);
+
+/* ---- packed.c ---- */
+int hfs_packed_read_folio(struct inode *inode, struct folio *folio);	/* folio bloccata; la sblocca */
+void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac);
+int hfs_unpack_inode(struct inode *inode);		/* PACKED -> PLAIN; nessun lock tenuto dal chiamante tranne inode_lock */
+int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had);	/* tree_lock in scrittura */
+int hfs_seg_close(struct super_block *sb);		/* tree_lock in scrittura; prima del commit */
+long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg);
+void hfs_packed_free(struct hfs_sb_info *sbi);
+struct inode *hfs_get_reg(struct super_block *sb, u64 ino);
 
 /* ---- extent.c (tree_lock in scrittura) ---- */
 /* Mappa di un blocco logico (tree_lock in lettura): -ENOENT se e' un buco. */

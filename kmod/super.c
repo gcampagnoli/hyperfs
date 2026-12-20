@@ -44,6 +44,7 @@ static void init_once(void *p)
 	struct hfs_inode_info *hi = p;
 
 	inode_init_once(&hi->vfs_inode);
+	mutex_init(&hi->pack_lock);
 }
 
 static int hfs_statfs(struct dentry *dentry, struct kstatfs *buf)
@@ -82,6 +83,7 @@ static void hfs_free_sbi(struct super_block *sb)
 	kvfree(sbi->pending_map);
 	kfree(sbi->orphans);
 	hfs_free_ring(sbi);
+	hfs_packed_free(sbi);
 	if (sbi->io)
 		hfs_io_put(sbi->io);
 	kfree(sbi);
@@ -146,6 +148,7 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
 	if (!sbi)
 		return -ENOMEM;
+	mutex_init(&sbi->zlock);
 	sbi->sb = sb;
 	init_rwsem(&sbi->tree_lock);
 	spin_lock_init(&sbi->ev_lock);

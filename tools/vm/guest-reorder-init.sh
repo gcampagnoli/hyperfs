@@ -26,11 +26,14 @@ while [ $n -lt ${ITER:-120} ]; do
   if [ -x /hyperfs-ctl ]; then   # scambio verificato del file durevole con una copia: dopo ogni crash il contenuto deve restare quello annunciato
     cp /mnt/durable/f_$n /mnt/churn/stg_$n && sync && /hyperfs-ctl /mnt swap /mnt/durable/f_$n /mnt/churn/stg_$n && echo "SWAPOK f_$n" || echo "FALLITO: swap f_$n"
     rm -f /mnt/churn/stg_$n
+    # foglia PACKED: archivia il file durevole ogni 3 giri e ripristina quello del giro prima (le transizioni avvengono anche sotto crash)
+    if [ $((n % 3)) = 0 ]; then /hyperfs-ctl /mnt pack /mnt/durable/f_$n >/dev/null 2>&1 && echo "PACKOK f_$n"; sync; fi
+    if [ $((n % 3)) = 1 ] && [ $n -gt 3 ]; then /hyperfs-ctl /mnt unpack /mnt/durable/f_$((n-1)) >/dev/null 2>&1 && echo "UNPACKOK f_$((n-1))"; sync; fi
   fi
   d=/mnt/churn/d$((n % 7)); mkdir -p $d
   for k in 1 2 3 4 5 6; do
     f=$d/x$((RANDOM % 40))
-    case $((RANDOM % 7)) in
+    case $((RANDOM % 8)) in
       0) dd if=/pat bs=4096 skip=$((RANDOM % 200)) count=$((1 + RANDOM % 20)) of=$f 2>/dev/null ;;
       1) echo "riga $n $k" >> $f ;;
       2) mv -f $f $d/y$((RANDOM % 40)) 2>/dev/null ;;
@@ -38,6 +41,7 @@ while [ $n -lt ${ITER:-120} ]; do
       4) truncate -s $((RANDOM % 50000)) $f 2>/dev/null ;;
       5) ln -f $f $d/h$((RANDOM % 10)) 2>/dev/null ;;
       6) [ $((RANDOM % 5)) = 0 ] && rm -rf $d ;;
+      7) [ -x /hyperfs-ctl ] && /hyperfs-ctl /mnt pack $f >/dev/null 2>&1 ;;
     esac
   done
 done

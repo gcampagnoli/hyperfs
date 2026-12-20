@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "hyperfs_ctl.hpp"
+#include "packer.hpp"
 
 using namespace hfs;
 static const char* const kTypes[] = {"?", "OPEN", "OPEN_EXEC", "MMAP_EXEC", "READ", "WRITE", "READAHEAD", "CLOSE"};
@@ -12,7 +13,8 @@ static int usage() {
     fprintf(stderr,
         "uso: hyperfs-ctl <punto-di-montaggio> <comando> ...\n"
         "  info | telemetry on|off | events [da] | stats <file> | class <file> <n>\n"
-        "  swap <file> <file-appoggio> | promote <file> | drop-cache <file>\n");
+        "  swap <file> <file-appoggio> | promote <file> | drop-cache <file>\n"
+        "  pack <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n");
     return 2;
 }
 
@@ -29,6 +31,8 @@ int main(int argc, char** argv) try {
         printf("telemetria %s  eventi emessi %llu  persi %llu\n", i.telemetry ? "attiva" : "spenta",
                (unsigned long long)i.ev_next, (unsigned long long)i.ev_dropped);
         printf("supporto: %s%s\n", i.profile_measured ? "misurato" : "non misurato", i.rotational ? ", rotante" : "");
+        printf("PACKED: %llu file, %llu chunk (%llu riferimenti), %llu byte decompressi, %llu memorizzati\n", (unsigned long long)i.packed_files,
+               (unsigned long long)i.chunks, (unsigned long long)i.chunk_refs, (unsigned long long)i.chunk_raw_bytes, (unsigned long long)i.chunk_stored_bytes);
     } else if (cmd == "telemetry") {
         c.telemetry(path(3) == "on");
     } else if (cmd == "events") {
@@ -53,6 +57,24 @@ int main(int argc, char** argv) try {
     } else if (cmd == "swap") {
         auto ino = Control::ino_of(path(3));
         c.swap_leaf(ino, c.stats(ino).gen, Control::ino_of(path(4)));
+    } else if (cmd == "pack") {
+        std::string f = path(3);
+        auto content = read_whole_file(f);
+        auto plan = make_pack_plan(content);
+        auto ino = Control::ino_of(f);
+        auto r = c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data);
+        printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati\n", plan.chunks.size(),
+               r.new_chunks, r.dedup_chunks, (unsigned long long)plan.file_bytes, (unsigned long long)r.stored_bytes);
+    } else if (cmd == "pack-lie") {
+        // prova negativa: il piano e' calcolato sul contenuto di un ALTRO file; il kernel deve rifiutare (EILSEQ)
+        std::string f = path(3), donor = path(4);
+        auto plan = make_pack_plan(read_whole_file(donor));
+        auto ino = Control::ino_of(f);
+        try { c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data); printf("ERRORE: il kernel ha accettato un piano falso\n"); return 3; }
+        catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
+    } else if (cmd == "unpack") {
+        auto ino = Control::ino_of(path(3));
+        c.unpack(ino, c.stats(ino).gen);
     } else if (cmd == "promote") {
         printf("foglia: %u\n", c.promote(Control::ino_of(path(3))));
     } else if (cmd == "drop-cache") {

@@ -1,0 +1,1121 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * HyperFS: foglia PACKED.
+ *
+ * Un file PACKED e' una sequenza di chunk (compressi con zstd o grezzi) condivisi fra file con conteggio dei
+ * riferimenti. I chunk stanno impilati in segmenti (run contigue di blocchi) e hanno ciascuno il proprio crc32c.
+ * Il kernel decomprime in lettura e fa da solo il ripristino (PACKED -> PLAIN); in archiviazione NON si fida
+ * di cio' che riceve: ogni chunk, anche quello che esiste gia', viene confrontato byte per byte con il file.
+ * Tutte le modifiche di una archiviazione/ripristino avvengono in UNA transazione.
+ */
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/bio.h>
+#include <linux/blkdev.h>
+#include <linux/pagemap.h>
+#include <linux/xarray.h>
+#include <linux/zstd.h>
+#include <linux/unaligned.h>
+#include "hyperfs.h"
+
+/* ------------------------------------------------------------------ elementi chunk e segmento */
+static inline u64 hash_id(const u8 *h) { return get_unaligned_le64(h); }
+
+static int chunk_get(struct super_block *sb, u64 id, struct hfs_chunk_item *ci)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, id);
+	u32 len;
+	int ret = hfs_item_get(sb, &k, ci, sizeof(*ci), &len);
+
+	if (ret == -EOVERFLOW || (!ret && len != sizeof(*ci)))
+		return -EUCLEAN;
+	return ret;
+}
+
+static int chunk_put(struct super_block *sb, u64 id, const struct hfs_chunk_item *ci)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, id);
+
+	return hfs_item_replace(sb, &k, ci, sizeof(*ci));
+}
+
+static int seg_get(struct super_block *sb, u64 start, struct hfs_segment_item *sg)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEGMENT_ITEM, start);
+	u32 len;
+	int ret = hfs_item_get(sb, &k, sg, sizeof(*sg), &len);
+
+	if (ret == -ENOENT || ret == -EOVERFLOW || (!ret && len != sizeof(*sg)))
+		return -EUCLEAN;
+	return ret;
+}
+
+static int seg_put(struct super_block *sb, u64 start, const struct hfs_segment_item *sg)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEGMENT_ITEM, start);
+
+	return hfs_item_replace(sb, &k, sg, sizeof(*sg));
+}
+
+/* ------------------------------------------------------------------ decodifica */
+static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void *src, u32 src_len)
+{
+	zstd_dctx *ctx;
+	size_t r;
+	int ret = 0;
+
+	mutex_lock(&sbi->zlock);
+	if (!sbi->zws) {
+		sbi->zws_size = zstd_dctx_workspace_bound();
+		sbi->zws = kvmalloc(sbi->zws_size, GFP_NOFS);
+		if (!sbi->zws) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	ctx = zstd_init_dctx(sbi->zws, sbi->zws_size);
+	if (!ctx) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	r = zstd_decompress_dctx(ctx, dst, dst_len, src, src_len);
+	if (zstd_is_error(r) || r != dst_len)
+		ret = -EUCLEAN;
+out:
+	mutex_unlock(&sbi->zlock);
+	return ret;
+}
+
+/* Decomprime una sequenza di byte memorizzati. tmp: HFS_MAX_CHUNK byte di appoggio (puo' essere NULL se RAW). */
+static int decode_bytes(struct hfs_sb_info *sbi, u8 codec, const u8 *comp, u32 comp_len, u8 *raw, u32 raw_len)
+{
+	if (codec == HFS_CODEC_RAW) {
+		if (comp_len != raw_len)
+			return -EUCLEAN;
+		memcpy(raw, comp, raw_len);
+		return 0;
+	}
+	if (codec != HFS_CODEC_ZSTD)
+		return -EUCLEAN;
+	return zstd_dec(sbi, raw, raw_len, comp, comp_len);
+}
+
+/* Legge i byte memorizzati del chunk (tree_lock in lettura o scrittura) e ne verifica il crc32c. */
+static int chunk_read_stored(struct super_block *sb, const struct hfs_chunk_item *ci, u8 *dst)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u32 comp = le32_to_cpu(ci->comp_len), off = le32_to_cpu(ci->seg_off), done = 0;
+	u64 seg = le64_to_cpu(ci->seg_start);
+
+	if (!comp || comp > HFS_MAX_CHUNK || seg < HFS_FIRST_DATA_BLOCK ||
+	    seg + (((u64)off + comp + HFS_BLOCK_SIZE - 1) >> HFS_BLOCK_SHIFT) > sbi->total_blocks ||
+	    off >= HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE)
+		return -EUCLEAN;
+	while (done < comp) {
+		u32 pos = off + done, in = pos & (HFS_BLOCK_SIZE - 1), n = min_t(u32, HFS_BLOCK_SIZE - in, comp - done);
+		struct buffer_head *bh = sb_bread(sb, seg + (pos >> HFS_BLOCK_SHIFT));
+
+		if (!bh)
+			return -EIO;
+		memcpy(dst + done, bh->b_data + in, n);
+		brelse(bh);
+		done += n;
+	}
+	if (crc32c(~0u, dst, comp) != le32_to_cpu(ci->crc)) {
+		pr_err_ratelimited("hyperfs: CHECKSUM CHUNK ERRATO (segmento %llu, offset %u)\n", seg, off);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* Chunk decompresso in raw (raw_len byte); tmp: HFS_MAX_CHUNK byte. */
+static int chunk_decode(struct super_block *sb, const struct hfs_chunk_item *ci, u8 *raw, u8 *tmp)
+{
+	u32 rl = le32_to_cpu(ci->raw_len);
+	int ret;
+
+	if (!rl || rl > HFS_MAX_CHUNK)
+		return -EUCLEAN;
+	ret = chunk_read_stored(sb, ci, tmp);
+	if (ret)
+		return ret;
+	return decode_bytes(HFS_SB(sb), ci->codec, tmp, le32_to_cpu(ci->comp_len), raw, rl);
+}
+
+/* ------------------------------------------------------------------ segmento aperto */
+static void oseg_ensure_buf(struct hfs_sb_info *sbi)
+{
+	if (!sbi->oseg.buf)
+		sbi->oseg.buf = kmalloc(HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE, GFP_NOFS);
+}
+
+void hfs_packed_free(struct hfs_sb_info *sbi)
+{
+	kfree(sbi->oseg.buf);
+	sbi->oseg.buf = NULL;
+	kvfree(sbi->zws);
+	sbi->zws = NULL;
+}
+
+/* Chiude il segmento aperto: restituisce i blocchi in coda mai usati (o tutto il segmento se non ha chunk vivi). */
+int hfs_seg_close(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_oseg *o = &sbi->oseg;
+	struct hfs_segment_item sg;
+	struct hfs_key k;
+	u32 keep, i;
+	int ret;
+
+	if (!o->open)
+		return 0;
+	o->open = false;
+	ret = seg_get(sb, o->start, &sg);
+	if (ret)
+		return ret;
+	keep = DIV_ROUND_UP(o->used, HFS_BLOCK_SIZE);
+	if (!le32_to_cpu(sg.live) || !keep) {
+		for (i = 0; i < o->nblocks; i++)
+			hfs_free_block(sb, o->start + i);
+		k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEGMENT_ITEM, o->start);
+		return hfs_item_delete(sb, &k);
+	}
+	for (i = keep; i < o->nblocks; i++)
+		hfs_free_block(sb, o->start + i);
+	sg.nblocks = cpu_to_le32(keep);
+	sg.used = cpu_to_le32(o->used);
+	return seg_put(sb, o->start, &sg);
+}
+
+struct run { u64 start; u32 n; };
+struct runlist { struct run *r; u32 cnt, next; };
+
+/* Impila len byte in un segmento (aprendone uno nuovo dalla lista se non c'e' posto). */
+static int seg_place(struct super_block *sb, struct runlist *rl, const u8 *data, u32 len, u64 *seg, u32 *off)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_oseg *o = &sbi->oseg;
+	u32 first, last, b;
+	int ret;
+
+	if (!o->open || o->used + len > o->nblocks * HFS_BLOCK_SIZE) {
+		struct hfs_segment_item sg = {};
+		struct run *r;
+
+		ret = hfs_seg_close(sb);
+		if (ret)
+			return ret;
+		if (rl->next >= rl->cnt)
+			return -EUCLEAN;		/* il piano e l'esecuzione non coincidono */
+		oseg_ensure_buf(sbi);
+		if (!o->buf)
+			return -ENOMEM;
+		r = &rl->r[rl->next++];
+		sg.nblocks = cpu_to_le32(r->n);
+		ret = seg_put(sb, r->start, &sg);
+		if (ret)
+			return ret;
+		o->open = true;
+		o->start = r->start;
+		o->nblocks = r->n;
+		o->used = 0;
+		memset(o->buf, 0, r->n * HFS_BLOCK_SIZE);
+	}
+	*seg = o->start;
+	*off = o->used;
+	memcpy(o->buf + o->used, data, len);
+	first = o->used >> HFS_BLOCK_SHIFT;
+	last = (o->used + len - 1) >> HFS_BLOCK_SHIFT;
+	o->used += len;
+	for (b = first; b <= last; b++) {
+		struct buffer_head *bh = sb_getblk(sb, o->start + b);
+
+		if (!bh)
+			return -ENOMEM;
+		lock_buffer(bh);
+		memcpy(bh->b_data, o->buf + (b << HFS_BLOCK_SHIFT), HFS_BLOCK_SIZE);
+		set_buffer_uptodate(bh);
+		unlock_buffer(bh);
+		mark_buffer_dirty(bh);
+		brelse(bh);
+	}
+	return 0;
+}
+
+static int seg_adjust_live(struct super_block *sb, u64 start, int delta, u32 used_at_least)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_segment_item sg;
+	u32 live, i;
+	int ret = seg_get(sb, start, &sg);
+
+	if (ret)
+		return ret;
+	live = le32_to_cpu(sg.live);
+	if (delta < 0 && !live)
+		return -EUCLEAN;
+	live += delta;
+	if (!live && !(sbi->oseg.open && sbi->oseg.start == start)) {
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEGMENT_ITEM, start);
+
+		for (i = 0; i < le32_to_cpu(sg.nblocks); i++)
+			hfs_free_block(sb, start + i);
+		return hfs_item_delete(sb, &k);
+	}
+	sg.live = cpu_to_le32(live);
+	if (used_at_least > le32_to_cpu(sg.used))
+		sg.used = cpu_to_le32(used_at_least);
+	return seg_put(sb, start, &sg);
+}
+
+/* Toglie un riferimento a un chunk; a zero elimina il chunk (e il segmento se vuoto). */
+static int chunk_deref(struct super_block *sb, u64 id)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_item ci;
+	u32 refs;
+	int ret = chunk_get(sb, id, &ci);
+
+	if (ret == -ENOENT)
+		return -EUCLEAN;
+	if (ret)
+		return ret;
+	refs = le32_to_cpu(ci.refs);
+	if (!refs)
+		return -EUCLEAN;
+	sbi->st_chunk_refs--;
+	if (--refs) {
+		ci.refs = cpu_to_le32(refs);
+		return chunk_put(sb, id, &ci);
+	} else {
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, id);
+
+		ret = hfs_item_delete(sb, &k);
+		if (ret)
+			return ret;
+		sbi->st_chunks--;
+		sbi->st_chunk_raw -= le32_to_cpu(ci.raw_len);
+		sbi->st_chunk_stored -= le32_to_cpu(ci.comp_len);
+		return seg_adjust_live(sb, le64_to_cpu(ci.seg_start), -1, 0);
+	}
+}
+
+/* ------------------------------------------------------------------ elementi PACKED di un file */
+struct pfile {
+	struct hfs_packed_ref *refs;
+	u64 *offs;			/* offset di ogni elemento */
+	u32 *nrefs;			/* riferimenti di ogni elemento */
+	u32 nr, ni;
+	u64 total;
+};
+
+static void pfile_free(struct pfile *f)
+{
+	kvfree(f->refs);
+	kvfree(f->offs);
+	kvfree(f->nrefs);
+}
+
+/* Raccoglie gli elementi PACKED dell'inode. -ENOENT se non ne ha. tree_lock tenuto. */
+static int pfile_collect(struct super_block *sb, u64 ino, struct pfile *f)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, 0);
+	u64 end = 0;
+	int ret;
+
+	memset(f, 0, sizeof(*f));
+	f->refs = kvmalloc_array(HFS_PACK_MAX_CHUNKS, sizeof(*f->refs), GFP_NOFS);
+	f->offs = kvmalloc_array(HFS_PACK_MAX_CHUNKS, sizeof(u64), GFP_NOFS);
+	f->nrefs = kvmalloc_array(HFS_PACK_MAX_CHUNKS, sizeof(u32), GFP_NOFS);
+	if (!f->refs || !f->offs || !f->nrefs) {
+		pfile_free(f);
+		return -ENOMEM;
+	}
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	while (!ret) {
+		const struct hfs_packed_extent *pe;
+		const void *data;
+		u32 len, n, i;
+
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (ret)
+			break;
+		if (le64_to_cpu(key.objectid) != ino || key.type != HFS_FILE_EXTENT_ITEM)
+			break;
+		pe = data;
+		if (len < sizeof(*pe) || pe->kind != HFS_EXT_PACKED) {
+			ret = f->ni ? -EUCLEAN : -ENOENT;	/* un file non PACKED non ha elementi PACKED */
+			if (!f->ni)
+				goto out;
+			break;
+		}
+		n = le32_to_cpu(pe->nrefs);
+		if (!n || n > HFS_PACKED_MAX_REFS || len != sizeof(*pe) + n * sizeof(struct hfs_packed_ref) ||
+		    le64_to_cpu(key.offset) != end || f->nr + n > HFS_PACK_MAX_CHUNKS || f->ni >= HFS_PACK_MAX_CHUNKS) {
+			ret = -EUCLEAN;
+			break;
+		}
+		for (i = 0; i < n; i++) {
+			const struct hfs_packed_ref *r = (const void *)((const u8 *)data + sizeof(*pe) + i * sizeof(*r));
+			u32 l = le32_to_cpu(r->len);
+
+			if (!l || l > HFS_MAX_CHUNK) {
+				ret = -EUCLEAN;
+				goto out;
+			}
+			f->refs[f->nr + i].id = r->id;
+			f->refs[f->nr + i].len = r->len;
+			end += l;
+		}
+		f->offs[f->ni] = le64_to_cpu(key.offset);
+		f->nrefs[f->ni] = n;
+		f->ni++;
+		f->nr += n;
+		ret = hfs_cursor_next(&c);
+	}
+	if (ret == -ENOENT)
+		ret = f->ni ? 0 : -ENOENT;
+	f->total = end;
+out:
+	hfs_cursor_release(&c);
+	if (ret)
+		pfile_free(f);
+	return ret;
+}
+
+/* Il primo elemento di estensione dell'inode e' PACKED? (tutti gli elementi di un file hanno lo stesso tipo) */
+static bool first_is_packed(struct super_block *sb, u64 ino)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, 0);
+	const u8 *data;
+	u32 len;
+	bool r = false;
+
+	hfs_cursor_init(&c, sb);
+	if (!hfs_cursor_seek_ge(&c, &want) && !hfs_cursor_item(&c, &key, (const void **)&data, &len) &&
+	    le64_to_cpu(key.objectid) == ino && key.type == HFS_FILE_EXTENT_ITEM && len >= 1)
+		r = data[0] == HFS_EXT_PACKED;
+	hfs_cursor_release(&c);
+	return r;
+}
+
+/* Elimina gli elementi PACKED dell'inode e libera i riferimenti. *had = vero se ce n'erano. tree_lock in scrittura. */
+int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct pfile f;
+	u32 i;
+	int ret;
+
+	*had = false;
+	if (!first_is_packed(sb, ino))
+		return 0;
+	ret = pfile_collect(sb, ino, &f);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return ret;
+	*had = true;
+	for (i = 0; i < f.ni && !ret; i++) {
+		struct hfs_key k = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
+
+		ret = hfs_item_delete(sb, &k);
+	}
+	for (i = 0; i < f.nr && !ret; i++)
+		ret = chunk_deref(sb, le64_to_cpu(f.refs[i].id));
+	if (!ret && sbi->st_packed_files)
+		sbi->st_packed_files--;
+	pfile_free(&f);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ lettura */
+struct pcache {
+	u8 *raw, *tmp;
+	u64 id, start;
+	u32 len;
+	bool valid;
+};
+
+static int pcache_init(struct pcache *pc)
+{
+	memset(pc, 0, sizeof(*pc));
+	pc->raw = kvmalloc(HFS_MAX_CHUNK, GFP_NOFS);
+	pc->tmp = kvmalloc(HFS_MAX_CHUNK, GFP_NOFS);
+	if (!pc->raw || !pc->tmp) {
+		kvfree(pc->raw);
+		kvfree(pc->tmp);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+static void pcache_free(struct pcache *pc)
+{
+	kvfree(pc->raw);
+	kvfree(pc->tmp);
+}
+
+/* Trova il chunk che contiene pos. tree_lock in lettura. */
+static int packed_locate(struct super_block *sb, u64 ino, u64 pos, u64 *id, u64 *cstart, u32 *clen)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, pos);
+	const struct hfs_packed_extent *pe;
+	const void *data;
+	u32 len, n, i;
+	u64 acc;
+	int ret;
+
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_le(&c, &want);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+	if (ret)
+		goto out;
+	if (le64_to_cpu(key.objectid) != ino || key.type != HFS_FILE_EXTENT_ITEM) {
+		ret = -ENOENT;
+		goto out;
+	}
+	pe = data;
+	n = len >= sizeof(*pe) ? le32_to_cpu(pe->nrefs) : 0;
+	if (len < sizeof(*pe) || pe->kind != HFS_EXT_PACKED || !n || len != sizeof(*pe) + n * sizeof(struct hfs_packed_ref)) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	acc = le64_to_cpu(key.offset);
+	for (i = 0; i < n; i++) {
+		const struct hfs_packed_ref *r = (const void *)((const u8 *)data + sizeof(*pe) + i * sizeof(*r));
+		u32 l = le32_to_cpu(r->len);
+
+		if (pos < acc + l) {
+			*id = le64_to_cpu(r->id);
+			*cstart = acc;
+			*clen = l;
+			ret = 0;
+			goto out;
+		}
+		acc += l;
+	}
+	ret = -ENOENT;
+out:
+	hfs_cursor_release(&c);
+	return ret;
+}
+
+/* Rende disponibile in pc il chunk che contiene pos. */
+static int pcache_load(struct inode *inode, struct pcache *pc, u64 pos)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_item ci;
+	u64 id, cstart;
+	u32 clen;
+	int ret;
+
+	if (pc->valid && pos >= pc->start && pos < pc->start + pc->len)
+		return 0;
+	down_read(&sbi->tree_lock);
+	ret = packed_locate(sb, inode->i_ino, pos, &id, &cstart, &clen);
+	if (!ret)
+		ret = chunk_get(sb, id, &ci);
+	if (ret == -ENOENT)
+		ret = -EUCLEAN;
+	if (!ret && le32_to_cpu(ci.raw_len) != clen)
+		ret = -EUCLEAN;
+	if (!ret)
+		ret = chunk_decode(sb, &ci, pc->raw, pc->tmp);
+	up_read(&sbi->tree_lock);
+	if (ret)
+		return ret;
+	pc->valid = true;
+	pc->id = id;
+	pc->start = cstart;
+	pc->len = clen;
+	return 0;
+}
+
+static int packed_fill(struct inode *inode, struct pcache *pc, struct folio *folio)
+{
+	loff_t pos = folio_pos(folio), size = i_size_read(inode), end = min_t(loff_t, pos + HFS_BLOCK_SIZE, size), cur = pos;
+	int ret;
+
+	while (cur < end) {
+		u32 n;
+
+		ret = pcache_load(inode, pc, cur);
+		if (ret)
+			return ret;
+		n = min_t(u64, end - cur, pc->start + pc->len - cur);
+		memcpy_to_folio(folio, cur - pos, pc->raw + (cur - pc->start), n);
+		cur += n;
+	}
+	if (end - pos < HFS_BLOCK_SIZE)
+		folio_zero_segment(folio, max_t(loff_t, end - pos, 0), HFS_BLOCK_SIZE);
+	folio_mark_uptodate(folio);
+	hfs_stat_add(inode, ST_DISK_READS, 1);
+	hfs_tele(inode, HFS_EV_READAHEAD, pos, HFS_BLOCK_SIZE);
+	return 0;
+}
+
+int hfs_packed_read_folio(struct inode *inode, struct folio *folio)
+{
+	struct pcache pc;
+	int ret = pcache_init(&pc);
+
+	if (!ret)
+		ret = packed_fill(inode, &pc, folio);
+	pcache_free(&pc);
+	folio_unlock(folio);
+	return ret;
+}
+
+void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac)
+{
+	struct folio *folio;
+	struct pcache pc;
+
+	if (pcache_init(&pc)) {
+		pcache_free(&pc);
+		return;
+	}
+	while ((folio = readahead_folio(rac))) {
+		packed_fill(inode, &pc, folio);
+		folio_unlock(folio);
+	}
+	pcache_free(&pc);
+}
+
+/* ------------------------------------------------------------------ ripristino PACKED -> PLAIN */
+static int write_block_sync(struct super_block *sb, struct page *pg, u64 blk)
+{
+	struct bio bio;
+	struct bio_vec bv;
+	int ret;
+
+	bio_init(&bio, sb->s_bdev, &bv, 1, REQ_OP_WRITE | REQ_SYNC);
+	bio.bi_iter.bi_sector = blk << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+	__bio_add_page(&bio, pg, HFS_BLOCK_SIZE, 0);
+	ret = submit_bio_wait(&bio);
+	bio_uninit(&bio);
+	return ret;
+}
+
+int hfs_unpack_inode(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_inode_info *hi = HFS_I(inode);
+	struct pfile f = {};
+	struct hfs_chunk_item ci;
+	struct page *pg = NULL;
+	u8 *raw = NULL, *tmp = NULL, *blk;
+	u64 *phys = NULL, nblk, size, done = 0, i;
+	u32 *crcs = NULL, nb = 0;
+	bool began = false;
+	int ret = 0;
+
+	mutex_lock(&hi->pack_lock);
+	if (hi->leaf_type != HFS_LEAF_PACKED)
+		goto out_unlock;
+	if (sb_rdonly(sb) || sbi->aborted) {
+		ret = -EROFS;
+		goto out_unlock;
+	}
+	size = i_size_read(inode);
+	nblk = DIV_ROUND_UP(size, HFS_BLOCK_SIZE);
+	if (sbi->free_blocks < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
+	raw = kvmalloc(HFS_MAX_CHUNK, GFP_NOFS);
+	tmp = kvmalloc(HFS_MAX_CHUNK, GFP_NOFS);
+	phys = kvmalloc_array(max_t(u64, nblk, 1), sizeof(u64), GFP_NOFS);
+	crcs = kvmalloc_array(max_t(u64, nblk, 1), sizeof(u32), GFP_NOFS);
+	pg = alloc_page(GFP_NOFS);
+	if (!raw || !tmp || !phys || !crcs || !pg) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+	blk = page_address(pg);
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out_unlock;
+	began = true;
+	ret = pfile_collect(sb, inode->i_ino, &f);
+	if (ret) {
+		if (ret == -ENOENT)
+			ret = -EUCLEAN;
+		goto out_end;
+	}
+	if (f.total != size) {
+		ret = -EUCLEAN;
+		goto out_end;
+	}
+	/* fase 1: decomprime e scrive i blocchi nuovi (nessuna modifica all'albero) */
+	{
+		u32 fill = 0;
+
+		for (i = 0; i < f.nr && !ret; i++) {
+			u32 l = le32_to_cpu(f.refs[i].len), off = 0;
+
+			ret = chunk_get(sb, le64_to_cpu(f.refs[i].id), &ci);
+			if (ret == -ENOENT)
+				ret = -EUCLEAN;
+			if (!ret && le32_to_cpu(ci.raw_len) != l)
+				ret = -EUCLEAN;
+			if (!ret)
+				ret = chunk_decode(sb, &ci, raw, tmp);
+			while (!ret && off < l) {
+				u32 n = min_t(u32, HFS_BLOCK_SIZE - fill, l - off);
+
+				memcpy(blk + fill, raw + off, n);
+				fill += n;
+				off += n;
+				done += n;
+				if (fill == HFS_BLOCK_SIZE || done == size) {
+					u64 b;
+
+					if (fill < HFS_BLOCK_SIZE)
+						memset(blk + fill, 0, HFS_BLOCK_SIZE - fill);
+					b = hfs_alloc_block(sb);
+					if (!b) {
+						ret = -ENOSPC;
+						break;
+					}
+					phys[nb] = b;
+					crcs[nb] = crc32c(~0u, blk, HFS_BLOCK_SIZE);
+					nb++;
+					ret = write_block_sync(sb, pg, b);
+					fill = 0;
+				}
+			}
+		}
+		if (!ret && (nb != nblk || done != size))
+			ret = -EUCLEAN;
+	}
+	if (ret) {
+		u32 j;
+
+		for (j = 0; j < nb; j++)
+			hfs_free_block(sb, phys[j]);
+		goto out_end;
+	}
+	/* fase 2: una sola transazione sull'albero */
+	{
+		bool had;
+
+		ret = hfs_packed_drop(sb, inode->i_ino, &had);
+		if (!ret) {
+			hi->leaf_type = HFS_LEAF_PLAIN;
+			inode->i_blocks = 0;
+			for (i = 0; i < nb && !ret; i++)
+				ret = hfs_map_block(sb, inode, i, phys[i], crcs[i]);
+		}
+		if (!ret)
+			ret = hfs_update_inode(inode);
+		if (ret)
+			hfs_abort(sb, "ripristino PACKED", ret);
+	}
+out_end:
+	if (began)
+		hfs_end(sb);
+out_unlock:
+	mutex_unlock(&hi->pack_lock);
+	if (pg)
+		__free_page(pg);
+	pfile_free(&f);
+	kvfree(raw);
+	kvfree(tmp);
+	kvfree(phys);
+	kvfree(crcs);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ archiviazione */
+struct pack_state {
+	struct hfs_pack_chunk *pc;
+	u8 *dbuf, *fbuf;
+	u64 *doff;			/* offset dei byte compressi di ogni chunk nel buffer dati */
+	u8 *isnew;			/* 1 se il chunk e' una prima occorrenza da creare */
+};
+
+static int do_pack(struct super_block *sb, void __user *arg)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_ioc_pack p;
+	struct inode *inode;
+	struct pack_state s = {};
+	struct xarray seen;
+	struct runlist rl = {};
+	struct hfs_packed_ref *iref = NULL;
+	u8 *raw = NULL, *tmp = NULL;
+	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes;
+	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est;
+	bool began = false, locked = false;
+	int ret;
+
+	xa_init(&seen);
+	if (copy_from_user(&p, arg, sizeof(p)))
+		return -EFAULT;
+	if (p.flags || !p.nchunks || p.nchunks > HFS_PACK_MAX_CHUNKS || p.data_len > 2ull * HFS_PACK_MAX_BYTES)
+		return -EINVAL;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	inode = hfs_get_reg(sb, p.ino);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	inode_lock(inode);
+	locked = true;
+
+	ret = -EINVAL;
+	size = i_size_read(inode);
+	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN || !size || size > HFS_PACK_MAX_BYTES)
+		goto out;
+	ret = -ESTALE;
+	if (HFS_I(inode)->gen != p.expect_gen)
+		goto out;
+	ret = -EBUSY;
+	if (atomic_read(&HFS_I(inode)->opens))
+		goto out;
+	ret = filemap_write_and_wait(inode->i_mapping);
+	if (ret)
+		goto out;
+
+	ret = -ENOMEM;
+	s.pc = kvmalloc_array(p.nchunks, sizeof(*s.pc), GFP_KERNEL);
+	s.doff = kvmalloc_array(p.nchunks, sizeof(u64), GFP_KERNEL);
+	s.isnew = kvzalloc(p.nchunks, GFP_KERNEL);
+	s.dbuf = kvmalloc(max_t(u64, p.data_len, 1), GFP_KERNEL);
+	s.fbuf = kvmalloc(size, GFP_KERNEL);
+	raw = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	tmp = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	rl.r = kvcalloc(p.nchunks, sizeof(*rl.r), GFP_KERNEL);
+	iref = kmalloc_array(HFS_PACKED_MAX_REFS, sizeof(*iref), GFP_KERNEL);
+	if (!s.pc || !s.doff || !s.isnew || !s.dbuf || !s.fbuf || !raw || !tmp || !rl.r || !iref)
+		goto out;
+	ret = -EFAULT;
+	if (copy_from_user(s.pc, u64_to_user_ptr(p.chunks), p.nchunks * sizeof(*s.pc)) ||
+	    (p.data_len && copy_from_user(s.dbuf, u64_to_user_ptr(p.data), p.data_len)))
+		goto out;
+
+	/* contenuto del file (dalla page cache, quindi con i checksum dei blocchi verificati) */
+	for (pos = 0; pos < size; pos += PAGE_SIZE) {
+		struct folio *folio = read_mapping_folio(inode->i_mapping, pos >> PAGE_SHIFT, NULL);
+
+		if (IS_ERR(folio)) {
+			ret = PTR_ERR(folio);
+			goto out;
+		}
+		memcpy_from_folio(s.fbuf + pos, folio, 0, min_t(u64, PAGE_SIZE, size - pos));
+		folio_put(folio);
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto out;
+		}
+	}
+
+	/* coerenza dei descrittori */
+	ret = -EINVAL;
+	for (i = 0; i < p.nchunks; i++) {
+		struct hfs_pack_chunk *c = &s.pc[i];
+
+		if (!c->raw_len || c->raw_len > HFS_MAX_CHUNK || c->comp_len > HFS_MAX_CHUNK || c->codec > HFS_CODEC_ZSTD ||
+		    (c->comp_len && c->codec == HFS_CODEC_RAW && c->comp_len != c->raw_len))
+			goto out;
+		s.doff[i] = doff;
+		doff += c->comp_len;
+		sum_raw += c->raw_len;
+	}
+	if (sum_raw != size || doff != p.data_len)
+		goto out;
+
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	began = true;
+	if (HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN) {		/* difensivo: siamo sotto inode_lock */
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* fase A: verifica di ogni chunk contro il file; nessuna modifica all'albero */
+	for (pos = 0, i = 0; i < p.nchunks; pos += s.pc[i].raw_len, i++) {
+		struct hfs_pack_chunk *c = &s.pc[i];
+		struct hfs_chunk_item ci;
+		u64 id = hash_id(c->hash);
+		void *prev = xa_load(&seen, id);
+
+		ret = chunk_get(sb, id, &ci);
+		if (ret && ret != -ENOENT)
+			goto out;
+		if (!ret) {				/* gia' presente nel volume */
+			if (memcmp(ci.hash, c->hash, 32) || le32_to_cpu(ci.raw_len) != c->raw_len) {
+				ret = memcmp(ci.hash, c->hash, 32) ? -EEXIST : -EILSEQ;
+				goto out;
+			}
+			ret = chunk_decode(sb, &ci, raw, tmp);
+			if (ret)
+				goto out;
+			if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
+				ret = -EILSEQ;
+				goto out;
+			}
+			ndup++;
+			continue;
+		}
+		if (prev) {				/* uguale a un chunk nuovo di questo stesso file */
+			u32 j = xa_to_value(prev);
+
+			if (memcmp(s.pc[j].hash, c->hash, 32) || s.pc[j].raw_len != c->raw_len) {
+				ret = memcmp(s.pc[j].hash, c->hash, 32) ? -EEXIST : -EILSEQ;
+				goto out;
+			}
+			/* il confronto con i byte del file si fa sul chunk di riferimento: ricostruiscilo */
+			ret = decode_bytes(sbi, s.pc[j].codec, s.dbuf + s.doff[j], s.pc[j].comp_len, raw, s.pc[j].raw_len);
+			if (ret)
+				goto out;
+			if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
+				ret = -EILSEQ;
+				goto out;
+			}
+			ndup++;
+			continue;
+		}
+		if (!c->comp_len) {			/* chunk "gia' presente" che non c'e' */
+			ret = -ENOENT;
+			goto out;
+		}
+		ret = decode_bytes(sbi, c->codec, s.dbuf + s.doff[i], c->comp_len, raw, c->raw_len);
+		if (ret == -EUCLEAN)
+			ret = -EINVAL;			/* dati compressi non validi */
+		if (ret)
+			goto out;
+		if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
+			ret = -EILSEQ;
+			goto out;
+		}
+		ret = xa_err(xa_store(&seen, id, xa_mk_value(i), GFP_KERNEL));
+		if (ret)
+			goto out;
+		s.isnew[i] = 1;
+		nnew++;
+		total_comp += c->comp_len;
+	}
+
+	/* piano di allocazione: tutte le run vengono prese ora, cosi' un fallimento non lascia nulla a meta' */
+	{
+		u64 cap = sbi->oseg.open ? (u64)sbi->oseg.nblocks * HFS_BLOCK_SIZE - sbi->oseg.used : 0;
+
+		for (i = 0; i < p.nchunks; i++) {
+			u32 len, got = 0;
+			u64 start;
+
+			if (!s.isnew[i])
+				continue;
+			len = s.pc[i].comp_len;
+			if (len <= cap) {
+				cap -= len;
+				continue;
+			}
+			start = hfs_alloc_run(sb, DIV_ROUND_UP(len, HFS_BLOCK_SIZE), HFS_SEG_MAX_BLOCKS, &got);
+			if (!start) {
+				ret = -ENOSPC;
+				goto unplan;
+			}
+			rl.r[rl.cnt].start = start;
+			rl.r[rl.cnt].n = got;
+			rl.cnt++;
+			cap = (u64)got * HFS_BLOCK_SIZE - len;
+		}
+	}
+	nitems_est = nnew / 16 + p.nchunks / 40 + 32;
+	if (sbi->free_blocks < HFS_RESERVE_BLOCKS + nitems_est) {
+		ret = -ENOSPC;
+		goto unplan;
+	}
+
+	/* fase B: tutte le modifiche, in una transazione */
+	{
+		u64 freed;
+
+		ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);	/* via le estensioni PLAIN (il file e' PLAIN) */
+		if (ret)
+			goto fail;
+		inode->i_blocks = 0;
+		for (pos = 0, i = 0; i < p.nchunks; pos += s.pc[i].raw_len, i++) {
+			struct hfs_pack_chunk *c = &s.pc[i];
+			u64 id = hash_id(c->hash);
+			struct hfs_chunk_item ci;
+
+			if (s.isnew[i]) {
+				u64 seg;
+				u32 off;
+
+				memset(&ci, 0, sizeof(ci));
+				memcpy(ci.hash, c->hash, 32);
+				ci.raw_len = cpu_to_le32(c->raw_len);
+				ci.comp_len = cpu_to_le32(c->comp_len);
+				ci.codec = c->codec;
+				ci.refs = cpu_to_le32(1);
+				ci.crc = cpu_to_le32(crc32c(~0u, s.dbuf + s.doff[i], c->comp_len));
+				ret = seg_place(sb, &rl, s.dbuf + s.doff[i], c->comp_len, &seg, &off);
+				if (ret)
+					goto fail;
+				ci.seg_start = cpu_to_le64(seg);
+				ci.seg_off = cpu_to_le32(off);
+				ret = chunk_put(sb, id, &ci);
+				if (!ret)
+					ret = seg_adjust_live(sb, seg, +1, off + c->comp_len);
+				if (ret)
+					goto fail;
+				sbi->st_chunks++;
+				sbi->st_chunk_raw += c->raw_len;
+				sbi->st_chunk_stored += c->comp_len;
+			} else {
+				ret = chunk_get(sb, id, &ci);
+				if (ret == -ENOENT)
+					ret = -EUCLEAN;
+				if (ret)
+					goto fail;
+				ci.refs = cpu_to_le32(le32_to_cpu(ci.refs) + 1);
+				ret = chunk_put(sb, id, &ci);
+				if (ret)
+					goto fail;
+			}
+			sbi->st_chunk_refs++;
+			iref[nin].id = cpu_to_le64(id);
+			iref[nin].len = cpu_to_le32(c->raw_len);
+			nin++;
+			if (nin == HFS_PACKED_MAX_REFS || i == p.nchunks - 1) {
+				u8 *item = kmalloc(sizeof(struct hfs_packed_extent) + nin * sizeof(*iref), GFP_NOFS);
+				struct hfs_packed_extent *pe = (void *)item;
+				struct hfs_key k = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, istart);
+				u64 ilen = 0;
+				u32 j;
+
+				if (!item) {
+					ret = -ENOMEM;
+					goto fail;
+				}
+				for (j = 0; j < nin; j++)
+					ilen += le32_to_cpu(iref[j].len);
+				memset(pe, 0, sizeof(*pe));
+				pe->kind = HFS_EXT_PACKED;
+				pe->nrefs = cpu_to_le32(nin);
+				pe->len = cpu_to_le64(ilen);
+				memcpy(item + sizeof(*pe), iref, nin * sizeof(*iref));
+				ret = hfs_item_insert(sb, &k, item, sizeof(*pe) + nin * sizeof(*iref));
+				kfree(item);
+				if (ret)
+					goto fail;
+				istart += ilen;
+				nin = 0;
+			}
+		}
+		/* dimensione "su disco" dichiarata: somma dei byte memorizzati dei chunk riferiti (condivisi inclusi) */
+		nbytes = 0;
+		for (i = 0; i < p.nchunks; i++) {
+			struct hfs_chunk_item ci;
+
+			ret = chunk_get(sb, hash_id(s.pc[i].hash), &ci);
+			if (ret)
+				goto fail;
+			nbytes += le32_to_cpu(ci.comp_len);
+		}
+		inode->i_blocks = DIV_ROUND_UP(nbytes, 512);
+		HFS_I(inode)->leaf_type = HFS_LEAF_PACKED;
+		sbi->st_packed_files++;
+		sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_PACKED);
+		ret = hfs_update_inode(inode);
+		if (ret)
+			goto fail;
+	}
+	p.new_chunks = nnew;
+	p.dedup_chunks = ndup;
+	p.stored_bytes = total_comp;
+	ret = 0;
+	hfs_end(sb);
+	began = false;
+	/*
+	 * Niente commit immediato: lo stato e' coerente comunque (fino al commit resta quello vecchio, con i blocchi PLAIN
+	 * ancora in uso) e piu' archiviazioni nello stesso intervallo condividono il segmento aperto: un commit per file
+	 * sprecherebbe un blocco intero per ogni piccolo messaggio.
+	 */
+	if (copy_to_user(arg, &p, sizeof(p)))
+		ret = -EFAULT;
+	goto out;
+fail:
+	hfs_abort(sb, "archiviazione PACKED", ret);
+	goto out;
+unplan:
+	{
+		u32 j;
+
+		for (j = 0; j < rl.cnt; j++)
+			hfs_unalloc_run(sb, rl.r[j].start, rl.r[j].n);
+	}
+out:
+	if (began)
+		hfs_end(sb);
+	if (locked)
+		inode_unlock(inode);
+	iput(inode);
+	xa_destroy(&seen);
+	kvfree(s.pc);
+	kvfree(s.doff);
+	kvfree(s.isnew);
+	kvfree(s.dbuf);
+	kvfree(s.fbuf);
+	kvfree(raw);
+	kvfree(tmp);
+	kvfree(rl.r);
+	kfree(iref);
+	return ret;
+}
+
+static int do_unpack(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_unpack u;
+	struct inode *inode;
+	int ret;
+
+	if (copy_from_user(&u, arg, sizeof(u)))
+		return -EFAULT;
+	if (u.flags)
+		return -EINVAL;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	inode = hfs_get_reg(sb, u.ino);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	inode_lock(inode);
+	ret = -EINVAL;
+	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PACKED)
+		goto out;
+	ret = -ESTALE;
+	if (HFS_I(inode)->gen != u.expect_gen)
+		goto out;
+	ret = -EBUSY;
+	if (atomic_read(&HFS_I(inode)->opens))
+		goto out;
+	ret = hfs_unpack_inode(inode);
+out:
+	inode_unlock(inode);
+	iput(inode);
+	return ret;
+}
+
+long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
+{
+	switch (cmd) {
+	case HYPERFS_IOC_PACK:
+		return do_pack(sb, arg);
+	case HYPERFS_IOC_UNPACK:
+		return do_unpack(sb, arg);
+	}
+	return -ENOTTY;
+}

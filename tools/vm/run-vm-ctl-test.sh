@@ -10,7 +10,7 @@ mkdir "$W/src"; head -c 500 /dev/urandom > "$W/src/i1"; cp "$W/src/i1" "$W/src/i
 "$HFS/hyperfs-import" "$W/src" "$W/c.img" >/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$HFS/hyperfs-ctltest" "$W/initrd/"
 for l in $(ldd "$BB" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done
-cp "$HFS/hyperfs-ctl" "$W/initrd/"; for l in $(ldd "$HFS/hyperfs-ctl" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done
+cp "$HFS/hyperfs-ctl" "$W/initrd/"; for l in $(ldd "$HFS/hyperfs-ctl" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")" "$W/initrd/lib64"; cp -L "$l" "$W/initrd$l"; cp -L "$l" "$W/initrd/lib64/"; done
 install -m755 "$HERE/guest-ctl-init.sh" "$W/initrd/init"
 ( cd "$W/initrd" && find . | cpio -o -H newc --quiet | gzip -1 > "$W/initrd.img" )
 qemu-system-x86_64 $KVMOPT -smp 2 -m 512M -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.img" \

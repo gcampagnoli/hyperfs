@@ -131,6 +131,11 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.free_blocks = sbi->free_blocks;
 	i.pending_blocks = sbi->pending_count;
 	i.used_blocks = sbi->total_blocks - sbi->free_blocks - sbi->pending_count;
+	i.chunks = sbi->st_chunks;
+	i.chunk_refs = sbi->st_chunk_refs;
+	i.chunk_raw_bytes = sbi->st_chunk_raw;
+	i.chunk_stored_bytes = sbi->st_chunk_stored;
+	i.packed_files = sbi->st_packed_files;
 	up_read(&sbi->tree_lock);
 	i.block_size = HFS_BLOCK_SIZE;
 	i.telemetry = READ_ONCE(sbi->tele_on);
@@ -219,6 +224,11 @@ static struct inode *get_reg(struct super_block *sb, u64 ino)
 	if (IS_ERR(inode))
 		return ERR_PTR(PTR_ERR(inode) == -ESTALE ? -ENOENT : PTR_ERR(inode));
 	return inode;
+}
+
+struct inode *hfs_get_reg(struct super_block *sb, u64 ino)
+{
+	return get_reg(sb, ino);
 }
 
 static int do_stats(struct super_block *sb, void __user *arg)
@@ -441,6 +451,9 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return do_promote(sb, uarg);
 	case HYPERFS_IOC_DROP_CACHED:
 		return do_drop(sb, uarg);
+	case HYPERFS_IOC_PACK:
+	case HYPERFS_IOC_UNPACK:
+		return hfs_pack_ioctl(sb, cmd, uarg);
 	}
 	return -ENOTTY;
 }

@@ -1,7 +1,6 @@
 // hyperfsd - orchestratore di HyperFS (F5). Ogni funzione ha il suo flag; il valore predefinito e' la SIMULAZIONE:
-// riporta le decisioni senza applicarle. L'unica funzione che puo' modificare il volume e' "launch=apply"
-// (ridisposizione dei blocchi di un file, verificata dal kernel). "archive=apply" non e' disponibile: il kernel
-// non ha ancora le foglie PACKED.
+// riporta le decisioni senza applicarle. Con "apply": launch = ridisposizione dei blocchi di un file; archive/restore =
+// foglia PACKED (chunk compressi e deduplicati); in entrambi i casi il kernel verifica byte per byte ogni modifica.
 #include <unistd.h>
 #include <csignal>
 #include <cstdarg>
@@ -22,6 +21,7 @@
 #include "launch.hpp"
 #include "policy.hpp"
 #include "throttle.hpp"
+#include "packer.hpp"
 
 namespace fs = std::filesystem;
 using namespace hfs;
@@ -129,6 +129,7 @@ struct Tracked {
     Recipe recipe;                 // solo in simulazione di archiviazione
     bool has_recipe = false;
     uint64_t layout_sig = 0;       // firma dell'ultimo piano di lancio applicato
+    bool no_pack = false;          // il kernel ha rifiutato per sempre l'archiviazione (dimensione, tipo)
 };
 
 class Daemon {
@@ -136,12 +137,10 @@ public:
     explicit Daemon(Config c) : cfg_(std::move(c)), ctl_(cfg_.mnt), th_(cfg_.mnt, cfg_.throttle) {}
 
     int run() {
-        if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply) {
-            fprintf(stderr, "hyperfsd: archive/restore=apply non disponibile: il kernel non ha ancora le foglie PACKED (usa sim)\n");
-            return 2;
-        }
         load_state();
         scan();
+        if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply)
+            for (auto& [ino, t] : files_) sync_archived(ino, t);
         ctl_.telemetry(true);
         uint64_t since = ctl_.info().ev_next;
         auto t0 = std::chrono::steady_clock::now(), period_start = t0;
@@ -235,9 +234,59 @@ private:
         }
     }
 
+    // Con archivio reale lo stato vero e' nel kernel: la foglia PACKED. Un'applicazione che scrive un file archiviato lo
+    // fa tornare PLAIN da solo (ripristino implicito).
+    void sync_archived(uint64_t ino, Tracked& t) {
+        try {
+            bool packed = ctl_.stats(ino).leaf_type == HFS_LEAF_PACKED;
+            if (packed != t.st.archived) {
+                if (t.st.archived) log("%s non e' piu' archiviato (ripristinato dal kernel per una scrittura)", t.path.c_str());
+                t.st.archived = packed;
+                if (!packed) t.st.idle = 0;
+            }
+        } catch (const std::exception&) {}
+    }
+
+    bool apply_archive(uint64_t ino, Tracked& t) {
+        try {
+            auto st = ctl_.stats(ino);
+            if (st.leaf_type == HFS_LEAF_PACKED) return true;
+            if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
+            auto content = read_whole(t.path);
+            if (content.empty()) { t.no_pack = true; return false; }
+            auto plan = make_pack_plan(content);
+            // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
+            // si rilegge dopo. Se un'applicazione scrive nel frattempo il kernel lo vede (contenuto diverso: EILSEQ).
+            st = ctl_.stats(ino);
+            if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
+            auto r = ctl_.pack(ino, st.gen, plan.chunks, plan.data);
+            log("ARCHIVIATO %s [%s]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati", t.path.c_str(),
+                kind_name(t.st.kind), (unsigned long long)plan.file_bytes, plan.chunks.size(), r.new_chunks, r.dedup_chunks,
+                (unsigned long long)r.stored_bytes);
+            return true;
+        } catch (const CtlError& e) {
+            int c = e.code().value();
+            if (c == EINVAL || c == EFBIG) t.no_pack = true;          // inline, vuoto o troppo grande: inutile ritentare
+            log("archiviazione di %s non riuscita: %s%s", t.path.c_str(), e.what(), t.no_pack ? " (non si ritenta)" : " (si ritenta)");
+        } catch (const std::exception& e) { log("archiviazione di %s non riuscita: %s", t.path.c_str(), e.what()); }
+        return false;
+    }
+
+    bool apply_restore(uint64_t ino, Tracked& t) {
+        try {
+            auto st = ctl_.stats(ino);
+            if (st.leaf_type != HFS_LEAF_PACKED) return true;
+            ctl_.unpack(ino, st.gen);
+            log("RIPRISTINATO %s (di nuovo in uso)", t.path.c_str());
+            return true;
+        } catch (const std::exception& e) { log("ripristino di %s non riuscito: %s (si ritenta)", t.path.c_str(), e.what()); }
+        return false;
+    }
+
     void end_of_period() {
         for (auto& [ino, t] : files_) {
             th_.checkpoint();       // cortesia: aspetta se le applicazioni stanno usando il volume
+            if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply) sync_archived(ino, t);
             // aggiorna dimensione e classe dai dati reali del file (la classe puo' cambiare dopo la prima scrittura)
             struct stat sb;
             if (::lstat(t.path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
@@ -247,6 +296,10 @@ private:
             Decision d = end_period(t.st, cfg_.pol);
             if (d == Decision::Archive) {
                 if (cfg_.archive == Mode::Off) { t.st.archived = false; continue; }
+                if (cfg_.archive == Mode::Apply) {
+                    if (t.no_pack || !apply_archive(ino, t)) t.st.archived = false;
+                    continue;
+                }
                 try {
                     ArchiveStats as;
                     t.recipe = store_.add(read_whole(t.path), as);
@@ -256,6 +309,10 @@ private:
                 } catch (const std::exception& ex) { log("archiviazione simulata di %s fallita: %s", t.path.c_str(), ex.what()); t.st.archived = false; }
             } else if (d == Decision::Restore) {
                 if (cfg_.restore == Mode::Off) continue;
+                if (cfg_.restore == Mode::Apply) {
+                    if (!apply_restore(ino, t)) t.st.archived = true;          // riprova al prossimo periodo
+                    continue;
+                }
                 if (t.has_recipe) {
                     try {
                         auto back = store_.restore(t.recipe);
@@ -354,7 +411,7 @@ static int usage() {
     fprintf(stderr,
         "uso: hyperfsd analyze <cartella> [gruppi] [--throttle <cartella-di-prova>] [--loop]   simulazione offline (nessuna modifica)\n"
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
-        "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply non disponibili)\n"
+        "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;

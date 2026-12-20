@@ -1,6 +1,8 @@
 // libhyperfs: formato HyperFS (F1). Condivisa fra mkfs, fsck, dump, import, export.
 #pragma once
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -91,6 +93,11 @@ public:
     std::optional<DirEnt> lookup(u64 dir_ino, std::string_view name) const;
     // Contenuto completo di un file regolare o di un symlink (con buchi a zero).
     Bytes read_file(u64 ino, const hfs_inode_item& in, bool verify_csum = true) const;
+    // Chunk della foglia PACKED: contenuto decompresso, con verifica di crc32c, lunghezza e impronta BLAKE3.
+    // Lancia Error se manca o e' corrotto. Se ci != nullptr riceve l'elemento.
+    Bytes read_chunk(u64 id, hfs_chunk_item* ci = nullptr) const;
+    // Byte memorizzati (compressi) di un chunk, con verifica del crc32c.
+    Bytes read_chunk_stored(const hfs_chunk_item& ci) const;
 
 private:
     void scan_node(u64 blocknr, int expect_level, const Key& lo,
@@ -138,5 +145,9 @@ std::vector<Reader::DirEnt> parse_dirents(const Key& k, std::span<const u8> d);
 std::vector<Reader::Xattr> parse_xattrs(std::span<const u8> d);
 
 u64 now_ns();
+
+// Impronta BLAKE3 a 32 byte.
+std::array<u8, 32> blake3_32(std::span<const u8> data);
+inline u64 chunk_id(const u8* hash) { u64 v; std::memcpy(&v, hash, 8); return v; }
 
 } // namespace hfs

@@ -49,18 +49,22 @@ enum hfs_item_type {
 	HFS_FILE_EXTENT_ITEM	= 4,
 	HFS_CSUM_ITEM		= 5,	/* crc32c per blocco di un'estensione */
 	HFS_STATS_ITEM		= 6,	/* contatori d'uso persistenti dell'inode */
+	HFS_CHUNK_ITEM		= 7,	/* chunk di contenuto (foglia PACKED): (HFS_CHUNK_OBJ, CHUNK, id) */
+	HFS_SEGMENT_ITEM	= 8,	/* segmento di blocchi che ospita i chunk: (HFS_CHUNK_OBJ, SEGMENT, blocco iniziale) */
 };
 
 /* Tipi di foglia (campo leaf_type dell'inode). */
 enum hfs_leaf_type {
 	HFS_LEAF_PLAIN		= 0,	/* estensioni semplici (riserva) */
 	HFS_LEAF_INLINE		= 1,
+	HFS_LEAF_PACKED		= 2,	/* contenuto = sequenza di chunk (compressi, deduplicati) */
 };
 
 /* Tipo di estensione. */
 enum hfs_extent_kind {
 	HFS_EXT_INLINE		= 0,	/* dati subito dopo l'intestazione */
 	HFS_EXT_PLAIN		= 1,	/* intervallo fisico di blocchi */
+	HFS_EXT_PACKED		= 2,	/* sequenza di riferimenti a chunk (vedi hfs_packed_extent) */
 };
 
 /* Tipo del file nelle voci di directory (valori DT_*). */
@@ -172,6 +176,63 @@ struct hfs_stats_item {
 
 /* Chiave (ino, CSUM, offset logico dell'estensione): hfs_le32[nblocks]. */
 
+/*
+ * ---- Foglia PACKED ----
+ * Un file PACKED e' tutto PACKED (nessuna estensione PLAIN) e denso: i chunk coprono [0, dimensione) senza buchi.
+ * Chiave (ino, FILE_EXTENT, offset in byte del primo chunk dell'elemento; NON allineato): hfs_packed_extent
+ * seguito da nrefs hfs_packed_ref. Il primo elemento ha offset 0; ogni elemento inizia dove finisce il precedente.
+ * Non esistono elementi CSUM: ogni chunk ha il proprio crc32c sui byte memorizzati.
+ *
+ * Chunk: (HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, id) con id = primi 8 byte dell'impronta BLAKE3 del contenuto (little endian).
+ * Il kernel NON calcola BLAKE3: la usa solo come chiave e, a ogni deduplicazione, confronta i byte decompressi con
+ * quelli del file. Un conflitto sull'id con impronta diversa fa rifiutare l'operazione (EEXIST).
+ * refs = numero di riferimenti da elementi PACKED (la stessa istanza puo' comparire piu' volte, anche nello stesso file).
+ *
+ * Segmento: (HFS_CHUNK_OBJ, HFS_SEGMENT_ITEM, blocco iniziale) = run contigua di <= HFS_SEG_MAX_BLOCKS blocchi in cui i
+ * chunk sono impilati senza padding (nessun chunk attraversa il confine del segmento). live = chunk vivi; quando
+ * arriva a 0 il segmento torna libero. I blocchi di un segmento non hanno checksum propri.
+ */
+#define HFS_CHUNK_OBJ		(1ULL << 62)
+#define HFS_MAX_CHUNK		65536u
+#define HFS_SEG_MAX_BLOCKS	16u
+#define HFS_PACKED_MAX_REFS	90u
+#define HFS_PACK_MAX_BYTES	(16u << 20)	/* file PACKED: al piu' 16 MiB */
+#define HFS_PACK_MAX_CHUNKS	16384u
+enum hfs_codec { HFS_CODEC_RAW = 0, HFS_CODEC_ZSTD = 1 };
+
+struct hfs_chunk_item {
+	hfs_u8   hash[32];	/* BLAKE3 del contenuto decompresso */
+	hfs_le32 raw_len;
+	hfs_le32 comp_len;	/* byte memorizzati (== raw_len se RAW) */
+	hfs_u8   codec;
+	hfs_u8   pad;
+	hfs_le16 dict_id;	/* 0 = nessun dizionario (i dizionari non sono ancora persistiti) */
+	hfs_le32 refs;
+	hfs_le64 seg_start;
+	hfs_le32 seg_off;	/* byte dall'inizio del segmento */
+	hfs_le32 crc;		/* crc32c(~0) dei comp_len byte memorizzati */
+} __attribute__((packed));			/* 64 byte */
+
+struct hfs_segment_item {
+	hfs_le32 nblocks;
+	hfs_le32 live;
+	hfs_le32 used;		/* byte occupati (per i segmenti chiusi: <= nblocks * 4096) */
+	hfs_le32 pad;
+} __attribute__((packed));
+
+struct hfs_packed_ref {
+	hfs_le64 id;
+	hfs_le32 len;		/* lunghezza decompressa del chunk */
+} __attribute__((packed));			/* 12 byte */
+
+struct hfs_packed_extent {
+	hfs_u8   kind;		/* HFS_EXT_PACKED */
+	hfs_u8   pad[3];
+	hfs_le32 nrefs;
+	hfs_le64 len;		/* somma delle lunghezze dei chunk dell'elemento */
+	/* nrefs x hfs_packed_ref */
+} __attribute__((packed));			/* 16 byte */
+
 /* Profilo del supporto, misurato alla creazione (0 = non misurato). */
 struct hfs_device_profile {
 	hfs_le32 measured;
@@ -209,8 +270,9 @@ struct hfs_super_block {
 /* Magic: i byte "HYPERFS\1" letti come u64 little endian. */
 #define HFS_SB_MAGIC		0x0153465245505948ULL
 
-/* Feature incompat definite: nessuna per ora. Il kernel rifiuta bit sconosciuti. */
-#define HFS_INCOMPAT_SUPP	0u
+/* Feature incompat: il kernel rifiuta bit sconosciuti. */
+#define HFS_INCOMPAT_PACKED	(1u << 0)	/* il volume contiene (o ha contenuto) foglie PACKED */
+#define HFS_INCOMPAT_SUPP	HFS_INCOMPAT_PACKED
 #define HFS_ROCOMPAT_SUPP	0u
 
 static inline int hfs_key_cmp(const struct hfs_key *a, const struct hfs_key *b)

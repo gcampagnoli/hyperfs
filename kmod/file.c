@@ -44,6 +44,10 @@ int hfs_get_block(struct inode *inode, sector_t iblock, struct buffer_head *bh, 
 		goto out;
 	}
 	fe = data;
+	if (len >= 1 && *(const u8 *)data == HFS_EXT_PACKED) {
+		ret = 0;			/* nessun blocco fisico mappabile (FIBMAP): zero */
+		goto out;
+	}
 	if (len < sizeof(*fe)) {
 		ret = -EUCLEAN;
 		goto out;
@@ -180,6 +184,8 @@ static int hfs_read_folio(struct file *file, struct folio *folio)
 	}
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE)
 		return hfs_read_inline(folio);
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED)
+		return hfs_packed_read_folio(inode, folio);
 	return hfs_read_block_folio(inode, folio);
 }
 
@@ -190,6 +196,10 @@ static void hfs_readahead(struct readahead_control *rac)
 
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE)
 		return;
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {
+		hfs_packed_readahead(inode, rac);
+		return;
+	}
 	while ((folio = readahead_folio(rac)))
 		hfs_read_block_folio(inode, folio);
 }
@@ -214,6 +224,11 @@ static int hfs_write_begin(const struct kiocb *iocb, struct address_space *mappi
 		return -EROFS;
 	if (sbi->free_blocks < HFS_RESERVE_BLOCKS)
 		return -ENOSPC;
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* ogni foglia supporta ogni operazione: ripristino al primo write */
+		ret = hfs_unpack_inode(inode);
+		if (ret)
+			return ret;
+	}
 	ret = hfs_inline_to_plain(inode);
 	if (ret)
 		return ret;
@@ -310,6 +325,10 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	u32 crc;
 	int ret;
 
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* non deve succedere: page_mkwrite ripristina prima */
+		folio_unlock(folio);
+		return -EUCLEAN;
+	}
 	if (pos >= isize && !convert) {		/* troncata nel frattempo */
 		folio_unlock(folio);
 		return 0;
@@ -400,6 +419,7 @@ const struct address_space_operations hfs_aops = {
 	.write_begin	= hfs_write_begin,
 	.write_end	= hfs_write_end,
 	.bmap		= hfs_bmap,
+	.migrate_folio	= filemap_migrate_folio,	/* senza, kcompactd usa il ripiego e il kernel 6.18 avvisa */
 };
 
 const struct inode_operations hfs_file_iops = {
@@ -473,10 +493,28 @@ static ssize_t hfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
+static vm_fault_t hfs_page_mkwrite(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED && hfs_unpack_inode(inode))
+		return VM_FAULT_SIGBUS;
+	return filemap_page_mkwrite(vmf);
+}
+
+static const struct vm_operations_struct hfs_file_vm_ops = {
+	.fault		= filemap_fault,
+	.map_pages	= filemap_map_pages,
+	.page_mkwrite	= hfs_page_mkwrite,
+};
+
 static int hfs_file_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(file);
 	int ret = generic_file_mmap(file, vma);
+
+	if (!ret)
+		vma->vm_ops = &hfs_file_vm_ops;
 
 	if (!ret && (vma->vm_flags & VM_EXEC)) {
 		hfs_stat_add(inode, ST_EXECS, 1);
