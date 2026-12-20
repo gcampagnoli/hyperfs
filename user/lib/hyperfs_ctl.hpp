@@ -90,6 +90,21 @@ public:
         hfs_ioc_chunk_recomp r{}; r.id = id; r.dict_id = dict_id; r.codec = codec; r.data = reinterpret_cast<uintptr_t>(data.data()); r.comp_len = (uint32_t)data.size();
         call(HYPERFS_IOC_CHUNK_RECOMP, r, "CHUNK_RECOMP"); return r;
     }
+    // Compattamento: segmenti e spostamento di chunk. sync() fa il commit (chiude il segmento aperto, libera i vecchi).
+    std::vector<hfs_seg_info> seg_list() const {
+        std::vector<hfs_seg_info> all; uint64_t since = 0;
+        do {
+            std::vector<hfs_seg_info> v(4096); hfs_ioc_seg_list l{}; l.since = since; l.buf = reinterpret_cast<uintptr_t>(v.data()); l.max = 4096;
+            call(HYPERFS_IOC_SEG_LIST, l, "SEG_LIST"); v.resize(l.nret); since = l.next;
+            all.insert(all.end(), v.begin(), v.end());
+        } while (since);
+        return all;
+    }
+    hfs_ioc_chunk_move chunk_move(const std::vector<uint64_t>& ids) const {
+        hfs_ioc_chunk_move m{}; m.ids = reinterpret_cast<uintptr_t>(ids.data()); m.n = (uint32_t)ids.size();
+        call(HYPERFS_IOC_CHUNK_MOVE, m, "CHUNK_MOVE"); return m;
+    }
+    void sync() const { if (::syncfs(fd_) < 0) throw CtlError(errno, "syncfs"); }
     void drop_cached(uint64_t ino) const { hfs_ioc_ino i{ino}; call(HYPERFS_IOC_DROP_CACHED, i, "DROP_CACHED"); }
 
     static uint64_t ino_of(const std::string& path) {

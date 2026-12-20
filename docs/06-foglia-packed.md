@@ -60,7 +60,7 @@ La stima F6 era ottimista del 15 % circa: mancavano i 4,4 MB di metadati reali (
 
 ## Limiti dichiarati (non risolti)
 
-- **Nessun compattamento dei segmenti.** Un chunk morto libera spazio solo quando muore l'intero segmento (fino a 64 KiB): dopo molte cancellazioni il volume si frammenta. Servono un contatore di byte vivi e una compattazione in background.
+- ~~Nessun compattamento dei segmenti~~: risolto in F9 (vedi sotto). Resta da automatizzarlo nel demone.
 - **Servono run contigue** (fino a 16 blocchi) per i chunk nuovi: su un volume molto frammentato PACK puo' dare ENOSPC anche con spazio libero.
 - ~~Dizionari zstd non persistiti~~: risolto in F8 (vedi sotto).
 - Limiti: file da 1 byte a 16 MiB, 16384 chunk per file, niente file inline; chunk <= 64 KiB; la decompressione e' serializzata da un mutex per volume; ogni lettura di pagina decomprime il chunk (una cache degli ultimi chunk nel kernel non c'e').
@@ -101,7 +101,23 @@ Il dizionario e' stato addestrato sul corpus stesso (sintetico): il -20 % di F6 
 
 ## Limiti nuovi
 - Un solo dizionario per chunk e nessuna gerarchia: l'assegnazione ai gruppi dell'ipergrafo e' ancora manuale (`dict-train` sui file di un gruppo).
-- La ricompressione lascia byte morti nei segmenti (nessun compattamento): nella prova i segmenti passano da 270 a 369 a parita' di chunk. Lo spazio si libera solo a segmento intero morto: **il compattamento e' ora il passo piu' urgente**.
+- La ricompressione lascia byte morti nei segmenti: si recuperano con `hyperfs-ctl compact` (F9).
 - Il kernel non e' provato in VM con un dizionario corrotto (solo `fsck`/`dictstat` offline): il percorso di lettura verifica il crc32c e risponde EIO, ma non l'ho esercitato.
 - Id dizionari a 16 bit; `dict-del` non e' atomico rispetto a un `pack` concorrente che sceglie quel dizionario (il pack fallisce con ENOENT).
 - Politica "tutto PACKED tranne database e incomprimibili" **non ancora applicata** al demone (oggi esclude anche gli eseguibili e archivia i file incomprimibili con chunk grezzi).
+
+# F9: compattamento dei segmenti (20/12/2026)
+
+I file puntano ai chunk per **id** e non per posizione; i chunk puntano al segmento. Spostare i byte di un chunk tocca quindi solo il secondo livello (elemento CHUNK e contatori dei segmenti): nessun file, inode o elemento PACKED cambia.
+
+- **Meccanismo (kernel):** `HYPERFS_IOC_SEG_LIST` (segmenti con blocchi, chunk vivi, byte usati) e `HYPERFS_IOC_CHUNK_MOVE` (fino a 1024 id per chiamata). Per ogni chunk il kernel legge i byte memorizzati verificando il crc32c (se e' errato il chunk e' **saltato**, non toccato), li accoda al segmento aperto, aggiorna l'elemento CHUNK e i contatori dei due segmenti; un segmento senza chunk vivi si libera (blocchi disponibili dopo il commit, come ogni altra liberazione: copy-on-write). Un chunk gia' nel segmento aperto della transazione o senza posto/spazio e' saltato; il resto del gruppo prosegue.
+- **Politica (user space):** `hyperfs-ctl <mnt> compact [--min-dead %] [--max-seg n] [--dry-run]`: fa il commit, calcola per segmento i byte vivi (somma dei `comp_len`), seleziona i segmenti con spazio morto >= soglia (25 % predefinito) in ordine di spazio morto, sposta i loro chunk a gruppi di 256, fa `syncfs` ogni 16 segmenti per riavere spazio, ripete fino a 4 passate sui chunk saltati.
+- **Costo:** richiede spazio libero per i nuovi segmenti prima di liberare i vecchi; non viene eseguito senza riserva (`HFS_RESERVE_BLOCKS`).
+
+## Misure (corpus `rappresentativo`, VM)
+Archiviati tutti i 3376 file, cancellati 2 su 3: spazio dei segmenti 15,6 MB di cui **41,0 % morto** (239 segmenti); dopo `compact`: 149 segmenti, **3,8 % morto**; blocchi usati 4756 -> 3285 (-1471, 2177 chunk e 3,2 MB spostati); un secondo `compact` non trova nulla da fare; contenuto dei file superstiti identico a freddo, dopo rimontaggio e dopo modifica e riarchiviazione; `fsck` pulito. Stesso esito sul kernel di debug (KASAN/lockdep). Crash con riordino (63 punti) con `compact` e cancellazioni nel carico: tutti consistenti.
+
+## Limiti
+- Non e' un processo in background: il demone non lo lancia ancora (decisione di politica: quando, con quale soglia, con quale cortesia verso l'I/O).
+- Sposta chunk interi; non riordina i chunk di un file per contiguita' (ordine fisico = ordine di arrivo): il compattamento e' la sede naturale del posizionamento per localita' di lettura, ma oggi non lo fa.
+- Durante `compact` il modulo tiene il lock dell'albero per ogni gruppo di 256 chunk: latenza visibile per altre scritture (non misurata).

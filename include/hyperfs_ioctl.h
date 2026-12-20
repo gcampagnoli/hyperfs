@@ -174,7 +174,7 @@ struct hfs_ioc_dict_list { __u64 buf; __u32 max; __u32 nret; };	/* hfs_dict_info
 struct hfs_ioc_dict_read { __u64 buf; __u32 id; __u32 buflen; __u32 size; __u32 pad; };
 struct hfs_ioc_dict_del { __u32 id; __u32 pad; };			/* EBUSY se refs > 0 */
 
-struct hfs_chunk_info { __u64 id; __u32 raw_len, comp_len, refs; __u16 dict_id; __u8 codec; __u8 pad; };
+struct hfs_chunk_info { __u64 id; __u32 raw_len, comp_len, refs; __u16 dict_id; __u8 codec; __u8 pad; __u64 seg_start; __u32 seg_off; __u32 pad2; };
 /* Elenca i chunk con id >= since, in ordine di id; finito quando nret < max. next = id da cui riprendere. */
 struct hfs_ioc_chunk_list { __u64 since; __u64 buf; __u32 max; __u32 nret; __u64 next; };
 /* Contenuto decompresso di un chunk (verificato: crc32c e lunghezza). */
@@ -185,6 +185,16 @@ struct hfs_ioc_chunk_read { __u64 id; __u64 buf; __u32 buflen; __u32 len; };
  * segmento, aggiorna l'elemento CHUNK e i contatori dei dizionari. Nessun file cambia.
  */
 struct hfs_ioc_chunk_recomp { __u64 id; __u64 data; __u32 comp_len; __u16 dict_id; __u8 codec; __u8 pad; __u32 old_comp_len; __u32 pad2; };
+
+/*
+ * Compattamento dei segmenti. SEG_LIST elenca i segmenti (start >= since). CHUNK_MOVE sposta i chunk indicati
+ * nel segmento aperto copiando i byte memorizzati (crc32c verificato, nessuna modifica al contenuto): un segmento
+ * che resta senza chunk vivi viene liberato. Un chunk che sta nel segmento aperto della transazione corrente o che
+ * non si riesce a spostare (ENOSPC, EIO) e' saltato: il resto del gruppo prosegue.
+ */
+struct hfs_seg_info { __u64 start; __u32 nblocks, live, used, pad; };
+struct hfs_ioc_seg_list { __u64 since; __u64 buf; __u32 max; __u32 nret; __u64 next; };
+struct hfs_ioc_chunk_move { __u64 ids; __u32 n; __u32 moved; __u64 bytes_moved; __u32 skipped; __u32 pad; };
 
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
@@ -202,6 +212,8 @@ struct hfs_ioc_chunk_recomp { __u64 id; __u64 data; __u32 comp_len; __u16 dict_i
 #define HYPERFS_IOC_DICT_DEL		_IOW(HFS_IOC_MAGIC, 14, struct hfs_ioc_dict_del)
 #define HYPERFS_IOC_CHUNK_LIST		_IOWR(HFS_IOC_MAGIC, 15, struct hfs_ioc_chunk_list)
 #define HYPERFS_IOC_CHUNK_READ		_IOWR(HFS_IOC_MAGIC, 16, struct hfs_ioc_chunk_read)
+#define HYPERFS_IOC_SEG_LIST		_IOWR(HFS_IOC_MAGIC, 18, struct hfs_ioc_seg_list)
+#define HYPERFS_IOC_CHUNK_MOVE		_IOWR(HFS_IOC_MAGIC, 19, struct hfs_ioc_chunk_move)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
 #endif

@@ -1586,6 +1586,8 @@ static int do_chunk_list(struct super_block *sb, void __user *arg)
 			out[n].refs = le32_to_cpu(ci->refs);
 			out[n].dict_id = le16_to_cpu(ci->dict_id);
 			out[n].codec = ci->codec;
+			out[n].seg_start = le64_to_cpu(ci->seg_start);
+			out[n].seg_off = le32_to_cpu(ci->seg_off);
 			n++;
 		}
 		ret = hfs_cursor_next(&c);
@@ -1769,6 +1771,173 @@ out:
 	return ret;
 }
 
+static int do_seg_list(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_seg_list l;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_seg_info *out;
+	struct hfs_cursor c;
+	struct hfs_key key, want;
+	u32 n = 0;
+	int ret;
+
+	if (copy_from_user(&l, arg, sizeof(l)))
+		return -EFAULT;
+	if (!l.max || l.max > 8192)
+		return -EINVAL;
+	out = kvcalloc(l.max, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	want = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEGMENT_ITEM, l.since);
+	l.next = 0;
+	down_read(&sbi->tree_lock);
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	while (!ret) {
+		const struct hfs_segment_item *sg;
+		const void *data;
+		u32 len;
+
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (ret)
+			break;
+		if (le64_to_cpu(key.objectid) != HFS_CHUNK_OBJ || key.type != HFS_SEGMENT_ITEM)
+			break;
+		if (n == l.max) {
+			l.next = le64_to_cpu(key.offset);
+			break;
+		}
+		sg = data;
+		if (len == sizeof(*sg)) {
+			out[n].start = le64_to_cpu(key.offset);
+			out[n].nblocks = le32_to_cpu(sg->nblocks);
+			out[n].live = le32_to_cpu(sg->live);
+			out[n].used = le32_to_cpu(sg->used);
+			n++;
+		}
+		ret = hfs_cursor_next(&c);
+	}
+	hfs_cursor_release(&c);
+	up_read(&sbi->tree_lock);
+	if (ret == -ENOENT)
+		ret = 0;
+	if (!ret) {
+		l.nret = n;
+		if (copy_to_user(u64_to_user_ptr(l.buf), out, n * sizeof(*out)) || copy_to_user(arg, &l, sizeof(l)))
+			ret = -EFAULT;
+	}
+	kvfree(out);
+	return ret;
+}
+
+/* Sposta un chunk nel segmento aperto. 0 = spostato, 1 = saltato, <0 = errore dopo modifiche (abort gia' fatto). */
+static int chunk_move_one(struct super_block *sb, u64 id, u8 *buf, u64 *bytes)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_item ci;
+	struct hfs_oseg *o = &sbi->oseg;
+	struct runlist rl = {};
+	struct run run;
+	u64 oldseg, seg;
+	u32 comp, off;
+	bool planned = false;
+	int ret;
+
+	ret = chunk_get(sb, id, &ci);
+	if (ret)
+		return 1;
+	oldseg = le64_to_cpu(ci.seg_start);
+	comp = le32_to_cpu(ci.comp_len);
+	if (o->open && o->start == oldseg)
+		return 1;			/* gia' nel segmento aperto: si riprova dopo il commit */
+	if (chunk_read_stored(sb, &ci, buf))
+		return 1;			/* byte illeggibili o checksum errato: non si tocca */
+	if (!o->open || o->used + comp > o->nblocks * HFS_BLOCK_SIZE) {
+		u32 got, nblk = DIV_ROUND_UP(comp, HFS_BLOCK_SIZE);
+		u64 start;
+
+		if (sbi->free_blocks < HFS_RESERVE_BLOCKS + 16 + nblk)
+			return 1;
+		start = hfs_alloc_run(sb, nblk, HFS_SEG_MAX_BLOCKS, &got);
+		if (!start)
+			return 1;
+		run.start = start;
+		run.n = got;
+		rl.r = &run;
+		rl.cnt = 1;
+		planned = true;
+	}
+	ret = seg_place(sb, &rl, buf, comp, &seg, &off);
+	if (ret)
+		goto fail;
+	planned = false;
+	ret = seg_adjust_live(sb, seg, +1, off + comp);
+	if (ret)
+		goto fail;
+	ci.seg_start = cpu_to_le64(seg);
+	ci.seg_off = cpu_to_le32(off);
+	ret = chunk_put(sb, id, &ci);
+	if (!ret)
+		ret = seg_adjust_live(sb, oldseg, -1, 0);
+	if (ret)
+		goto fail;
+	*bytes += comp;
+	return 0;
+fail:
+	if (planned)
+		hfs_unalloc_run(sb, run.start, run.n);
+	hfs_abort(sb, "compattamento", ret);
+	return ret;
+}
+
+static int do_chunk_move(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_chunk_move m;
+	u64 *ids;
+	u8 *buf;
+	u32 i;
+	int ret;
+
+	if (copy_from_user(&m, arg, sizeof(m)))
+		return -EFAULT;
+	if (!m.n || m.n > 1024)
+		return -EINVAL;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	ids = kvmalloc_array(m.n, sizeof(*ids), GFP_KERNEL);
+	buf = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	if (!ids || !buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	if (copy_from_user(ids, u64_to_user_ptr(m.ids), m.n * sizeof(*ids))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	m.moved = m.skipped = 0;
+	m.bytes_moved = 0;
+	for (i = 0; i < m.n && !ret; i++) {
+		int r = chunk_move_one(sb, ids[i], buf, &m.bytes_moved);
+
+		if (r < 0)
+			ret = r;
+		else if (r)
+			m.skipped++;
+		else
+			m.moved++;
+	}
+	hfs_end(sb);
+	if (!ret && copy_to_user(arg, &m, sizeof(m)))
+		ret = -EFAULT;
+out:
+	kvfree(ids);
+	kvfree(buf);
+	return ret;
+}
+
 long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 {
 	switch (cmd) {
@@ -1790,6 +1959,10 @@ long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 		return do_chunk_read(sb, arg);
 	case HYPERFS_IOC_CHUNK_RECOMP:
 		return do_chunk_recomp(sb, arg);
+	case HYPERFS_IOC_SEG_LIST:
+		return do_seg_list(sb, arg);
+	case HYPERFS_IOC_CHUNK_MOVE:
+		return do_chunk_move(sb, arg);
 	}
 	return -ENOTTY;
 }

@@ -256,3 +256,7 @@ Prove: packed, daemon-pack, packcorpus (corpus sintetico 98 MB), reorder con PAC
 Dettagli in `docs/06-foglia-packed.md` (sezione F8). Elemento DICT immutabile con contatore dei riferimenti, ioctl DICT_*/CHUNK_*, ricompressione verificata dei chunk (`CHUNK_RECOMP`), `hyperfs-ctl dict-*`/`recompress`, `hyperfs-dictstat` (offline e a volume montato), uso dei dizionari in `hyperfsd`.
 Misura: corpus sintetico 17,19 -> 14,5 MB di chunk con un dizionario. Prove: dict (dist e debug), crash con riordino (63 punti), regressione.
 - NON fatto: compattamento dei segmenti (prossimo), politica "tutto PACKED tranne database/incomprimibili" nel demone, creazione automatica dei dizionari da parte del demone, snapshot, fase PLAIN di osservazione come criterio esplicito (oggi: isteresi sull'inattivita').
+
+## F9: compattamento dei segmenti (fatto, da automatizzare)
+Vedi `docs/06-foglia-packed.md` (sezione F9). `SEG_LIST`/`CHUNK_MOVE` nel kernel, `hyperfs-ctl compact`. Spazio morto 41 % -> 3,8 % nella prova di cancellazione; verde su dist, debug e crash con riordino.
+- NON fatto: compattamento lanciato dal demone, politica "tutto PACKED tranne database/incomprimibili", ordinamento dei chunk per localita' di lettura.

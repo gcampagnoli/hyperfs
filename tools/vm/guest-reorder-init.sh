@@ -33,6 +33,7 @@ while [ $n -lt ${ITER:-120} ]; do
     if [ $n -ge 3 ] && [ $n -le 9 ] && [ $n != 6 ]; then dd if=/bin/busybox bs=4096 skip=$((n * 20)) count=40 of=/mnt/churn/b_$n 2>/dev/null; /hyperfs-ctl /mnt pack /mnt/churn/b_$n >/dev/null 2>&1 && echo "BPACKOK b_$n"; sync; fi
     if [ $n = 6 ]; then /hyperfs-ctl /mnt dict-train d1 /bin/busybox >/dev/null 2>&1 && echo "DICTOK"; sync; fi
     if [ $((n % 10)) = 0 ] && [ $n -lt 60 ]; then /hyperfs-ctl /mnt recompress --max 8 >/dev/null 2>&1 && echo "RECOMPOK"; sync; fi
+    if [ $((n % 15)) = 0 ]; then rm -f /mnt/churn/b_3 /mnt/churn/b_4; /hyperfs-ctl /mnt compact --min-dead 5 >/dev/null 2>&1 && echo "COMPACTOK"; sync; fi
     if [ $n = 60 ]; then /hyperfs-ctl /mnt recompress --dict 0 --force >/dev/null 2>&1; sync; /hyperfs-ctl /mnt dict-del 1 >/dev/null 2>&1 && echo "DICTDELOK"; sync; fi
   fi
   d=/mnt/churn/d$((n % 7)); mkdir -p $d
