@@ -62,6 +62,34 @@ public:
         return p;
     }
     void unpack(uint64_t ino, uint64_t expect_gen) const { hfs_ioc_unpack u{ino, expect_gen, 0, 0}; call(HYPERFS_IOC_UNPACK, u, "UNPACK"); }
+    // Dizionari e chunk (richiedono CAP_SYS_ADMIN).
+    hfs_ioc_dict_add dict_add(const std::vector<uint8_t>& d, const std::string& label) const {
+        hfs_ioc_dict_add a{}; a.data = reinterpret_cast<uintptr_t>(d.data()); a.size = (uint32_t)d.size();
+        std::strncpy(reinterpret_cast<char*>(a.label), label.c_str(), sizeof a.label - 1);
+        call(HYPERFS_IOC_DICT_ADD, a, "DICT_ADD"); return a;
+    }
+    std::vector<hfs_dict_info> dict_list() const {
+        std::vector<hfs_dict_info> v(1024); hfs_ioc_dict_list l{}; l.buf = reinterpret_cast<uintptr_t>(v.data()); l.max = 1024;
+        call(HYPERFS_IOC_DICT_LIST, l, "DICT_LIST"); v.resize(l.nret); return v;
+    }
+    std::vector<uint8_t> dict_read(uint32_t id) const {
+        std::vector<uint8_t> b(32768); hfs_ioc_dict_read r{}; r.id = id; r.buf = reinterpret_cast<uintptr_t>(b.data()); r.buflen = (uint32_t)b.size();
+        call(HYPERFS_IOC_DICT_READ, r, "DICT_READ"); b.resize(r.size); return b;
+    }
+    void dict_del(uint32_t id) const { hfs_ioc_dict_del d{id, 0}; call(HYPERFS_IOC_DICT_DEL, d, "DICT_DEL"); }
+    // Chunk con id >= since; next != 0 se ce ne sono altri.
+    std::vector<hfs_chunk_info> chunk_list(uint64_t& since, uint32_t max = 4096) const {
+        std::vector<hfs_chunk_info> v(max); hfs_ioc_chunk_list l{}; l.since = since; l.buf = reinterpret_cast<uintptr_t>(v.data()); l.max = max;
+        call(HYPERFS_IOC_CHUNK_LIST, l, "CHUNK_LIST"); v.resize(l.nret); since = l.next; return v;
+    }
+    std::vector<uint8_t> chunk_read(uint64_t id) const {
+        std::vector<uint8_t> b(65536); hfs_ioc_chunk_read r{}; r.id = id; r.buf = reinterpret_cast<uintptr_t>(b.data()); r.buflen = (uint32_t)b.size();
+        call(HYPERFS_IOC_CHUNK_READ, r, "CHUNK_READ"); b.resize(r.len); return b;
+    }
+    hfs_ioc_chunk_recomp chunk_recomp(uint64_t id, uint16_t dict_id, uint8_t codec, const std::vector<uint8_t>& data) const {
+        hfs_ioc_chunk_recomp r{}; r.id = id; r.dict_id = dict_id; r.codec = codec; r.data = reinterpret_cast<uintptr_t>(data.data()); r.comp_len = (uint32_t)data.size();
+        call(HYPERFS_IOC_CHUNK_RECOMP, r, "CHUNK_RECOMP"); return r;
+    }
     void drop_cached(uint64_t ino) const { hfs_ioc_ino i{ino}; call(HYPERFS_IOC_DROP_CACHED, i, "DROP_CACHED"); }
 
     static uint64_t ino_of(const std::string& path) {

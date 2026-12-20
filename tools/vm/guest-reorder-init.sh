@@ -29,6 +29,11 @@ while [ $n -lt ${ITER:-120} ]; do
     # foglia PACKED: archivia il file durevole ogni 3 giri e ripristina quello del giro prima (le transizioni avvengono anche sotto crash)
     if [ $((n % 3)) = 0 ]; then /hyperfs-ctl /mnt pack /mnt/durable/f_$n >/dev/null 2>&1 && echo "PACKOK f_$n"; sync; fi
     if [ $((n % 3)) = 1 ] && [ $n -gt 3 ]; then /hyperfs-ctl /mnt unpack /mnt/durable/f_$((n-1)) >/dev/null 2>&1 && echo "UNPACKOK f_$((n-1))"; sync; fi
+    # dizionari persistiti: creazione, ricompressione in blocchi, ritorno a zstd semplice ed eliminazione (anche queste sotto crash)
+    if [ $n -ge 3 ] && [ $n -le 9 ] && [ $n != 6 ]; then dd if=/bin/busybox bs=4096 skip=$((n * 20)) count=40 of=/mnt/churn/b_$n 2>/dev/null; /hyperfs-ctl /mnt pack /mnt/churn/b_$n >/dev/null 2>&1 && echo "BPACKOK b_$n"; sync; fi
+    if [ $n = 6 ]; then /hyperfs-ctl /mnt dict-train d1 /bin/busybox >/dev/null 2>&1 && echo "DICTOK"; sync; fi
+    if [ $((n % 10)) = 0 ] && [ $n -lt 60 ]; then /hyperfs-ctl /mnt recompress --max 8 >/dev/null 2>&1 && echo "RECOMPOK"; sync; fi
+    if [ $n = 60 ]; then /hyperfs-ctl /mnt recompress --dict 0 --force >/dev/null 2>&1; sync; /hyperfs-ctl /mnt dict-del 1 >/dev/null 2>&1 && echo "DICTDELOK"; sync; fi
   fi
   d=/mnt/churn/d$((n % 7)); mkdir -p $d
   for k in 1 2 3 4 5 6; do

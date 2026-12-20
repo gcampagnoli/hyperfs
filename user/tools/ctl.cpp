@@ -1,6 +1,7 @@
 // hyperfs-ctl: riga di comando sopra hfs::Control.
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 #include "hyperfs_ctl.hpp"
@@ -14,7 +15,10 @@ static int usage() {
         "uso: hyperfs-ctl <punto-di-montaggio> <comando> ...\n"
         "  info | telemetry on|off | events [da] | stats <file> | class <file> <n>\n"
         "  swap <file> <file-appoggio> | promote <file> | drop-cache <file>\n"
-        "  pack <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n");
+        "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
+        "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
+        "  dict-add <file-dizionario> [etichetta] | dict-list | dict-del <id> | dict-get <id> <file>\n"
+        "  recompress [--dict <id>] [--max <n>] [--min-gain <percento>] [--force]   ricomprime i chunk con i dizionari (stesso contenuto)\n");
     return 2;
 }
 
@@ -33,6 +37,7 @@ int main(int argc, char** argv) try {
         printf("supporto: %s%s\n", i.profile_measured ? "misurato" : "non misurato", i.rotational ? ", rotante" : "");
         printf("PACKED: %llu file, %llu chunk (%llu riferimenti), %llu byte decompressi, %llu memorizzati\n", (unsigned long long)i.packed_files,
                (unsigned long long)i.chunks, (unsigned long long)i.chunk_refs, (unsigned long long)i.chunk_raw_bytes, (unsigned long long)i.chunk_stored_bytes);
+        printf("dizionari: %u (%llu byte)\n", i.dicts, (unsigned long long)i.dict_bytes);
     } else if (cmd == "telemetry") {
         c.telemetry(path(3) == "on");
     } else if (cmd == "events") {
@@ -58,9 +63,12 @@ int main(int argc, char** argv) try {
         auto ino = Control::ino_of(path(3));
         c.swap_leaf(ino, c.stats(ino).gen, Control::ino_of(path(4)));
     } else if (cmd == "pack") {
-        std::string f = path(3);
+        bool nodict = path(3) == "--no-dict";
+        std::string f = path(nodict ? 4 : 3);
         auto content = read_whole_file(f);
-        auto plan = make_pack_plan(content);
+        std::unique_ptr<DictSet> ds;
+        if (!nodict) ds = DictSet::load(c);
+        auto plan = make_pack_plan(content, 3, 0.05, ds.get());
         auto ino = Control::ino_of(f);
         auto r = c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data);
         printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati\n", plan.chunks.size(),
@@ -71,6 +79,69 @@ int main(int argc, char** argv) try {
         auto plan = make_pack_plan(read_whole_file(donor));
         auto ino = Control::ino_of(f);
         try { c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data); printf("ERRORE: il kernel ha accettato un piano falso\n"); return 3; }
+        catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
+    } else if (cmd == "dict-train") {
+        std::string label = path(3);
+        std::vector<std::vector<uint8_t>> files;
+        for (int i = 4; i < argc; i++) files.push_back(read_whole_file(argv[i]));
+        if (files.empty()) throw std::runtime_error("servono dei file di esempio");
+        auto d = train_dict(files);
+        auto r = c.dict_add(d, label);
+        printf("dizionario %u (%zu byte)%s\n", r.id, d.size(), r.existed ? " gia' presente" : " creato");
+    } else if (cmd == "dict-add") {
+        auto r = c.dict_add(read_whole_file(path(3)), argc > 4 ? argv[4] : "");
+        printf("dizionario %u%s\n", r.id, r.existed ? " gia' presente" : " creato");
+    } else if (cmd == "dict-list") {
+        for (auto& d : c.dict_list())
+            printf("%u  %u byte  chunk %u  DictID %u  creato %llu  '%.24s'\n", d.id, d.size, d.refs, d.zdict_id, (unsigned long long)(d.created_ns / 1000000000), (const char*)d.label);
+    } else if (cmd == "dict-del") {
+        c.dict_del((uint32_t)atoi(path(3).c_str()));
+    } else if (cmd == "dict-get") {
+        auto b = c.dict_read((uint32_t)atoi(path(3).c_str()));
+        FILE* f = fopen(path(4).c_str(), "wb"); if (!f) throw std::runtime_error("apertura fallita"); fwrite(b.data(), 1, b.size(), f); fclose(f);
+    } else if (cmd == "recompress") {
+        int only = -1; unsigned maxn = ~0u; double mg = 3.0; bool force = false;
+        for (int i = 3; i < argc; i++) {
+            std::string o = argv[i];
+            if (o == "--dict") only = atoi(path(++i).c_str());
+            else if (o == "--max") maxn = (unsigned)atoi(path(++i).c_str());
+            else if (o == "--force") force = true;
+            else if (o == "--min-gain") mg = atof(path(++i).c_str());
+            else throw std::runtime_error("opzione sconosciuta: " + o);
+        }
+        auto ds = DictSet::load(c);
+        uint64_t since = 0, seen = 0, done = 0, before = 0, after = 0; unsigned fails = 0;
+        for (;;) {
+            auto v = c.chunk_list(since);
+            for (auto& ci : v) {
+                if (done >= maxn) break;
+                seen++;
+                if (ci.codec != HFS_CODEC_ZSTD) continue;
+                auto raw = c.chunk_read(ci.id);
+                uint16_t used = 0;
+                std::vector<uint8_t> z;
+                if (only >= 0) {
+                    DictSet tmp;                                 // solo il dizionario richiesto (puntatori presi in prestito)
+                    for (auto& e : ds->v) if (e.id == only) tmp.v.push_back(e);
+                    z = zstd_best(raw, 3, &tmp, &used);
+                    tmp.v.clear();
+                } else z = zstd_best(raw, 3, ds.get(), &used);
+                if (used == ci.dict_id || (!force && z.size() >= ci.comp_len * (1.0 - mg / 100.0))) continue;
+                try { auto r = c.chunk_recomp(ci.id, used, HFS_CODEC_ZSTD, z); before += r.old_comp_len; after += z.size(); done++; }
+                catch (const CtlError& e) { fails++; if (fails < 5) fprintf(stderr, "chunk %llu: %s\n", (unsigned long long)ci.id, e.what()); }
+            }
+            if (!since || done >= maxn) break;
+        }
+        printf("chunk visti %llu, ricompressi %llu, errori %u, byte %llu -> %llu\n", (unsigned long long)seen, (unsigned long long)done, fails,
+               (unsigned long long)before, (unsigned long long)after);
+    } else if (cmd == "recomp-lie") {
+        // prova negativa: si offre per il primo chunk un contenuto compresso DIVERSO; il kernel deve rifiutare (EILSEQ)
+        uint64_t since = 0; auto v = c.chunk_list(since, 1);
+        if (v.empty()) throw std::runtime_error("nessun chunk");
+        std::vector<uint8_t> fake(v[0].raw_len, 0x5a);
+        std::vector<uint8_t> z(ZSTD_compressBound(fake.size()));
+        size_t n = ZSTD_compress(z.data(), z.size(), fake.data(), fake.size(), 3); z.resize(n);
+        try { c.chunk_recomp(v[0].id, 0, HFS_CODEC_ZSTD, z); printf("ERRORE: il kernel ha accettato una ricompressione falsa\n"); return 3; }
         catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
     } else if (cmd == "unpack") {
         auto ino = Control::ino_of(path(3));

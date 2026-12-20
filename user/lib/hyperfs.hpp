@@ -98,12 +98,15 @@ public:
     Bytes read_chunk(u64 id, hfs_chunk_item* ci = nullptr) const;
     // Byte memorizzati (compressi) di un chunk, con verifica del crc32c.
     Bytes read_chunk_stored(const hfs_chunk_item& ci) const;
+    // Dizionario zstd persistito (verifica magic, dimensione e crc32c); in cache.
+    const Bytes& read_dict(u32 id, hfs_dict_item* di = nullptr) const;
 
 private:
     void scan_node(u64 blocknr, int expect_level, const Key& lo,
                    const std::function<bool(const Key&, std::span<const u8>)>& cb, bool& go) const;
     Image& img_;
     hfs_super_block sb_{};
+    mutable std::map<u32, Bytes> dicts_;
 };
 
 // ---------------------------------------------------------------- scrittura offline

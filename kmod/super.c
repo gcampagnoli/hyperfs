@@ -149,6 +149,8 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sbi)
 		return -ENOMEM;
 	mutex_init(&sbi->zlock);
+	mutex_init(&sbi->dlock);
+	xa_init(&sbi->ddicts);
 	sbi->sb = sb;
 	init_rwsem(&sbi->tree_lock);
 	spin_lock_init(&sbi->ev_lock);

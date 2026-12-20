@@ -251,3 +251,8 @@ legge con decompressione e crc32c per chunk, **verifica byte per byte ogni chunk
 Prove: packed, daemon-pack, packcorpus (corpus sintetico 98 MB), reorder con PACK/UNPACK, regressione completa, kernel di debug; correzione preesistente `migrate_folio`.
 - NON fatto: compattamento dei segmenti, dizionari zstd persistiti, cache di chunk nel kernel, confini di condivisione fra utenti, misure di energia/usura, demone sotto pressione di memoria.
 - `hyperfs-ctl` e' ora dinamico (dipende da zstd/BLAKE3 tramite libhyperfs): gli initramfs copiano le librerie con `ldd` (anche piatte in `/lib64`).
+
+## F8: dizionari zstd persistiti e `hyperfs-dictstat` (fatto)
+Dettagli in `docs/06-foglia-packed.md` (sezione F8). Elemento DICT immutabile con contatore dei riferimenti, ioctl DICT_*/CHUNK_*, ricompressione verificata dei chunk (`CHUNK_RECOMP`), `hyperfs-ctl dict-*`/`recompress`, `hyperfs-dictstat` (offline e a volume montato), uso dei dizionari in `hyperfsd`.
+Misura: corpus sintetico 17,19 -> 14,5 MB di chunk con un dizionario. Prove: dict (dist e debug), crash con riordino (63 punti), regressione.
+- NON fatto: compattamento dei segmenti (prossimo), politica "tutto PACKED tranne database/incomprimibili" nel demone, creazione automatica dei dizionari da parte del demone, snapshot, fase PLAIN di osservazione come criterio esplicito (oggi: isteresi sull'inattivita').

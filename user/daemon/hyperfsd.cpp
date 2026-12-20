@@ -173,6 +173,8 @@ public:
 private:
     Config cfg_;
     Control ctl_;
+    std::unique_ptr<DictSet> dicts_;
+    size_t dicts_sig_ = 0;
     Throttle th_;
     std::unordered_map<uint64_t, Tracked> files_;
     std::unordered_map<uint64_t, std::string> paths_;
@@ -247,6 +249,21 @@ private:
         } catch (const std::exception&) {}
     }
 
+    // Dizionari persistiti nel volume (immutabili): si ricaricano se ne compare uno nuovo o ne sparisce uno.
+    const DictSet* dicts() {
+        try {
+            auto info = ctl_.dict_list();
+            size_t sig = info.size();
+            for (auto& d : info) sig = sig * 1000003u + d.id * 31u + d.crc;
+            if (!dicts_ || sig != dicts_sig_) {
+                dicts_ = DictSet::load(ctl_);
+                dicts_sig_ = sig;
+                log("dizionari del volume: %zu", dicts_->v.size());
+            }
+        } catch (const std::exception&) { return nullptr; }   // senza CAP_SYS_ADMIN o modulo senza dizionari: si archivia senza
+        return dicts_.get();
+    }
+
     bool apply_archive(uint64_t ino, Tracked& t) {
         try {
             auto st = ctl_.stats(ino);
@@ -254,7 +271,7 @@ private:
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
             auto content = read_whole(t.path);
             if (content.empty()) { t.no_pack = true; return false; }
-            auto plan = make_pack_plan(content);
+            auto plan = make_pack_plan(content, 3, 0.05, dicts());
             // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
             // si rilegge dopo. Se un'applicazione scrive nel frattempo il kernel lo vede (contenuto diverso: EILSEQ).
             st = ctl_.stats(ino);

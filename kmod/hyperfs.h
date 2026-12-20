@@ -68,6 +68,10 @@ struct hfs_sb_info {
 		u8 *buf;			/* HFS_SEG_MAX_BLOCKS * 4096 */
 	} oseg;
 	u64 st_chunks, st_chunk_refs, st_chunk_raw, st_chunk_stored, st_packed_files;
+	struct mutex dlock;			/* cache dei dizionari di decompressione */
+	struct xarray ddicts;			/* dict_id -> struct hfs_ddict */
+	u32 st_dicts;
+	u64 st_dict_bytes;
 
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */
 	spinlock_t ev_lock;

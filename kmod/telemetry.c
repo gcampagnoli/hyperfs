@@ -136,6 +136,8 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.chunk_raw_bytes = sbi->st_chunk_raw;
 	i.chunk_stored_bytes = sbi->st_chunk_stored;
 	i.packed_files = sbi->st_packed_files;
+	i.dicts = sbi->st_dicts;
+	i.dict_bytes = sbi->st_dict_bytes;
 	up_read(&sbi->tree_lock);
 	i.block_size = HFS_BLOCK_SIZE;
 	i.telemetry = READ_ONCE(sbi->tele_on);
@@ -453,6 +455,13 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return do_drop(sb, uarg);
 	case HYPERFS_IOC_PACK:
 	case HYPERFS_IOC_UNPACK:
+	case HYPERFS_IOC_DICT_ADD:
+	case HYPERFS_IOC_DICT_LIST:
+	case HYPERFS_IOC_DICT_READ:
+	case HYPERFS_IOC_DICT_DEL:
+	case HYPERFS_IOC_CHUNK_LIST:
+	case HYPERFS_IOC_CHUNK_READ:
+	case HYPERFS_IOC_CHUNK_RECOMP:
 		return hfs_pack_ioctl(sb, cmd, uarg);
 	}
 	return -ENOTTY;

@@ -351,6 +351,7 @@ struct Fsck {
         std::set<u64> xattr_owners;
         std::map<u64, hfs_chunk_item> chunks;           // foglia PACKED
         std::map<u64, hfs_segment_item> segs;
+        std::map<u64, hfs_dict_item> dicts;
         std::map<u64, u64> chunk_refs;                  // riferimenti contati dagli elementi PACKED
         std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> packed;   // ino -> (offset, riferimenti)
         struct DE { u64 dir, ino; u8 ftype; };
@@ -397,6 +398,9 @@ struct Fsck {
                 hfs_chunk_item ci; std::memcpy(&ci, d.data(), sizeof ci);
                 if (chunk_id(ci.hash) != k.offset) err("chunk " + std::to_string(k.offset) + ": id diverso dall'impronta");
                 chunks[k.offset] = ci; break;
+            case HFS_DICT_ITEM:
+                if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_dict_item) || !k.offset || k.offset > 0xffff) { err("elemento DICT malformato"); break; }
+                hfs_dict_item di; std::memcpy(&di, d.data(), sizeof di); dicts[k.offset] = di; break;
             case HFS_SEGMENT_ITEM:
                 if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_segment_item)) { err("elemento SEGMENT malformato"); break; }
                 hfs_segment_item sg; std::memcpy(&sg, d.data(), sizeof sg); segs[k.offset] = sg; break;
@@ -466,7 +470,10 @@ struct Fsck {
                 }
                 if (pos != in.size) err(w + ": i chunk coprono " + std::to_string(pos) + " byte invece di " + std::to_string(in.size));
                 u64 want_nb = (comp + 511) / 512 * 512;
-                if (in.nbytes != want_nb) err(w + ": nbytes " + std::to_string(in.nbytes) + " invece di " + std::to_string(want_nb));
+                // nbytes di un file PACKED e' informativo: fotografa lo spazio memorizzato al momento dell'archiviazione; la
+                // ricompressione di un chunk condiviso non aggiorna tutti i file che lo usano. Si controlla solo che sia plausibile.
+                if (in.nbytes > 2 * (in.size + 511) / 512 * 512 + 4096) err(w + ": nbytes " + std::to_string(in.nbytes) + " implausibile");
+
                 continue;
             }
             if (packed.count(ino)) err(w + ": elementi PACKED in un inode non PACKED");
@@ -503,13 +510,23 @@ struct Fsck {
         // foglia PACKED: chunk, segmenti, riferimenti
         for (auto& [ino, v] : packed) if (!inodes.count(ino)) err("elementi PACKED di un inode inesistente: " + std::to_string(ino));
         {
-            std::map<u64, u64> seg_live;
+            std::map<u64, u64> seg_live, dict_refs;
             std::map<u64, std::vector<std::pair<u32, u32>>> seg_chunks;
+            for (auto& [id, di] : dicts) {
+                std::string w = "dizionario " + std::to_string(id);
+                for (u64 i = 0; i < di.nblocks; i++) claim(di.start + i, 4, w);
+                try {
+                    const Bytes& b = r.read_dict(u32(id));
+                    uint32_t zid; std::memcpy(&zid, b.data() + 4, 4);
+                    if (zid != di.zdict_id) err(w + ": DictID diverso dall'intestazione zstd");
+                } catch (Error& e) { err(w + ": " + e.what()); }
+            }
             for (auto& [id, ci] : chunks) {
                 std::string w = "chunk " + std::to_string(id);
                 u64 want = chunk_refs.count(id) ? chunk_refs[id] : 0;
                 if (ci.refs != want) err(w + ": refs " + std::to_string(ci.refs) + " invece di " + std::to_string(want));
                 if (!want) err(w + ": nessun riferimento (dovrebbe essere stato eliminato)");
+                if (ci.dict_id) { if (!dicts.count(ci.dict_id)) err(w + ": dizionario " + std::to_string(ci.dict_id) + " inesistente"); dict_refs[ci.dict_id]++; }
                 auto sg = segs.find(ci.seg_start);
                 if (sg == segs.end()) { err(w + ": segmento " + std::to_string(ci.seg_start) + " inesistente"); continue; }
                 if (u64(ci.seg_off) + ci.comp_len > u64(sg->second.nblocks) * HFS_BLOCK_SIZE) err(w + ": esce dal segmento");
@@ -518,6 +535,8 @@ struct Fsck {
                 seg_chunks[ci.seg_start].push_back({u32(ci.seg_off), u32(ci.comp_len)});
                 try { r.read_chunk(id); } catch (Error& e) { err(w + ": " + e.what()); }
             }
+            for (auto& [id, di] : dicts)
+                if (di.refs != dict_refs[id]) err("dizionario " + std::to_string(id) + ": refs " + std::to_string(di.refs) + " invece di " + std::to_string(dict_refs[id]));
             for (auto& [start, sg] : segs) {
                 std::string w = "segmento " + std::to_string(start);
                 if (!sg.nblocks || sg.nblocks > HFS_SEG_MAX_BLOCKS) err(w + ": nblocks " + std::to_string(sg.nblocks) + " non valido");
@@ -528,7 +547,7 @@ struct Fsck {
                 for (size_t i = 1; i < v.size(); i++) if (v[i].first < v[i-1].first + v[i-1].second) err(w + ": chunk sovrapposti");
             }
             u64 files = 0; for (auto& [ino, in] : inodes) if (in.leaf_type == HFS_LEAF_PACKED) files++;
-            if (files || !chunks.empty()) printf("PACKED: %llu file, %zu chunk, %zu segmenti\n", (unsigned long long)files, chunks.size(), segs.size());
+            if (files || !chunks.empty()) printf("PACKED: %llu file, %zu chunk, %zu segmenti, %zu dizionari\n", (unsigned long long)files, chunks.size(), segs.size(), dicts.size());
         }
         // raggiungibilita' delle directory
         for (auto& [ino, in] : inodes) {
@@ -582,7 +601,10 @@ static int cmd_dump(std::vector<std::string> a) {
             for (auto& x : parse_xattrs(d)) printf("  XATTR %s (%zu byte)", x.name.c_str(), x.value.size());
         } else if (k.type == HFS_CHUNK_ITEM && d.size() == sizeof(hfs_chunk_item)) {
             hfs_chunk_item c; std::memcpy(&c, d.data(), sizeof c);
-            printf("  CHUNK raw=%u comp=%u codec=%u refs=%u seg=%llu+%u", c.raw_len, c.comp_len, c.codec, c.refs, (unsigned long long)c.seg_start, c.seg_off);
+            printf("  CHUNK raw=%u comp=%u codec=%u dict=%u refs=%u seg=%llu+%u", c.raw_len, c.comp_len, c.codec, c.dict_id, c.refs, (unsigned long long)c.seg_start, c.seg_off);
+        } else if (k.type == HFS_DICT_ITEM && d.size() == sizeof(hfs_dict_item)) {
+            hfs_dict_item x; std::memcpy(&x, d.data(), sizeof x);
+            printf("  DICT size=%u refs=%u zdict=%u blocchi=%u+%llu etichetta='%.24s'", x.size, x.refs, x.zdict_id, x.nblocks, (unsigned long long)x.start, (const char*)x.label);
         } else if (k.type == HFS_SEGMENT_ITEM && d.size() == sizeof(hfs_segment_item)) {
             hfs_segment_item g; std::memcpy(&g, d.data(), sizeof g);
             printf("  SEGMENT nblocks=%u live=%u used=%u", g.nblocks, g.live, g.used);

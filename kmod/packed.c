@@ -57,8 +57,159 @@ static int seg_put(struct super_block *sb, u64 start, const struct hfs_segment_i
 	return hfs_item_replace(sb, &k, sg, sizeof(*sg));
 }
 
+/* ------------------------------------------------------------------ dizionari */
+struct hfs_ddict {
+	zstd_ddict *dd;
+	void *buf;
+};
+
+static void *zmem_alloc(void *opaque, size_t size) { return kvmalloc(size, GFP_NOFS); }
+static void zmem_free(void *opaque, void *p) { kvfree(p); }
+
+static int dict_get(struct super_block *sb, u32 id, struct hfs_dict_item *di)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_DICT_ITEM, id);
+	u32 len;
+	int ret = hfs_item_get(sb, &k, di, sizeof(*di), &len);
+
+	if (ret == -EOVERFLOW || (!ret && len != sizeof(*di)))
+		return -EUCLEAN;
+	return ret;
+}
+
+static int dict_put(struct super_block *sb, u32 id, const struct hfs_dict_item *di)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_DICT_ITEM, id);
+
+	return hfs_item_replace(sb, &k, di, sizeof(*di));
+}
+
+/* Byte di un dizionario (buf: almeno size byte); verifica crc32c e posizione. */
+static int dict_read_bytes(struct super_block *sb, const struct hfs_dict_item *di, u8 *buf)
+{
+	u32 size = le32_to_cpu(di->size), nb = le32_to_cpu(di->nblocks), b, done = 0;
+	u64 start = le64_to_cpu(di->start);
+
+	if (!size || size > HFS_MAX_DICT || nb != DIV_ROUND_UP(size, HFS_BLOCK_SIZE) || start < HFS_FIRST_DATA_BLOCK ||
+	    start + nb > HFS_SB(sb)->total_blocks)
+		return -EUCLEAN;
+	for (b = 0; b < nb; b++) {
+		struct buffer_head *bh = sb_bread(sb, start + b);
+		u32 n = min_t(u32, HFS_BLOCK_SIZE, size - done);
+
+		if (!bh)
+			return -EIO;
+		memcpy(buf + done, bh->b_data, n);
+		brelse(bh);
+		done += n;
+	}
+	if (crc32c(~0u, buf, size) != le32_to_cpu(di->crc)) {
+		pr_err_ratelimited("hyperfs: CHECKSUM DIZIONARIO ERRATO (blocco %llu)\n", start);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* Dizionario di decompressione in cache (tree_lock tenuto). */
+static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_dict_item di;
+	struct hfs_ddict *d;
+	zstd_custom_mem cm = { .customAlloc = zmem_alloc, .customFree = zmem_free, .opaque = NULL };
+	void *buf;
+	int ret;
+
+	mutex_lock(&sbi->dlock);
+	d = xa_load(&sbi->ddicts, id);
+	if (d)
+		goto out;
+	ret = dict_get(sb, id, &di);
+	if (ret) {
+		d = ERR_PTR(ret == -ENOENT ? -ENOENT : ret);
+		goto out;
+	}
+	buf = kvmalloc(le32_to_cpu(di.size), GFP_NOFS);
+	d = kzalloc(sizeof(*d), GFP_NOFS);
+	if (!buf || !d) {
+		kvfree(buf);
+		kfree(d);
+		d = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+	ret = dict_read_bytes(sb, &di, buf);
+	if (!ret) {
+		d->dd = zstd_create_ddict_byreference(buf, le32_to_cpu(di.size), cm);
+		if (!d->dd)
+			ret = -EUCLEAN;
+	}
+	if (!ret)
+		ret = xa_err(xa_store(&sbi->ddicts, id, d, GFP_NOFS));
+	if (ret) {
+		if (d->dd)
+			zstd_free_ddict(d->dd);
+		kvfree(buf);
+		kfree(d);
+		d = ERR_PTR(ret);
+		goto out;
+	}
+	d->buf = buf;
+out:
+	mutex_unlock(&sbi->dlock);
+	return d;
+}
+
+static void ddict_drop(struct hfs_sb_info *sbi, u32 id)
+{
+	struct hfs_ddict *d;
+
+	mutex_lock(&sbi->dlock);
+	d = xa_erase(&sbi->ddicts, id);
+	mutex_unlock(&sbi->dlock);
+	if (d) {
+		zstd_free_ddict(d->dd);
+		kvfree(d->buf);
+		kfree(d);
+	}
+}
+
+static void ddict_drop_all(struct hfs_sb_info *sbi)
+{
+	unsigned long id;
+	struct hfs_ddict *d;
+
+	xa_for_each(&sbi->ddicts, id, d) {
+		zstd_free_ddict(d->dd);
+		kvfree(d->buf);
+		kfree(d);
+	}
+	xa_destroy(&sbi->ddicts);
+}
+
+/* Somma delta ai riferimenti del dizionario (id != 0). */
+static int dict_adjust(struct super_block *sb, u32 id, int delta)
+{
+	struct hfs_dict_item di;
+	u32 refs;
+	int ret;
+
+	if (!id)
+		return 0;
+	ret = dict_get(sb, id, &di);
+	if (ret == -ENOENT)
+		return -EUCLEAN;
+	if (ret)
+		return ret;
+	refs = le32_to_cpu(di.refs);
+	if (delta < 0 && !refs)
+		return -EUCLEAN;
+	di.refs = cpu_to_le32(refs + delta);
+	return dict_put(sb, id, &di);
+}
+
 /* ------------------------------------------------------------------ decodifica */
-static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void *src, u32 src_len)
+static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void *src, u32 src_len,
+		    const struct hfs_ddict *dd)
 {
 	zstd_dctx *ctx;
 	size_t r;
@@ -78,7 +229,10 @@ static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void 
 		ret = -ENOMEM;
 		goto out;
 	}
-	r = zstd_decompress_dctx(ctx, dst, dst_len, src, src_len);
+	if (dd)
+		r = zstd_decompress_using_ddict(ctx, dst, dst_len, src, src_len, dd->dd);
+	else
+		r = zstd_decompress_dctx(ctx, dst, dst_len, src, src_len);
 	if (zstd_is_error(r) || r != dst_len)
 		ret = -EUCLEAN;
 out:
@@ -86,18 +240,25 @@ out:
 	return ret;
 }
 
-/* Decomprime una sequenza di byte memorizzati. tmp: HFS_MAX_CHUNK byte di appoggio (puo' essere NULL se RAW). */
-static int decode_bytes(struct hfs_sb_info *sbi, u8 codec, const u8 *comp, u32 comp_len, u8 *raw, u32 raw_len)
+/* Decomprime una sequenza di byte memorizzati (tree_lock tenuto, per leggere il dizionario). */
+static int decode_bytes(struct super_block *sb, u8 codec, u32 dict_id, const u8 *comp, u32 comp_len, u8 *raw, u32 raw_len)
 {
+	struct hfs_ddict *dd = NULL;
+
 	if (codec == HFS_CODEC_RAW) {
-		if (comp_len != raw_len)
+		if (comp_len != raw_len || dict_id)
 			return -EUCLEAN;
 		memcpy(raw, comp, raw_len);
 		return 0;
 	}
 	if (codec != HFS_CODEC_ZSTD)
 		return -EUCLEAN;
-	return zstd_dec(sbi, raw, raw_len, comp, comp_len);
+	if (dict_id) {
+		dd = ddict_get(sb, dict_id);
+		if (IS_ERR(dd))
+			return PTR_ERR(dd);
+	}
+	return zstd_dec(HFS_SB(sb), raw, raw_len, comp, comp_len, dd);
 }
 
 /* Legge i byte memorizzati del chunk (tree_lock in lettura o scrittura) e ne verifica il crc32c. */
@@ -139,7 +300,7 @@ static int chunk_decode(struct super_block *sb, const struct hfs_chunk_item *ci,
 	ret = chunk_read_stored(sb, ci, tmp);
 	if (ret)
 		return ret;
-	return decode_bytes(HFS_SB(sb), ci->codec, tmp, le32_to_cpu(ci->comp_len), raw, rl);
+	return decode_bytes(sb, ci->codec, le16_to_cpu(ci->dict_id), tmp, le32_to_cpu(ci->comp_len), raw, rl);
 }
 
 /* ------------------------------------------------------------------ segmento aperto */
@@ -155,6 +316,7 @@ void hfs_packed_free(struct hfs_sb_info *sbi)
 	sbi->oseg.buf = NULL;
 	kvfree(sbi->zws);
 	sbi->zws = NULL;
+	ddict_drop_all(sbi);
 }
 
 /* Chiude il segmento aperto: restituisce i blocchi in coda mai usati (o tutto il segmento se non ha chunk vivi). */
@@ -296,6 +458,9 @@ static int chunk_deref(struct super_block *sb, u64 id)
 		sbi->st_chunks--;
 		sbi->st_chunk_raw -= le32_to_cpu(ci.raw_len);
 		sbi->st_chunk_stored -= le32_to_cpu(ci.comp_len);
+		ret = dict_adjust(sb, le16_to_cpu(ci.dict_id), -1);
+		if (ret)
+			return ret;
 		return seg_adjust_live(sb, le64_to_cpu(ci.seg_start), -1, 0);
 	}
 }
@@ -824,7 +989,8 @@ static int do_pack(struct super_block *sb, void __user *arg)
 		struct hfs_pack_chunk *c = &s.pc[i];
 
 		if (!c->raw_len || c->raw_len > HFS_MAX_CHUNK || c->comp_len > HFS_MAX_CHUNK || c->codec > HFS_CODEC_ZSTD ||
-		    (c->comp_len && c->codec == HFS_CODEC_RAW && c->comp_len != c->raw_len))
+		    (c->comp_len && c->codec == HFS_CODEC_RAW && c->comp_len != c->raw_len) ||
+		    (c->dict_id && c->codec != HFS_CODEC_ZSTD))
 			goto out;
 		s.doff[i] = doff;
 		doff += c->comp_len;
@@ -875,7 +1041,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 				goto out;
 			}
 			/* il confronto con i byte del file si fa sul chunk di riferimento: ricostruiscilo */
-			ret = decode_bytes(sbi, s.pc[j].codec, s.dbuf + s.doff[j], s.pc[j].comp_len, raw, s.pc[j].raw_len);
+			ret = decode_bytes(sb, s.pc[j].codec, s.pc[j].dict_id, s.dbuf + s.doff[j], s.pc[j].comp_len, raw, s.pc[j].raw_len);
 			if (ret)
 				goto out;
 			if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
@@ -889,7 +1055,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			ret = -ENOENT;
 			goto out;
 		}
-		ret = decode_bytes(sbi, c->codec, s.dbuf + s.doff[i], c->comp_len, raw, c->raw_len);
+		ret = decode_bytes(sb, c->codec, c->dict_id, s.dbuf + s.doff[i], c->comp_len, raw, c->raw_len);
 		if (ret == -EUCLEAN)
 			ret = -EINVAL;			/* dati compressi non validi */
 		if (ret)
@@ -960,6 +1126,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 				ci.raw_len = cpu_to_le32(c->raw_len);
 				ci.comp_len = cpu_to_le32(c->comp_len);
 				ci.codec = c->codec;
+				ci.dict_id = cpu_to_le16(c->dict_id);
 				ci.refs = cpu_to_le32(1);
 				ci.crc = cpu_to_le32(crc32c(~0u, s.dbuf + s.doff[i], c->comp_len));
 				ret = seg_place(sb, &rl, s.dbuf + s.doff[i], c->comp_len, &seg, &off);
@@ -970,6 +1137,8 @@ static int do_pack(struct super_block *sb, void __user *arg)
 				ret = chunk_put(sb, id, &ci);
 				if (!ret)
 					ret = seg_adjust_live(sb, seg, +1, off + c->comp_len);
+				if (!ret)
+					ret = dict_adjust(sb, c->dict_id, +1);
 				if (ret)
 					goto fail;
 				sbi->st_chunks++;
@@ -1109,6 +1278,497 @@ out:
 	return ret;
 }
 
+/* ================================================================== dizionari e operazioni sui chunk */
+static int do_dict_add(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_dict_add a;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_dict_item di = {};
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(HFS_CHUNK_OBJ, HFS_DICT_ITEM, 0);
+	u8 *buf, *cmp;
+	u32 crc, id = 0, last = 0, nb, b;
+	u64 start;
+	int ret;
+	bool began = false;
+
+	if (copy_from_user(&a, arg, sizeof(a)))
+		return -EFAULT;
+	if (a.flags || a.size < 16 || a.size > HFS_MAX_DICT)
+		return -EINVAL;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	buf = kvmalloc(a.size, GFP_KERNEL);
+	cmp = kvmalloc(HFS_MAX_DICT, GFP_KERNEL);
+	if (!buf || !cmp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	if (copy_from_user(buf, u64_to_user_ptr(a.data), a.size)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (get_unaligned_le32(buf) != HFS_DICT_MAGIC) {	/* solo dizionari formattati (ZDICT) */
+		ret = -EINVAL;
+		goto out;
+	}
+	crc = crc32c(~0u, buf, a.size);
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	began = true;
+	/* dizionario identico gia' presente? e primo id libero */
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	while (!ret) {
+		const void *data;
+		u32 len;
+
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (ret)
+			break;
+		if (le64_to_cpu(key.objectid) != HFS_CHUNK_OBJ || key.type != HFS_DICT_ITEM)
+			break;
+		if (len == sizeof(di)) {
+			const struct hfs_dict_item *d = data;
+
+			if (le32_to_cpu(d->size) == a.size && le32_to_cpu(d->crc) == crc) {
+				struct hfs_dict_item dd = *d;
+
+				if (!dict_read_bytes(sb, &dd, cmp) && !memcmp(cmp, buf, a.size)) {
+					a.id = le64_to_cpu(key.offset);
+					a.existed = 1;
+					hfs_cursor_release(&c);
+					ret = 0;
+					goto done;
+				}
+			}
+		}
+		if (le64_to_cpu(key.offset) == (u64)last + 1)
+			last++;
+		ret = hfs_cursor_next(&c);
+	}
+	hfs_cursor_release(&c);
+	if (ret && ret != -ENOENT)
+		goto out;
+	id = last + 1;
+	if (id > 0xffff) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	nb = DIV_ROUND_UP(a.size, HFS_BLOCK_SIZE);
+	if (sbi->free_blocks < HFS_RESERVE_BLOCKS + nb + 8) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	start = hfs_alloc_run(sb, nb, nb, &nb);
+	if (!start) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	for (b = 0; b < nb; b++) {
+		struct buffer_head *bh = sb_getblk(sb, start + b);
+		u32 n = min_t(u32, HFS_BLOCK_SIZE, a.size - b * HFS_BLOCK_SIZE);
+
+		if (!bh) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		lock_buffer(bh);
+		memset(bh->b_data, 0, HFS_BLOCK_SIZE);
+		memcpy(bh->b_data, buf + b * HFS_BLOCK_SIZE, n);
+		set_buffer_uptodate(bh);
+		unlock_buffer(bh);
+		mark_buffer_dirty(bh);
+		brelse(bh);
+	}
+	di.size = cpu_to_le32(a.size);
+	di.crc = cpu_to_le32(crc);
+	di.zdict_id = cpu_to_le32(get_unaligned_le32(buf + 4));
+	di.created_ns = cpu_to_le64(ktime_get_real_ns());
+	di.start = cpu_to_le64(start);
+	di.nblocks = cpu_to_le32(nb);
+	memcpy(di.label, a.label, sizeof(di.label));
+	di.label[sizeof(di.label) - 1] = 0;
+	{
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_DICT_ITEM, id);
+
+		ret = hfs_item_insert(sb, &k, &di, sizeof(di));
+	}
+	if (ret)
+		goto fail;
+	sbi->st_dicts++;
+	sbi->st_dict_bytes += a.size;
+	sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_PACKED);
+	a.id = id;
+	a.existed = 0;
+done:
+	hfs_end(sb);
+	began = false;
+	ret = copy_to_user(arg, &a, sizeof(a)) ? -EFAULT : 0;
+	goto out;
+fail:
+	hfs_abort(sb, "nuovo dizionario", ret);
+out:
+	if (began)
+		hfs_end(sb);
+	kvfree(buf);
+	kvfree(cmp);
+	return ret;
+}
+
+static void dict_fill_info(const struct hfs_dict_item *d, u32 id, struct hfs_dict_info *o)
+{
+	memset(o, 0, sizeof(*o));
+	o->id = id;
+	o->size = le32_to_cpu(d->size);
+	o->refs = le32_to_cpu(d->refs);
+	o->zdict_id = le32_to_cpu(d->zdict_id);
+	o->crc = le32_to_cpu(d->crc);
+	o->nblocks = le32_to_cpu(d->nblocks);
+	o->created_ns = le64_to_cpu(d->created_ns);
+	memcpy(o->label, d->label, sizeof(o->label));
+}
+
+static int do_dict_list(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_dict_list l;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_dict_info *out;
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(HFS_CHUNK_OBJ, HFS_DICT_ITEM, 0);
+	u32 n = 0;
+	int ret;
+
+	if (copy_from_user(&l, arg, sizeof(l)))
+		return -EFAULT;
+	if (!l.max || l.max > 1024)
+		return -EINVAL;
+	out = kvcalloc(l.max, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	down_read(&sbi->tree_lock);
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	while (!ret && n < l.max) {
+		const void *data;
+		u32 len;
+
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (ret)
+			break;
+		if (le64_to_cpu(key.objectid) != HFS_CHUNK_OBJ || key.type != HFS_DICT_ITEM)
+			break;
+		if (len == sizeof(struct hfs_dict_item))
+			dict_fill_info(data, le64_to_cpu(key.offset), &out[n++]);
+		ret = hfs_cursor_next(&c);
+	}
+	hfs_cursor_release(&c);
+	up_read(&sbi->tree_lock);
+	if (ret == -ENOENT)
+		ret = 0;
+	if (!ret) {
+		l.nret = n;
+		if (copy_to_user(u64_to_user_ptr(l.buf), out, n * sizeof(*out)) || copy_to_user(arg, &l, sizeof(l)))
+			ret = -EFAULT;
+	}
+	kvfree(out);
+	return ret;
+}
+
+static int do_dict_read(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_dict_read r;
+	struct hfs_dict_item di;
+	u8 *buf;
+	int ret;
+
+	if (copy_from_user(&r, arg, sizeof(r)))
+		return -EFAULT;
+	buf = kvmalloc(HFS_MAX_DICT, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	down_read(&HFS_SB(sb)->tree_lock);
+	ret = dict_get(sb, r.id, &di);
+	if (!ret)
+		ret = dict_read_bytes(sb, &di, buf);
+	up_read(&HFS_SB(sb)->tree_lock);
+	if (!ret) {
+		r.size = le32_to_cpu(di.size);
+		if (r.buflen < r.size)
+			ret = -ENOSPC;
+		else if (copy_to_user(u64_to_user_ptr(r.buf), buf, r.size) || copy_to_user(arg, &r, sizeof(r)))
+			ret = -EFAULT;
+	}
+	kvfree(buf);
+	return ret;
+}
+
+static int do_dict_del(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_dict_del d;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_dict_item di;
+	struct hfs_key k;
+	u32 b;
+	int ret;
+
+	if (copy_from_user(&d, arg, sizeof(d)))
+		return -EFAULT;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	ret = hfs_begin_free(sb);
+	if (ret)
+		return ret;
+	ret = dict_get(sb, d.id, &di);
+	if (ret)
+		goto out;
+	ret = -EBUSY;
+	if (le32_to_cpu(di.refs))
+		goto out;
+	k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_DICT_ITEM, d.id);
+	ret = hfs_item_delete(sb, &k);
+	if (ret) {
+		hfs_abort(sb, "cancella dizionario", ret);
+		goto out;
+	}
+	for (b = 0; b < le32_to_cpu(di.nblocks); b++)
+		hfs_free_block(sb, le64_to_cpu(di.start) + b);
+	sbi->st_dicts--;
+	sbi->st_dict_bytes -= le32_to_cpu(di.size);
+	ddict_drop(sbi, d.id);
+out:
+	hfs_end(sb);
+	return ret;
+}
+
+static int do_chunk_list(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_chunk_list l;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_info *out;
+	struct hfs_cursor c;
+	struct hfs_key key, want;
+	u32 n = 0;
+	int ret;
+
+	if (copy_from_user(&l, arg, sizeof(l)))
+		return -EFAULT;
+	if (!l.max || l.max > 8192)
+		return -EINVAL;
+	out = kvcalloc(l.max, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	want = hfs_mkkey(HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, l.since);
+	l.next = 0;
+	down_read(&sbi->tree_lock);
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	while (!ret) {
+		const struct hfs_chunk_item *ci;
+		const void *data;
+		u32 len;
+
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+		if (ret)
+			break;
+		if (le64_to_cpu(key.objectid) != HFS_CHUNK_OBJ || key.type != HFS_CHUNK_ITEM)
+			break;
+		if (n == l.max) {
+			l.next = le64_to_cpu(key.offset);
+			break;
+		}
+		ci = data;
+		if (len == sizeof(*ci)) {
+			out[n].id = le64_to_cpu(key.offset);
+			out[n].raw_len = le32_to_cpu(ci->raw_len);
+			out[n].comp_len = le32_to_cpu(ci->comp_len);
+			out[n].refs = le32_to_cpu(ci->refs);
+			out[n].dict_id = le16_to_cpu(ci->dict_id);
+			out[n].codec = ci->codec;
+			n++;
+		}
+		ret = hfs_cursor_next(&c);
+	}
+	hfs_cursor_release(&c);
+	up_read(&sbi->tree_lock);
+	if (ret == -ENOENT)
+		ret = 0;
+	if (!ret) {
+		l.nret = n;
+		if (copy_to_user(u64_to_user_ptr(l.buf), out, n * sizeof(*out)) || copy_to_user(arg, &l, sizeof(l)))
+			ret = -EFAULT;
+	}
+	kvfree(out);
+	return ret;
+}
+
+static int do_chunk_read(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_chunk_read r;
+	struct hfs_chunk_item ci;
+	u8 *raw, *tmp;
+	int ret;
+
+	if (copy_from_user(&r, arg, sizeof(r)))
+		return -EFAULT;
+	raw = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	tmp = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	if (!raw || !tmp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	down_read(&HFS_SB(sb)->tree_lock);
+	ret = chunk_get(sb, r.id, &ci);
+	if (!ret)
+		ret = chunk_decode(sb, &ci, raw, tmp);
+	up_read(&HFS_SB(sb)->tree_lock);
+	if (!ret) {
+		r.len = le32_to_cpu(ci.raw_len);
+		if (r.buflen < r.len)
+			ret = -ENOSPC;
+		else if (copy_to_user(u64_to_user_ptr(r.buf), raw, r.len) || copy_to_user(arg, &r, sizeof(r)))
+			ret = -EFAULT;
+	}
+out:
+	kvfree(raw);
+	kvfree(tmp);
+	return ret;
+}
+
+static int do_chunk_recomp(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_chunk_recomp r;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_item ci;
+	struct runlist rl = {};
+	struct run run;
+	u8 *cur = NULL, *neu = NULL, *tmp = NULL, *data = NULL;
+	u32 rawlen, oldcomp;
+	u16 olddict;
+	u64 oldseg, seg;
+	u32 off;
+	bool began = false, planned = false;
+	int ret;
+
+	if (copy_from_user(&r, arg, sizeof(r)))
+		return -EFAULT;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	if (!r.comp_len || r.comp_len > HFS_MAX_CHUNK || r.codec > HFS_CODEC_ZSTD || (r.dict_id && r.codec != HFS_CODEC_ZSTD))
+		return -EINVAL;
+	cur = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	neu = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	tmp = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	data = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
+	if (!cur || !neu || !tmp || !data) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	if (copy_from_user(data, u64_to_user_ptr(r.data), r.comp_len)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	began = true;
+	ret = chunk_get(sb, r.id, &ci);
+	if (ret)
+		goto out;
+	rawlen = le32_to_cpu(ci.raw_len);
+	ret = chunk_decode(sb, &ci, cur, tmp);
+	if (ret)
+		goto out;
+	if (r.codec == HFS_CODEC_RAW && r.comp_len != rawlen) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = decode_bytes(sb, r.codec, r.dict_id, data, r.comp_len, neu, rawlen);
+	if (ret == -EUCLEAN)
+		ret = -EINVAL;
+	if (ret)
+		goto out;
+	if (memcmp(cur, neu, rawlen)) {
+		ret = -EILSEQ;
+		goto out;
+	}
+	if (r.dict_id) {
+		struct hfs_dict_item di;
+
+		ret = dict_get(sb, r.dict_id, &di);
+		if (ret)
+			goto out;
+	}
+	if (sbi->free_blocks < HFS_RESERVE_BLOCKS + 16 + DIV_ROUND_UP(r.comp_len, HFS_BLOCK_SIZE)) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	{
+		u32 got, nblk = DIV_ROUND_UP(r.comp_len, HFS_BLOCK_SIZE);
+		u64 start = hfs_alloc_run(sb, nblk, HFS_SEG_MAX_BLOCKS, &got);
+
+		if (!start) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		run.start = start;
+		run.n = got;
+		rl.r = &run;
+		rl.cnt = 1;
+		planned = true;
+	}
+	oldcomp = le32_to_cpu(ci.comp_len);
+	olddict = le16_to_cpu(ci.dict_id);
+	oldseg = le64_to_cpu(ci.seg_start);
+	ret = seg_place(sb, &rl, data, r.comp_len, &seg, &off);
+	if (ret)
+		goto fail;
+	if (!rl.next) {				/* il segmento aperto aveva posto: la run non serve */
+		hfs_unalloc_run(sb, run.start, run.n);
+	} else if (run.n > DIV_ROUND_UP(r.comp_len, HFS_BLOCK_SIZE) && sbi->oseg.start != run.start) {
+		/* inatteso: la run e' gia' stata chiusa; resta com'e' (e' del segmento) */
+	}
+	planned = false;
+	ret = seg_adjust_live(sb, seg, +1, off + r.comp_len);
+	if (!ret)
+		ret = dict_adjust(sb, r.dict_id, +1);
+	if (!ret)
+		ret = dict_adjust(sb, olddict, -1);
+	if (ret)
+		goto fail;
+	ci.codec = r.codec;
+	ci.dict_id = cpu_to_le16(r.dict_id);
+	ci.comp_len = cpu_to_le32(r.comp_len);
+	ci.seg_start = cpu_to_le64(seg);
+	ci.seg_off = cpu_to_le32(off);
+	ci.crc = cpu_to_le32(crc32c(~0u, data, r.comp_len));
+	ret = chunk_put(sb, r.id, &ci);
+	if (!ret)
+		ret = seg_adjust_live(sb, oldseg, -1, 0);
+	if (ret)
+		goto fail;
+	sbi->st_chunk_stored += r.comp_len;
+	sbi->st_chunk_stored -= oldcomp;
+	r.old_comp_len = oldcomp;
+	hfs_end(sb);
+	began = false;
+	ret = copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
+	goto out;
+fail:
+	if (planned)
+		hfs_unalloc_run(sb, run.start, run.n);
+	hfs_abort(sb, "ricompressione chunk", ret);
+out:
+	if (began)
+		hfs_end(sb);
+	kvfree(cur);
+	kvfree(neu);
+	kvfree(tmp);
+	kvfree(data);
+	return ret;
+}
+
 long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 {
 	switch (cmd) {
@@ -1116,6 +1776,20 @@ long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 		return do_pack(sb, arg);
 	case HYPERFS_IOC_UNPACK:
 		return do_unpack(sb, arg);
+	case HYPERFS_IOC_DICT_ADD:
+		return do_dict_add(sb, arg);
+	case HYPERFS_IOC_DICT_LIST:
+		return do_dict_list(sb, arg);
+	case HYPERFS_IOC_DICT_READ:
+		return do_dict_read(sb, arg);
+	case HYPERFS_IOC_DICT_DEL:
+		return do_dict_del(sb, arg);
+	case HYPERFS_IOC_CHUNK_LIST:
+		return do_chunk_list(sb, arg);
+	case HYPERFS_IOC_CHUNK_READ:
+		return do_chunk_read(sb, arg);
+	case HYPERFS_IOC_CHUNK_RECOMP:
+		return do_chunk_recomp(sb, arg);
 	}
 	return -ENOTTY;
 }

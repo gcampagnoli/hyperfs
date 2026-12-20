@@ -323,6 +323,24 @@ Bytes Reader::read_chunk_stored(const hfs_chunk_item& ci) const {
     return st;
 }
 
+const Bytes& Reader::read_dict(u32 id, hfs_dict_item* out) const {
+    auto it = get(Key{HFS_CHUNK_OBJ, HFS_DICT_ITEM, id});
+    if (!it || it->size() != sizeof(hfs_dict_item)) throw Error("dizionario " + std::to_string(id) + " mancante o malformato");
+    hfs_dict_item di; std::memcpy(&di, it->data(), sizeof di);
+    if (out) *out = di;
+    auto c = dicts_.find(id);
+    if (c != dicts_.end()) return c->second;
+    if (!di.size || di.size > HFS_MAX_DICT || di.nblocks != (di.size + HFS_BLOCK_SIZE - 1) / HFS_BLOCK_SIZE ||
+        di.start < HFS_FIRST_DATA_BLOCK || di.start + di.nblocks > sb_.total_blocks)
+        throw Error("dizionario " + std::to_string(id) + ": posizione non valida");
+    Bytes b(di.size);
+    img_.read_bytes(di.start * HFS_BLOCK_SIZE, b.data(), b.size());
+    if (crc32c(~0u, b) != di.crc) throw Error("dizionario " + std::to_string(id) + ": crc32c errato");
+    uint32_t magic; std::memcpy(&magic, b.data(), 4);
+    if (magic != HFS_DICT_MAGIC) throw Error("dizionario " + std::to_string(id) + ": magic errato");
+    return dicts_.emplace(id, std::move(b)).first->second;
+}
+
 Bytes Reader::read_chunk(u64 id, hfs_chunk_item* out) const {
     auto it = get(Key{HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, id});
     if (!it || it->size() != sizeof(hfs_chunk_item)) throw Error("chunk " + std::to_string(id) + " mancante o malformato");
@@ -331,10 +349,17 @@ Bytes Reader::read_chunk(u64 id, hfs_chunk_item* out) const {
     if (!ci.raw_len || ci.raw_len > HFS_MAX_CHUNK || chunk_id(ci.hash) != id) throw Error("chunk " + std::to_string(id) + ": intestazione incoerente");
     Bytes st = read_chunk_stored(ci), raw(ci.raw_len);
     if (ci.codec == HFS_CODEC_RAW) {
+        if (ci.dict_id) throw Error("chunk RAW con dizionario");
         if (st.size() != raw.size()) throw Error("chunk RAW: lunghezze diverse");
         raw = st;
     } else if (ci.codec == HFS_CODEC_ZSTD) {
-        size_t n = ZSTD_decompress(raw.data(), raw.size(), st.data(), st.size());
+        size_t n;
+        if (ci.dict_id) {
+            const Bytes& d = read_dict(ci.dict_id);
+            ZSTD_DCtx* dc = ZSTD_createDCtx();
+            n = ZSTD_decompress_usingDict(dc, raw.data(), raw.size(), st.data(), st.size(), d.data(), d.size());
+            ZSTD_freeDCtx(dc);
+        } else n = ZSTD_decompress(raw.data(), raw.size(), st.data(), st.size());
         if (ZSTD_isError(n) || n != raw.size()) throw Error("chunk " + std::to_string(id) + ": decompressione zstd fallita");
     } else throw Error("chunk: codifica sconosciuta");
     auto h = blake3_32(raw);

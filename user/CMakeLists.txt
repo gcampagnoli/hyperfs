@@ -24,6 +24,10 @@ add_executable(hyperfs-ctl tools/ctl.cpp)
 target_include_directories(hyperfs-ctl PRIVATE daemon)
 target_link_libraries(hyperfs-ctl hyperfs)
 
+add_executable(hyperfs-dictstat tools/dictstat.cpp)
+target_include_directories(hyperfs-dictstat PRIVATE daemon lib)
+target_link_libraries(hyperfs-dictstat hyperfs)
+
 add_executable(hyperfs-ctltest ../tools/test/ctltest.cpp)
 target_include_directories(hyperfs-ctltest PRIVATE lib ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(hyperfs-ctltest -static)

@@ -62,10 +62,46 @@ La stima F6 era ottimista del 15 % circa: mancavano i 4,4 MB di metadati reali (
 
 - **Nessun compattamento dei segmenti.** Un chunk morto libera spazio solo quando muore l'intero segmento (fino a 64 KiB): dopo molte cancellazioni il volume si frammenta. Servono un contatore di byte vivi e una compattazione in background.
 - **Servono run contigue** (fino a 16 blocchi) per i chunk nuovi: su un volume molto frammentato PACK puo' dare ENOSPC anche con spazio libero.
-- **Dizionari zstd non persistiti** (`dict_id` riservato): l'archiviazione usa zstd senza dizionario. Il guadagno misurato in F6 (D: -20 %) non e' ancora realizzato sul volume.
+- ~~Dizionari zstd non persistiti~~: risolto in F8 (vedi sotto).
 - Limiti: file da 1 byte a 16 MiB, 16384 chunk per file, niente file inline; chunk <= 64 KiB; la decompressione e' serializzata da un mutex per volume; ogni lettura di pagina decomprime il chunk (una cache degli ultimi chunk nel kernel non c'e').
 - Conflitto sull'id a 64 bit (impronta diversa): rifiutato con EEXIST, quindi quel file non si puo' archiviare (probabilita' ~2^-64 per coppia).
 - **Deduplicazione globale**: nessun confine fra utenti, caselle o domini (criterio ancora aperto).
 - `fsync` di un file PACKED forza il commit (come per ogni file): il segmento aperto viene chiuso e puo' lasciare fino a un blocco inutilizzato.
-- Volume montato in sola lettura: i contatori di `INFO` sono zero.
+- Volume montato in sola lettura: i contatori di `INFO` (anche dei dizionari) sono zero.
+- `nbytes`/`st_blocks` di un file PACKED e' informativo: fotografa lo spazio memorizzato all'archiviazione e non segue la ricompressione dei chunk condivisi; `fsck` ne controlla solo la plausibilita'.
 - Il formato PACKED e' v0: nessuna migrazione prevista, il bit di feature impedisce l'uso con moduli senza supporto.
+
+# F8: dizionari zstd persistiti (20/12/2026)
+
+## Formato
+- Elemento `DICT` `(HFS_CHUNK_OBJ, 9, dict_id)`, `dict_id` 1..65535, **immutabile**: un id non cambia mai contenuto. Dati (64 byte): dimensione, crc32c, `refs` (chunk che lo usano), DictID zstd, data di creazione, posizione (run contigua di blocchi fuori dall'albero), etichetta di 24 byte.
+- Solo dizionari **formattati** (magic ZDICT) fino a 32 KiB. Il kernel li carica in cache con `zstd_create_ddict_byreference` alla prima lettura di un chunk che li usa; dimensione e crc32c sono verificati al caricamento.
+- `hfs_chunk_item.dict_id` e' ora usato (0 = nessuno). Il contatore `refs` del dizionario e' mantenuto nella stessa transazione che crea/elimina i chunk; un dizionario con `refs > 0` non si elimina (EBUSY). `fsck` ricalcola i contatori dai chunk, controlla crc32c, magic, DictID e blocchi.
+
+## Interfaccia (CAP_SYS_ADMIN)
+`DICT_ADD` (idempotente: stessi byte -> stesso id), `DICT_LIST`, `DICT_READ`, `DICT_DEL`, `CHUNK_LIST` (iterazione per id), `CHUNK_READ` (contenuto decompresso verificato), `CHUNK_RECOMP`.
+`CHUNK_RECOMP` cambia solo la rappresentazione di un chunk: il kernel decomprime i byte ricevuti con il dizionario indicato e li confronta con il contenuto attuale (EILSEQ se diverso), poi in una transazione scrive i nuovi byte in un segmento, sposta i riferimenti dei dizionari e aggiorna chunk e segmenti. Nessun file e nessun inode cambia: **e' questa la migrazione verificata** (nessuno stato intermedio visibile a chi legge, nessun merge).
+Il kernel non decide quando creare, usare o eliminare dizionari: e' politica dell'orchestratore.
+
+## Strumenti
+- `hyperfs-ctl <mnt> dict-train <etichetta> <file...>` (campioni a misura di chunk con FastCDC), `dict-add`, `dict-list`, `dict-get`, `dict-del`, `recompress [--dict id|0] [--max n] [--min-gain %] [--force]`, `pack [--no-dict]`.
+- `hyperfs-dictstat <immagine|punto-di-montaggio> [--sample N] [--suggest] [--json]`: sull'immagine legge il volume senza il modulo; su un volume montato usa gli ioctl. Per ogni dizionario: dimensione, DictID, eta', chunk, riferimenti (con il contatore del volume), byte memorizzati contro decompressi, **risparmio misurato** ricomprimendo senza dizionario un campione dei suoi chunk, avviso per dizionari inutilizzati o con guadagno < 3 %, risparmio netto al netto della dimensione dei dizionari. Con `--suggest` addestra un dizionario di prova sui chunk senza dizionario e ne valuta il guadagno su campioni **non usati per l'addestramento**.
+- `hyperfsd` carica i dizionari del volume e li usa in archiviazione: per ogni chunk sceglie il dizionario che comprime meglio (serve almeno il 3 % in piu' rispetto a zstd semplice); si ricarica se l'elenco cambia. Il demone non crea ancora dizionari da solo (usare `dict-train`): decisione di politica da prendere con i dati reali.
+
+## Verifiche (VM, kernel dist e kernel di debug con KASAN/lockdep)
+`run-vm-dict-test.sh` sul corpus `rappresentativo` (3376 file): meta' dei file archiviata senza dizionario, addestramento su 1/7 di quella meta', seconda meta' archiviata con il dizionario, eliminazione di un dizionario in uso rifiutata, ricompressione con contenuto falso rifiutata (EILSEQ), `recompress` dei chunk gia' presenti, `hyperfs-dictstat` a caldo e a volume smontato, contenuto identico dopo ogni passo e dopo il rimontaggio, ritorno a zstd semplice di tutti i chunk, eliminazione del dizionario, nuovo dizionario; `fsck` pulito. Dopo, sull'immagine: un byte alterato nel dizionario viene trovato da `fsck` e da `hyperfs-dictstat`.
+Crash: la prova con scritture riordinate (63 punti) include creazione del dizionario, archiviazioni con dizionario, `recompress` a blocchi, ritorno a zstd semplice ed eliminazione: tutti i punti consistenti (fsck con BLAKE3 di ogni chunk).
+
+| corpus `rappresentativo` (9144 chunk distinti, 35,6 MB decompressi) | byte memorizzati dei chunk |
+|---|---:|
+| zstd livello 3 senza dizionario (F7) | 17,19 MB |
+| con un dizionario da 32 KiB addestrato su 1/14 dei file e ricompressione di tutti i chunk | **14,5 MB (-15,6 %)** |
+
+Il dizionario e' stato addestrato sul corpus stesso (sintetico): il -20 % di F6 era misurato su campioni di valutazione separati e qui si ottiene -18 % sui chunk campionati del dizionario, ma il guadagno **su posta reale non e' misurato**. `--suggest` dopo la ricompressione dice onestamente che un secondo dizionario sui chunk rimasti darebbe solo +3,8 % (non conviene).
+
+## Limiti nuovi
+- Un solo dizionario per chunk e nessuna gerarchia: l'assegnazione ai gruppi dell'ipergrafo e' ancora manuale (`dict-train` sui file di un gruppo).
+- La ricompressione lascia byte morti nei segmenti (nessun compattamento): nella prova i segmenti passano da 270 a 369 a parita' di chunk. Lo spazio si libera solo a segmento intero morto: **il compattamento e' ora il passo piu' urgente**.
+- Il kernel non e' provato in VM con un dizionario corrotto (solo `fsck`/`dictstat` offline): il percorso di lettura verifica il crc32c e risponde EIO, ma non l'ho esercitato.
+- Id dizionari a 16 bit; `dict-del` non e' atomico rispetto a un `pack` concorrente che sceglie quel dizionario (il pack fallisce con ENOENT).
+- Politica "tutto PACKED tranne database e incomprimibili" **non ancora applicata** al demone (oggi esclude anche gli eseguibili e archivia i file incomprimibili con chunk grezzi).

@@ -76,6 +76,9 @@ struct hfs_ioc_info {
 	__u64 chunk_raw_bytes;	/* byte decompressi dei chunk distinti */
 	__u64 chunk_stored_bytes; /* byte memorizzati */
 	__u64 packed_files;
+	__u32 dicts;		/* dizionari persistiti */
+	__u32 pad2;
+	__u64 dict_bytes;
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */
@@ -132,7 +135,9 @@ struct hfs_pack_chunk {
 	__u32 raw_len;
 	__u32 comp_len;
 	__u8  codec;		/* enum hfs_codec (stesso valore del formato su disco) */
-	__u8  pad[7];
+	__u8  pad0;
+	__u16 dict_id;		/* 0 = nessun dizionario; richiede codec ZSTD e un dizionario esistente (ENOENT altrimenti) */
+	__u8  pad[4];
 };
 
 struct hfs_ioc_pack {
@@ -157,6 +162,30 @@ struct hfs_ioc_unpack {
 	__u32 pad;
 };
 
+/* ---- dizionari persistiti e operazioni sui chunk (tutte richiedono CAP_SYS_ADMIN) ---- */
+struct hfs_dict_info {
+	__u32 id, size, refs, zdict_id, crc, nblocks;
+	__u64 created_ns;
+	__u8  label[24];
+};
+/* Aggiunge un dizionario zstd formattato (<= 32 KiB). Se esiste gia' uno con gli stessi byte restituisce quello (existed = 1). */
+struct hfs_ioc_dict_add { __u64 data; __u32 size; __u32 flags; __u8 label[24]; __u32 id; __u32 existed; };
+struct hfs_ioc_dict_list { __u64 buf; __u32 max; __u32 nret; };	/* hfs_dict_info[max], in ordine di id */
+struct hfs_ioc_dict_read { __u64 buf; __u32 id; __u32 buflen; __u32 size; __u32 pad; };
+struct hfs_ioc_dict_del { __u32 id; __u32 pad; };			/* EBUSY se refs > 0 */
+
+struct hfs_chunk_info { __u64 id; __u32 raw_len, comp_len, refs; __u16 dict_id; __u8 codec; __u8 pad; };
+/* Elenca i chunk con id >= since, in ordine di id; finito quando nret < max. next = id da cui riprendere. */
+struct hfs_ioc_chunk_list { __u64 since; __u64 buf; __u32 max; __u32 nret; __u64 next; };
+/* Contenuto decompresso di un chunk (verificato: crc32c e lunghezza). */
+struct hfs_ioc_chunk_read { __u64 id; __u64 buf; __u32 buflen; __u32 len; };
+/*
+ * Ricomprime un chunk esistente (stesso contenuto, altro dizionario/codec). Il kernel decomprime i byte ricevuti e li
+ * confronta con il contenuto attuale del chunk (EILSEQ se diverso); poi, in una transazione, li scrive in un
+ * segmento, aggiorna l'elemento CHUNK e i contatori dei dizionari. Nessun file cambia.
+ */
+struct hfs_ioc_chunk_recomp { __u64 id; __u64 data; __u32 comp_len; __u16 dict_id; __u8 codec; __u8 pad; __u32 old_comp_len; __u32 pad2; };
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -167,5 +196,12 @@ struct hfs_ioc_unpack {
 #define HYPERFS_IOC_DROP_CACHED		_IOW(HFS_IOC_MAGIC, 8, struct hfs_ioc_ino)
 #define HYPERFS_IOC_PACK		_IOWR(HFS_IOC_MAGIC, 9, struct hfs_ioc_pack)
 #define HYPERFS_IOC_UNPACK		_IOW(HFS_IOC_MAGIC, 10, struct hfs_ioc_unpack)
+#define HYPERFS_IOC_DICT_ADD		_IOWR(HFS_IOC_MAGIC, 11, struct hfs_ioc_dict_add)
+#define HYPERFS_IOC_DICT_LIST		_IOWR(HFS_IOC_MAGIC, 12, struct hfs_ioc_dict_list)
+#define HYPERFS_IOC_DICT_READ		_IOWR(HFS_IOC_MAGIC, 13, struct hfs_ioc_dict_read)
+#define HYPERFS_IOC_DICT_DEL		_IOW(HFS_IOC_MAGIC, 14, struct hfs_ioc_dict_del)
+#define HYPERFS_IOC_CHUNK_LIST		_IOWR(HFS_IOC_MAGIC, 15, struct hfs_ioc_chunk_list)
+#define HYPERFS_IOC_CHUNK_READ		_IOWR(HFS_IOC_MAGIC, 16, struct hfs_ioc_chunk_read)
+#define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
 #endif

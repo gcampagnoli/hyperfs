@@ -185,6 +185,13 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 				const struct hfs_segment_item *sg = (void *)(bh->b_data + off);
 
 				ret = mark(x, le64_to_cpu(it[i].key.offset), le32_to_cpu(sg->nblocks));
+			} else if (it[i].key.type == HFS_DICT_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
+				   sz == sizeof(struct hfs_dict_item)) {
+				const struct hfs_dict_item *di = (void *)(bh->b_data + off);
+
+				ret = mark(x, le64_to_cpu(di->start), le32_to_cpu(di->nblocks));
+				sbi->st_dicts++;
+				sbi->st_dict_bytes += le32_to_cpu(di->size);
 			} else if (it[i].key.type == HFS_CHUNK_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
 				   sz == sizeof(struct hfs_chunk_item)) {
 				const struct hfs_chunk_item *ci = (void *)(bh->b_data + off);

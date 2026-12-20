@@ -51,6 +51,7 @@ enum hfs_item_type {
 	HFS_STATS_ITEM		= 6,	/* contatori d'uso persistenti dell'inode */
 	HFS_CHUNK_ITEM		= 7,	/* chunk di contenuto (foglia PACKED): (HFS_CHUNK_OBJ, CHUNK, id) */
 	HFS_SEGMENT_ITEM	= 8,	/* segmento di blocchi che ospita i chunk: (HFS_CHUNK_OBJ, SEGMENT, blocco iniziale) */
+	HFS_DICT_ITEM		= 9,	/* dizionario zstd: (HFS_CHUNK_OBJ, DICT, dict_id) */
 };
 
 /* Tipi di foglia (campo leaf_type dell'inode). */
@@ -211,6 +212,26 @@ struct hfs_chunk_item {
 	hfs_le64 seg_start;
 	hfs_le32 seg_off;	/* byte dall'inizio del segmento */
 	hfs_le32 crc;		/* crc32c(~0) dei comp_len byte memorizzati */
+} __attribute__((packed));			/* 64 byte */
+
+/*
+ * Dizionario zstd (immutabile). Chiave (HFS_CHUNK_OBJ, HFS_DICT_ITEM, dict_id), dict_id 1..65535; un chunk con
+ * dict_id != 0 e codec ZSTD si decomprime con quel dizionario. I byte stanno in una run contigua di blocchi
+ * (start, nblocks) fuori dall'albero; crc32c sui `size` byte. `refs` = chunk che lo usano: un dizionario con
+ * refs > 0 non si cancella. Il kernel non decide quando creare o cancellare dizionari: lo fa l'orchestratore.
+ */
+#define HFS_MAX_DICT		32768u
+#define HFS_DICT_MAGIC		0xEC30A437u	/* magic dei dizionari zstd formattati (ZDICT) */
+struct hfs_dict_item {
+	hfs_le32 size;
+	hfs_le32 crc;
+	hfs_le32 refs;
+	hfs_le32 zdict_id;	/* DictID scritto nell'intestazione zstd (informativo) */
+	hfs_le64 created_ns;
+	hfs_le64 start;
+	hfs_le32 nblocks;
+	hfs_le32 pad;
+	hfs_u8   label[24];
 } __attribute__((packed));			/* 64 byte */
 
 struct hfs_segment_item {

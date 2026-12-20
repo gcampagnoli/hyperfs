@@ -138,7 +138,7 @@ La foglia PACKED (docs/06) cambia lo stato di alcuni criteri; il verdetto resta 
 | Verifica dei contatori dalle radici vive | **Fatta**: `fsck` ricalcola `refs` di ogni chunk da tutti gli elementi PACKED e verifica `live` dei segmenti. |
 | Blocco corrotto | Fatta anche per i chunk: crc32c per chunk, EIO solo per i file coinvolti. |
 | Pressione di memoria | Fatta per il kernel (VM da 128 MB: ha trovato e corretto un difetto di `migrate_folio`); **non** per il demone. |
-| Dizionario mancante | Non applicabile: i dizionari non sono ancora persistiti. |
+| Dizionario mancante o corrotto | `fsck`/`hyperfs-dictstat` lo trovano (crc32c); eliminazione di un dizionario in uso rifiutata (EBUSY). Percorso di lettura del kernel con dizionario corrotto non esercitato in VM. |
 | Confini di condivisione, soglie di latenza/energia/usura | Invariati: non definiti / non misurati. |
 
 Nuovi limiti da tenere presenti: nessun compattamento dei segmenti (spazio recuperato solo a segmento intero morto), run contigue richieste, dizionari non persistiti.
