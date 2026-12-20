@@ -253,7 +253,7 @@ void hfs_evict_inode(struct inode *inode)
 		struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
 		u64 freed;
 
-		if (!hfs_begin(sb)) {
+		if (!hfs_begin_free(sb)) {
 			int ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
 
 			if (!ret)
@@ -363,7 +363,7 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 			return ret;
 	}
 	truncate_setsize(inode, newsize);
-	ret = hfs_begin(sb);
+	ret = newsize < old ? hfs_begin_free(sb) : hfs_begin(sb);
 	if (ret)
 		return ret;
 	ret = 0;

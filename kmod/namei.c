@@ -430,7 +430,7 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 	struct super_block *sb = dir->i_sb;
 	int ret;
 
-	ret = hfs_begin(sb);
+	ret = hfs_begin_free(sb);
 	if (ret)
 		return ret;
 	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len);
@@ -473,7 +473,7 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 	struct super_block *sb = dir->i_sb;
 	int ret;
 
-	ret = hfs_begin(sb);
+	ret = hfs_begin_free(sb);
 	if (ret)
 		return ret;
 	if (!dir_is_empty(inode)) {

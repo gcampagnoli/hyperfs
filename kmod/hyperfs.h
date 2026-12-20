@@ -13,6 +13,8 @@
 #define HFS_MAX_LEVEL		8
 /* Blocchi liberi che ogni operazione di metadati richiede (COW dei percorsi + split). */
 #define HFS_RESERVE_BLOCKS	128
+/* Minimo assoluto per le operazioni che liberano spazio (cancellazioni, truncate). */
+#define HFS_MIN_FREE_BLOCKS	24
 #define HFS_COMMIT_DELAY	(5 * HZ)
 
 struct hfs_sb_info {
@@ -93,6 +95,7 @@ void hfs_free_block(struct super_block *sb, u64 blocknr);
 int hfs_prepare_rw(struct super_block *sb);
 int hfs_commit(struct super_block *sb);
 void hfs_abort(struct super_block *sb, const char *why, int err);
+int hfs_begin_free(struct super_block *sb);		/* come hfs_begin, ma per operazioni che liberano spazio */
 int hfs_begin(struct super_block *sb);			/* prende tree_lock in scrittura, verifica stato e spazio */
 void hfs_end(struct super_block *sb);			/* rilascia e programma il commit differito */
 void hfs_commit_work(struct work_struct *w);

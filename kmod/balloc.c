@@ -201,7 +201,7 @@ int hfs_recover_orphans(struct super_block *sb)
 		struct hfs_key k = hfs_mkkey(sbi->orphans[i], HFS_INODE_ITEM, 0);
 		u64 freed;
 
-		ret = hfs_begin(sb);
+		ret = hfs_begin_free(sb);
 		if (ret)
 			break;
 		ret = hfs_truncate_extents(sb, sbi->orphans[i], 0, &freed);
@@ -220,22 +220,43 @@ int hfs_recover_orphans(struct super_block *sb)
 }
 
 /* ------------------------------------------------------------------ transazioni */
-int hfs_begin(struct super_block *sb)
+static int do_commit(struct super_block *sb);
+
+/*
+ * Apre una modifica (prende tree_lock in scrittura). Le operazioni che liberano spazio
+ * (freeing) possono usare la riserva, cosi' un volume pieno si puo' sempre svuotare.
+ * Se lo spazio e' poco ma ci sono blocchi liberati in attesa, si fa subito un commit: lo stato
+ * dell'albero e' sempre coerente quando il lock viene rilasciato.
+ */
+static int begin(struct super_block *sb, bool freeing)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 min_free = freeing ? HFS_MIN_FREE_BLOCKS : HFS_RESERVE_BLOCKS;
 
 	down_write(&sbi->tree_lock);
 	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb)) {
 		up_write(&sbi->tree_lock);
 		return -EROFS;
 	}
-	if (sbi->free_blocks < HFS_RESERVE_BLOCKS) {
+	if (sbi->free_blocks < HFS_RESERVE_BLOCKS && sbi->pending_count)
+		do_commit(sb);
+	if (sbi->aborted || sbi->free_blocks < min_free) {
+		bool ab = sbi->aborted;
+
 		up_write(&sbi->tree_lock);
-		/* i blocchi liberati tornano disponibili solo dopo un commit */
-		mod_delayed_work(system_wq, &sbi->commit_work, 0);
-		return -ENOSPC;
+		return ab ? -EROFS : -ENOSPC;
 	}
 	return 0;
+}
+
+int hfs_begin(struct super_block *sb)
+{
+	return begin(sb, false);
+}
+
+int hfs_begin_free(struct super_block *sb)
+{
+	return begin(sb, true);
 }
 
 void hfs_end(struct super_block *sb)
