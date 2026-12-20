@@ -5,7 +5,11 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
+#ifdef HFS_HAVE_MTKAHYPAR
+#include <mtkahypar.h>
+#endif
 
 namespace hfs {
 
@@ -49,7 +53,7 @@ uint64_t cut_cost(const Hypergraph& g, const std::vector<int>& part, int parts) 
     return c;
 }
 
-std::vector<int> partition(const Hypergraph& g, int parts, double eps) {
+std::vector<int> partition_builtin(const Hypergraph& g, int parts, double eps) {
     std::vector<int> part(g.n, -1);
     if (parts <= 1 || g.n == 0) return std::vector<int>(g.n, 0);
     size_t cap = (size_t)std::ceil((double)g.n / parts * (1.0 + eps));
@@ -116,6 +120,56 @@ std::vector<int> partition(const Hypergraph& g, int parts, double eps) {
         if (!moved) break;
     }
     return part;
+}
+
+std::vector<int> partition_mtkahypar(const Hypergraph& g, int parts, double eps) {
+#ifdef HFS_HAVE_MTKAHYPAR
+    if (g.n == 0 || g.edges.empty() || parts < 2 || g.n < parts) throw std::runtime_error("ipergrafo troppo piccolo per Mt-KaHyPar");
+    static bool inited = false;
+    if (!inited) {
+        mt_kahypar_initialize(4, true);
+        inited = true;
+    }
+    mt_kahypar_set_seed(42);
+    mt_kahypar_error_t err{};
+    auto fail = [&](const char* what) {
+        std::string m = std::string("Mt-KaHyPar: ") + what + (err.msg ? std::string(": ") + err.msg : "");
+        mt_kahypar_free_error_content(&err);
+        throw std::runtime_error(m);
+    };
+    mt_kahypar_context_t* ctx = mt_kahypar_context_from_preset(DETERMINISTIC);
+    mt_kahypar_set_partitioning_parameters(ctx, parts, eps, KM1);
+    std::vector<size_t> idx{0};
+    std::vector<mt_kahypar_hypernode_id_t> pins;
+    for (auto& e : g.edges) {
+        for (int v : e) pins.push_back((mt_kahypar_hypernode_id_t)v);
+        idx.push_back(pins.size());
+    }
+    mt_kahypar_hypergraph_t hg = mt_kahypar_create_hypergraph(ctx, g.n, g.edges.size(), idx.data(), pins.data(), nullptr, nullptr, &err);
+    if (!hg.hypergraph) { mt_kahypar_free_context(ctx); fail("creazione dell'ipergrafo"); }
+    mt_kahypar_partitioned_hypergraph_t ph = mt_kahypar_partition(hg, ctx, &err);
+    if (!ph.partitioned_hg) { mt_kahypar_free_hypergraph(hg); mt_kahypar_free_context(ctx); fail("partizionamento"); }
+    std::vector<mt_kahypar_partition_id_t> out(g.n);
+    mt_kahypar_get_partition(ph, out.data());
+    mt_kahypar_free_partitioned_hypergraph(ph);
+    mt_kahypar_free_hypergraph(hg);
+    mt_kahypar_free_context(ctx);
+    return std::vector<int>(out.begin(), out.end());
+#else
+    (void)g; (void)parts; (void)eps;
+    throw std::runtime_error("compilato senza Mt-KaHyPar");
+#endif
+}
+
+std::vector<int> partition(const Hypergraph& g, int parts, double eps, const char** used) {
+    try {
+        auto r = partition_mtkahypar(g, parts, eps);
+        if (used) *used = "Mt-KaHyPar";
+        return r;
+    } catch (const std::exception&) {
+        if (used) *used = "interno";
+        return partition_builtin(g, parts, eps);
+    }
 }
 
 static size_t zsize(const std::vector<uint8_t>& f, ZSTD_CDict* cd) {

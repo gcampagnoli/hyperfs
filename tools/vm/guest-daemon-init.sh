@@ -11,8 +11,9 @@ insmod /hyperfs.ko && mount -t hyperfs /dev/vda /mnt || fail mount
 
 # dati: posta (da archiviare in simulazione), un database (mai), il programma (aree di lancio)
 mkdir -p /mnt/Maildir/cur
-i=0; while [ $i -lt 8 ]; do
-  { echo "Return-Path: <u$i@example.org>"; echo "Subject: prova $i"; echo; n=0; while [ $n -lt 40 ]; do echo "riga $n del messaggio $i con un po' di testo ripetuto per riempire"; n=$((n+1)); done; } > /mnt/Maildir/cur/m$i
+i=0; while [ $i -lt 40 ]; do
+  if [ $((i % 2)) = 0 ]; then H="List-Id: <alfa.example.org>"; X="X-Mailer: Alfa 1.0 per la lista di prova"; else H="X-Fattura: beta.example.org"; X="X-Mailer: Beta 2.0 sistema di fatturazione"; fi
+  { echo "Return-Path: <u$i@example.org>"; echo "$H"; echo "$X"; echo "Subject: prova $i"; echo; head -c 400 /dev/urandom | od -An -tx1; n=0; while [ $n -lt 20 ]; do echo "riga $n del messaggio $i con un po' di testo ripetuto per riempire"; n=$((n+1)); done; } > /mnt/Maildir/cur/m$i
   i=$((i+1))
 done
 { printf 'SQLite format 3\000'; head -c 8000 /dev/zero; } > /mnt/db.sqlite

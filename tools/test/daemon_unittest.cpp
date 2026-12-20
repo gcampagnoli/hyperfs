@@ -1,5 +1,6 @@
 // Prove di unita' dei componenti dell'orchestratore (nessun volume HyperFS necessario).
 #include <cstdio>
+#include <string>
 #include <algorithm>
 #include <cstring>
 #include <random>
@@ -144,7 +145,16 @@ static void test_groups() {
     for (auto& m : mails) sk.push_back(sketch(m));
     auto g = build_hypergraph(sk);
     CHECK(g.n == 90 && !g.edges.empty(), "ipergrafo");
-    auto part = partition(g, 3);
+    const char* who = "";
+    auto part = partition(g, 3, 0.25, &who);
+    auto own = partition_builtin(g, 3);
+    printf("partizionatore usato: %s; costo di taglio %llu (interno %llu)\n", who, (unsigned long long)cut_cost(g, part, 3), (unsigned long long)cut_cost(g, own, 3));
+#ifdef HFS_HAVE_MTKAHYPAR
+    CHECK(std::string(who) == "Mt-KaHyPar", "doveva usare Mt-KaHyPar, ha usato %s", who);
+    CHECK(cut_cost(g, part, 3) <= cut_cost(g, own, 3), "Mt-KaHyPar non peggiore del partizionatore interno");
+    auto again = partition(g, 3);
+    CHECK(again == part, "Mt-KaHyPar deterministico (preset DETERMINISTIC, seme fisso)");
+#endif
     std::vector<int> rr(90);
     for (int i = 0; i < 90; i++) rr[i] = (i / 30) % 3;      // blocchi non correlati con la famiglia (che segue i % 3)
     uint64_t good = cut_cost(g, part, 3), base = cut_cost(g, rr, 3);

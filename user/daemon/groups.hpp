@@ -1,6 +1,7 @@
 // Gruppi di file simili tramite ipergrafo + dizionari zstd con campioni separati per addestramento e valutazione.
-// Il partizionatore e' interno (greedy + un passo di raffinamento); l'interfaccia `partition` e' quella di un
-// partizionatore di ipergrafi, cosi' Mt-KaHyPar potra' sostituirla senza toccare il resto.
+// Il partizionatore e' Mt-KaHyPar (libreria sci-libs/mt-kahypar, preset DETERMINISTIC, obiettivo km1, seme fisso);
+// se la libreria manca in compilazione, fallisce o l'ipergrafo e' troppo piccolo si ricade su un partizionatore
+// interno (greedy + raffinamento), che resta disponibile anche come confronto (`partition_builtin`).
 #pragma once
 #include <cstdint>
 #include <span>
@@ -18,7 +19,11 @@ struct Hypergraph {
 std::vector<uint64_t> sketch(std::span<const uint8_t> d, size_t k = 64);
 Hypergraph build_hypergraph(const std::vector<std::vector<uint64_t>>& sketches);
 // Suddivide in `parts` gruppi, ciascuno al massimo ceil(n/parts*(1+eps)); restituisce il gruppo di ogni vertice.
-std::vector<int> partition(const Hypergraph& g, int parts, double eps = 0.25);
+// `used` (se non nullo) riceve il nome del partizionatore usato.
+std::vector<int> partition(const Hypergraph& g, int parts, double eps = 0.25, const char** used = nullptr);
+std::vector<int> partition_builtin(const Hypergraph& g, int parts, double eps = 0.25);
+// Mt-KaHyPar; lancia std::runtime_error se non disponibile o se la libreria segnala un errore.
+std::vector<int> partition_mtkahypar(const Hypergraph& g, int parts, double eps = 0.25);
 // Metrica (connettivita' - 1) sommata sugli iperarchi: piu' basso = gruppi piu' coesi.
 uint64_t cut_cost(const Hypergraph& g, const std::vector<int>& part, int parts);
 

@@ -206,7 +206,7 @@ Ogni funzione ha il suo flag (`--archive`, `--restore`, `--groups`, `--launch`: 
 | Inattivita' con isteresi | `end_period`: archivia dopo N periodi inattivi; ripristina solo con K accessi nella finestra o una scrittura; dopo un ripristino parte una tregua di 2N periodi. DB, ELF e file piccoli non si archiviano mai. |
 | Archiviazione (**simulata**) | FastCDC 512 B/4 KiB/32 KiB (normalizzazione 2), BLAKE3 (1.5.5, FetchContent), zstd livello 3, dati grezzi se il guadagno e' sotto il 10%, deduplica per hash, ricette. |
 | Ripristino (**simulato**) | Ricostruisce dalla ricetta verificando hash di ogni chunk e dell'intero file; confronta con il file attuale. |
-| Gruppi e dizionari (**simulati**) | Ipergrafo da sketch bottom-64 di sequenze di 8 byte (iperarchi troppo comuni scartati), partizionatore **interno** greedy con semi lontani + raffinamento sul guadagno esatto della metrica (connettivita'-1), ZDICT addestrato sui file di posto pari e valutato su quelli di posto dispari; dizionario accettato solo con guadagno >= 5% sul campione di valutazione. |
+| Gruppi e dizionari (**simulati**) | Ipergrafo da sketch bottom-64 di sequenze di 8 byte (iperarchi troppo comuni scartati), **Mt-KaHyPar** (`sci-libs/mt-kahypar` 1.7.1, preset DETERMINISTIC, obiettivo km1, 4 thread, seme fisso) con ricaduta su un partizionatore interno (greedy con semi lontani + raffinamento) se la libreria manca o l'ipergrafo e' troppo piccolo, ZDICT addestrato sui file di posto pari e valutato su quelli di posto dispari; dizionario accettato solo con guadagno >= 5% sul campione di valutazione. |
 | Aree di lancio (**apply**) | Raccoglie i `READAHEAD` dei primi 3 s dopo ogni `OPEN_EXEC` dello stesso pid, calcola l'ordine **mediano** (solo pagine viste in almeno meta' dei lanci), scrive un file di appoggio con le pagine in quell'ordine (`sync_file_range` pagina per pagina, cosi' l'allocatore le mette in sequenza), `SWAP_LEAF`, verifica con `FIBMAP`. Ripianifica solo quando i lanci osservati raddoppiano. |
 
 `hyperfsd analyze <cartella>` esegue classificazione, archiviazione simulata con prova di ripristino byte per byte e
@@ -223,8 +223,10 @@ gruppi/dizionari su una cartella qualsiasi, senza modificarla.
   simulazione e riportata in uso dopo tre letture; il database SQLite e il programma non vengono mai archiviati; `fsck` pulito.
 
 ### Cosa NON c'e' in F5 (onesta')
-- **Mt-KaHyPar non e' integrato** (richiede TBB e hwloc, non installati): c'e' un partizionatore greedy interno dietro la stessa interfaccia.
-  Sul corpus sintetico fa meglio di una ripartizione a rotazione, ma non e' confrontato con Mt-KaHyPar ne' provato su posta reale.
+- **Mt-KaHyPar e' integrato** (inizialmente l'avevo dichiarato non disponibile: avevo cercato solo nel repository `gentoo`, ma il pacchetto e' installato
+  dall'overlay `gentoo-mcp-lab`). Su 240 messaggi sintetici in 3 famiglie: costo di taglio 19 con Mt-KaHyPar, 42 con il partizionatore interno, 209 con una
+  ripartizione a rotazione; guadagno dei dizionari sul campione di valutazione 19-47%. Nella VM raggruppa 40 messaggi di 2 famiglie esattamente (20+20).
+  Mai provato su posta reale.
 - **Archiviazione e ripristino NON modificano il volume:** il kernel non ha le foglie PACKED/CHUNK/DICT, quindi i file non occupano
   meno spazio. I numeri (spazio risparmiato, guadagno dei dizionari) sono stime su dati letti, non misure su disco.
 - **Aree di lancio per singolo file:** niente regione fisica comune a piu' file; l'ordine e' ricavato dai soli eventi di `READAHEAD`

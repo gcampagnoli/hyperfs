@@ -90,11 +90,13 @@ static int cmd_analyze(const std::string& dir, unsigned ngroups) {
         std::vector<std::vector<uint64_t>> sk;
         for (auto& m : mails) sk.push_back(sketch(m));
         Hypergraph g = build_hypergraph(sk);
-        auto part = partition(g, (int)ngroups);
+        const char* who = "";
+        auto part = partition(g, (int)ngroups, 0.25, &who);
+        auto own = partition_builtin(g, (int)ngroups);
         std::vector<int> rr(mails.size());
         for (size_t i = 0; i < rr.size(); i++) rr[i] = (int)(i % ngroups);        // riferimento: ripartizione a caso
-        printf("ipergrafo: %d file, %zu iperarchi; costo di taglio %llu (ripartizione a rotazione: %llu)\n", g.n, g.edges.size(),
-               (unsigned long long)cut_cost(g, part, (int)ngroups), (unsigned long long)cut_cost(g, rr, (int)ngroups));
+        printf("ipergrafo: %d file, %zu iperarchi; costo di taglio %llu con %s (partizionatore interno: %llu, rotazione: %llu)\n", g.n, g.edges.size(),
+               (unsigned long long)cut_cost(g, part, (int)ngroups), who, (unsigned long long)cut_cost(g, own, (int)ngroups), (unsigned long long)cut_cost(g, rr, (int)ngroups));
         for (unsigned gi = 0; gi < ngroups; gi++) {
             std::vector<std::vector<uint8_t>> files;
             for (size_t i = 0; i < mails.size(); i++) if (part[i] == (int)gi) files.push_back(mails[i]);
@@ -164,6 +166,7 @@ private:
     ChunkStore store_;
     LaunchTracer tracer_;
     uint64_t dropped_ = 0;
+    size_t last_groups_ = 0;
     std::chrono::steady_clock::time_point last_scan_{};
     std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
     std::map<uint64_t, uint64_t> launch_sig_;
@@ -256,12 +259,15 @@ private:
         std::vector<std::vector<uint8_t>> mails;
         for (auto& [ino, t] : files_)
             if (t.st.kind == Kind::Mail && t.st.archived) try { mails.push_back(read_whole(t.path)); } catch (...) {}
-        if (mails.size() < 16) return;
+        if (mails.size() < 16 || mails.size() == last_groups_) return;      // niente da rifare se non e' cambiato l'insieme
+        last_groups_ = mails.size();
         std::vector<std::vector<uint64_t>> sk;
         for (auto& m : mails) sk.push_back(sketch(m));
         auto g = build_hypergraph(sk);
         int parts = std::max<int>(2, (int)(mails.size() / 64));
-        auto part = partition(g, parts);
+        const char* who = "";
+        auto part = partition(g, parts, 0.25, &who);
+        log("gruppi: partizionatore %s, %zu file in %d gruppi", who, mails.size(), parts);
         for (int gi = 0; gi < parts; gi++) {
             std::vector<std::vector<uint8_t>> grp;
             for (size_t i = 0; i < mails.size(); i++) if (part[i] == gi) grp.push_back(mails[i]);
