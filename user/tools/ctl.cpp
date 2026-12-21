@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <random>
+#include <fcntl.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -46,6 +48,8 @@ int main(int argc, char** argv) try {
         printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
                (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
         printf("decompressione: %u spazi di lavoro su %u, %llu attese\n", i.zws_alloc, i.zws_max, (unsigned long long)i.zws_waits);
+        printf("chunk decompressi: %llu decompressioni; cache %llu byte, %llu successi, %llu mancati, %llu espulsi\n", (unsigned long long)i.decomp,
+               (unsigned long long)i.cc_bytes, (unsigned long long)i.cc_hits, (unsigned long long)i.cc_miss, (unsigned long long)i.cc_evict);
     } else if (cmd == "telemetry") {
         c.telemetry(path(3) == "on");
     } else if (cmd == "events") {
@@ -88,6 +92,21 @@ int main(int argc, char** argv) try {
         auto ino = Control::ino_of(f);
         try { c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data); printf("ERRORE: il kernel ha accettato un piano falso\n"); return 3; }
         catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
+    } else if (cmd == "readrand") {
+        // readrand <cpu> <seed> <file...>: legge ogni file a blocchi da 4 KiB in ordine casuale (accesso casuale)
+        cpu_set_t set; CPU_ZERO(&set); CPU_SET(atoi(path(3).c_str()), &set);
+        sched_setaffinity(0, sizeof(set), &set);
+        std::mt19937_64 rng(strtoull(path(4).c_str(), nullptr, 0));
+        uint64_t total = 0; char buf[4096];
+        for (int i = 5; i < argc; i++) {
+            int fd = open(argv[i], O_RDONLY); if (fd < 0) continue;
+            off_t sz = lseek(fd, 0, SEEK_END);
+            std::vector<off_t> blk; for (off_t o = 0; o < sz; o += 4096) blk.push_back(o);
+            std::shuffle(blk.begin(), blk.end(), rng);
+            for (auto o : blk) { ssize_t n = pread(fd, buf, sizeof buf, o); if (n > 0) total += (uint64_t)n; }
+            close(fd);
+        }
+        printf("letti %llu byte in ordine casuale\n", (unsigned long long)total);
     } else if (cmd == "readcpu") {
         // readcpu <cpu> <file...>: legge i file restando sulla CPU indicata (prova dell'affinita' NUMA)
         cpu_set_t set; CPU_ZERO(&set); CPU_SET(atoi(path(3).c_str()), &set);

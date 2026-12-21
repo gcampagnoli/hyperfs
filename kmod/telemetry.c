@@ -148,6 +148,13 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.zws_max = sbi->zp_max;
 	i.zws_waits = sbi->zp_waits;
 	spin_unlock(&sbi->zp_lock);
+	i.decomp = atomic64_read(&sbi->st_decomp);
+	mutex_lock(&sbi->cclock);
+	i.cc_bytes = sbi->cc_bytes;
+	i.cc_hits = sbi->cc_hits;
+	i.cc_miss = sbi->cc_miss;
+	i.cc_evict = sbi->cc_evict;
+	mutex_unlock(&sbi->cclock);
 	up_read(&sbi->tree_lock);
 	i.block_size = HFS_BLOCK_SIZE;
 	i.telemetry = READ_ONCE(sbi->tele_on);

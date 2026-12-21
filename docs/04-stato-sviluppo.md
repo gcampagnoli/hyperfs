@@ -277,3 +277,7 @@ Il demone addestra un dizionario per partizione sui file prossimi all'archiviazi
 ## F13 - decompressione parallela
 
 Pool di spazi di lavoro zstd (`zstd_workers`) al posto del mutex unico `zlock`. Prova: `tools/vm/run-vm-zpool-test.sh`. Dettagli in `docs/06-foglia-packed.md`.
+
+## F14 - NUMA spento di default, cache dei chunk decompressi
+
+`numa_replicas` unico interruttore NUMA (0 di default, inerte con un solo nodo); nuova cache LRU dei chunk decompressi (`chunk_cache_kb`). Prova: `tools/vm/run-vm-ccache-test.sh`. Dettagli in `docs/06-foglia-packed.md`.

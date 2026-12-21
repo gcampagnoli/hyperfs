@@ -74,7 +74,7 @@ module_param(max_dict_bytes, uint, 0644);
 MODULE_PARM_DESC(max_dict_bytes, "dimensione massima (byte) dei dizionari nuovi (16..32768)");
 static unsigned int numa_replicas;
 module_param(numa_replicas, uint, 0644);
-MODULE_PARM_DESC(numa_replicas, "copie per dizionario, una per nodo NUMA (0 = affinita' disattivata)");
+MODULE_PARM_DESC(numa_replicas, "affinita' NUMA: copie per dizionario e spazi zstd sul nodo locale (0 = disattivata, predefinito; senza effetto con un solo nodo)");
 
 #define DD_NODE_BITS 10
 #define DD_KEY(id, node) (((unsigned long)(id) << DD_NODE_BITS) | (unsigned long)(node))
@@ -326,7 +326,7 @@ struct hfs_zws {
 
 static struct hfs_zws *zws_get(struct hfs_sb_info *sbi)
 {
-	int node = READ_ONCE(numa_replicas) ? numa_node_id() : NUMA_NO_NODE;
+	int node = READ_ONCE(numa_replicas) && nr_node_ids > 1 ? numa_node_id() : NUMA_NO_NODE;
 	bool waited = false;
 
 	for (;;) {
@@ -424,6 +424,7 @@ static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void 
 		r = zstd_decompress_dctx(ctx, dst, dst_len, src, src_len);
 	if (zstd_is_error(r) || r != dst_len)
 		ret = -EUCLEAN;
+	atomic64_inc(&sbi->st_decomp);
 out:
 	zws_put(sbi, w);
 	return ret;
@@ -503,11 +504,14 @@ static void oseg_ensure_buf(struct hfs_sb_info *sbi)
 		sbi->oseg.buf = kmalloc(HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE, GFP_NOFS);
 }
 
+static void cc_free_all(struct hfs_sb_info *sbi);
+
 void hfs_packed_free(struct hfs_sb_info *sbi)
 {
 	kfree(sbi->oseg.buf);
 	sbi->oseg.buf = NULL;
 	zws_free_all(sbi);
+	cc_free_all(sbi);
 	ddict_drop_all(sbi);
 }
 
@@ -789,6 +793,111 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 	return ret;
 }
 
+/* ------------------------------------------------------------------ cache dei chunk decompressi */
+/*
+ * Cache LRU dei chunk gia' decompressi, per id (immutabile: l'id e' l'hash del contenuto). Serve alle letture
+ * casuali (ogni pagina richiesta altrimenti decomprime di nuovo tutto il chunk) e ai chunk condivisi fra file.
+ * Usata solo dal percorso di lettura: archiviazione, ricompressione e spostamento verificano sempre dal disco.
+ * Duplica in parte la page cache: tetto in KiB, 0 = disattivata.
+ */
+static unsigned int chunk_cache_kb = 4096;
+module_param(chunk_cache_kb, uint, 0644);
+MODULE_PARM_DESC(chunk_cache_kb, "tetto (KiB) della cache dei chunk decompressi; 0 = disattivata");
+
+#define CC_OVERHEAD 64u
+
+struct hfs_cchunk {
+	struct list_head lru;			/* in testa il meno recente */
+	u64 id;
+	u32 len;
+	atomic_t users;
+	void *data;
+};
+
+static bool cc_lookup(struct hfs_sb_info *sbi, u64 id, u32 len, void *dst)
+{
+	struct hfs_cchunk *c;
+
+	if (!READ_ONCE(chunk_cache_kb))
+		return false;
+	mutex_lock(&sbi->cclock);
+	c = xa_load(&sbi->cchunks, id);
+	if (!c || c->len != len) {
+		sbi->cc_miss++;
+		mutex_unlock(&sbi->cclock);
+		return false;
+	}
+	atomic_inc(&c->users);			/* da qui in poi non si espelle */
+	list_move_tail(&c->lru, &sbi->cc_lru);
+	sbi->cc_hits++;
+	mutex_unlock(&sbi->cclock);
+	memcpy(dst, c->data, len);
+	atomic_dec(&c->users);
+	return true;
+}
+
+static void cc_free_one(struct hfs_sb_info *sbi, struct hfs_cchunk *c)
+{
+	xa_erase(&sbi->cchunks, c->id);
+	list_del(&c->lru);
+	sbi->cc_bytes -= c->len + CC_OVERHEAD;
+	kvfree(c->data);
+	kfree(c);
+}
+
+static void cc_insert(struct hfs_sb_info *sbi, u64 id, const void *raw, u32 len)
+{
+	u64 lim = (u64)READ_ONCE(chunk_cache_kb) << 10;
+	struct hfs_cchunk *c, *it, *n;
+	void *copy;
+
+	if (!lim || len + CC_OVERHEAD > lim)
+		return;
+	copy = kvmalloc(len, GFP_NOFS);
+	c = kzalloc(sizeof(*c), GFP_NOFS);
+	if (!copy || !c) {
+		kvfree(copy);
+		kfree(c);
+		return;
+	}
+	memcpy(copy, raw, len);
+	c->id = id;
+	c->len = len;
+	c->data = copy;
+	mutex_lock(&sbi->cclock);
+	if (xa_load(&sbi->cchunks, id))
+		goto drop;			/* un altro lettore l'ha messo nel frattempo */
+	list_for_each_entry_safe(it, n, &sbi->cc_lru, lru) {
+		if (sbi->cc_bytes + len + CC_OVERHEAD <= lim)
+			break;
+		if (!atomic_read(&it->users)) {
+			cc_free_one(sbi, it);
+			sbi->cc_evict++;
+		}
+	}
+	if (sbi->cc_bytes + len + CC_OVERHEAD > lim || xa_err(xa_store(&sbi->cchunks, id, c, GFP_NOFS)))
+		goto drop;			/* tutto in uso o memoria insufficiente: si rinuncia a metterlo */
+	list_add_tail(&c->lru, &sbi->cc_lru);
+	sbi->cc_bytes += len + CC_OVERHEAD;
+	mutex_unlock(&sbi->cclock);
+	return;
+drop:
+	mutex_unlock(&sbi->cclock);
+	kvfree(copy);
+	kfree(c);
+}
+
+static void cc_free_all(struct hfs_sb_info *sbi)
+{
+	struct hfs_cchunk *it, *n;
+
+	mutex_lock(&sbi->cclock);
+	list_for_each_entry_safe(it, n, &sbi->cc_lru, lru)
+		cc_free_one(sbi, it);
+	mutex_unlock(&sbi->cclock);
+	xa_destroy(&sbi->cchunks);
+}
+
 /* ------------------------------------------------------------------ lettura */
 struct pcache {
 	u8 *raw, *tmp;
@@ -877,6 +986,8 @@ static int pcache_load(struct inode *inode, struct pcache *pc, u64 pos)
 		return 0;
 	down_read(&sbi->tree_lock);
 	ret = packed_locate(sb, inode->i_ino, pos, &id, &cstart, &clen);
+	if (!ret && clen <= HFS_MAX_CHUNK && cc_lookup(sbi, id, clen, pc->raw))
+		goto loaded;
 	if (!ret)
 		ret = chunk_get(sb, id, &ci);
 	if (ret == -ENOENT)
@@ -885,6 +996,9 @@ static int pcache_load(struct inode *inode, struct pcache *pc, u64 pos)
 		ret = -EUCLEAN;
 	if (!ret)
 		ret = chunk_decode(sb, &ci, pc->raw, pc->tmp);
+	if (!ret)
+		cc_insert(sbi, id, pc->raw, clen);
+loaded:
 	up_read(&sbi->tree_lock);
 	if (ret)
 		return ret;

@@ -196,3 +196,14 @@ Le letture PACKED girano con `tree_lock` condiviso, ma lo spazio di lavoro zstd 
 Prova (`tools/vm/run-vm-zpool-test.sh`, VM con 4 vCPU su 4 core del server di prova, 3056 file PACKED, 4 lettori su 4 CPU a freddo): con 1 spazio 510 ms e 17020 attese, con 4 spazi 290 ms e nessuna attesa (circa 1,8x; sul kernel di debug 1170 -> 880 ms). Una sola misura per configurazione, su dati sintetici e dischi in cache dell'host: indica la direzione, non e' un benchmark. Contenuto identico, `fsck` pulito, nessun avviso KASAN/lockdep; ripassano packed, stress, posix, daemon-pack, params.
 
 Restano serializzati: la cache dei dizionari (`dlock`, tenuto per poco sul percorso di successo, ma per tutta la lettura da disco quando il dizionario manca) e la scrittura/verifica sotto `tree_lock` esclusivo. Non provato oltre 4 CPU: il collo di bottiglia con molti thread potrebbe spostarsi altrove.
+
+
+## NUMA fuori dai default e cache dei chunk decompressi (F14)
+
+**NUMA.** Resta un solo interruttore, il parametro del modulo `numa_replicas`, **spento di default** (0). Vale per le copie dei dizionari e per gli spazi di lavoro zstd, ed e' senza effetto (nessun costo) quando il sistema ha un solo nodo (`nr_node_ids == 1`). Il demone ha `--numa off` di default.
+
+**Cache dei chunk decompressi.** Parametro `chunk_cache_kb` (predefinito 4096 KiB, 0 = disattivata, modificabile a caldo). Cache LRU per id di chunk (l'id e' l'hash del contenuto, quindi immutabile), usata solo dal percorso di lettura: archiviazione, ricompressione e spostamento verificano sempre dal disco. Serve alle letture casuali (senza cache ogni pagina richiesta decomprime di nuovo l'intero chunk) e ai chunk condivisi fra file. `hyperfs-ctl info` mostra decompressioni totali, memoria, successi, mancati, espulsi.
+
+Prova (`tools/vm/run-vm-ccache-test.sh`, 3056 file PACKED, due passate di letture casuali a 4 KiB con la page cache svuotata fra le passate): cache spenta 78299 decompressioni; cache da 64 KiB 65565 (quasi inutile, e un po' piu' lenta: 1270 ms contro 1190 ms per la prima passata, perche' si espelle quasi a ogni inserimento); cache da 64 MiB 9090 (una per chunk), prima passata 830 ms contro 1190, seconda 380 ms contro 1170. Kernel dist e debug PASS, `fsck` pulito, regressioni packed/posix/stress/daemon-pack/zpool/params PASS.
+
+Attenzione a come si legge il risultato: la seconda passata e' veloce perche' la cache dei chunk tiene cio' che la page cache aveva scartato, cioe' **la stessa memoria e' usata due volte**. Il guadagno vero e' sulle letture casuali dentro un chunk e sui chunk condivisi; per letture sequenziali una sola volta la cache e' un costo (copia in piu' e memoria) senza beneficio. Il valore predefinito di 4 MiB e' prudente e non e' tarato su carichi reali; un tetto troppo piccolo rispetto all'insieme di lavoro peggiora, non migliora.

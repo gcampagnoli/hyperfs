@@ -65,6 +65,11 @@ struct hfs_sb_info {
 	u32 zp_alloc, zp_max, zp_nfree;		/* esistenti (o in allocazione), tetto, liberi */
 	u64 zp_waits;				/* volte che una decompressione ha dovuto aspettare */
 	size_t zws_size;
+	atomic64_t st_decomp;			/* decompressioni zstd eseguite */
+	struct mutex cclock;			/* cache dei chunk decompressi */
+	struct xarray cchunks;			/* id -> struct hfs_cchunk */
+	struct list_head cc_lru;
+	u64 cc_bytes, cc_hits, cc_miss, cc_evict;
 	struct hfs_oseg {			/* segmento aperto: esiste solo dentro una transazione */
 		bool open;
 		u64 start;

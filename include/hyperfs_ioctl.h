@@ -85,6 +85,8 @@ struct hfs_ioc_info {
 	__u32 zws_alloc;	/* spazi di lavoro zstd allocati */
 	__u32 zws_max;		/* tetto di decompressioni concorrenti */
 	__u64 zws_waits;	/* decompressioni che hanno dovuto aspettare uno spazio */
+	__u64 decomp;		/* decompressioni zstd eseguite */
+	__u64 cc_bytes, cc_hits, cc_miss, cc_evict;	/* cache dei chunk decompressi */
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */
