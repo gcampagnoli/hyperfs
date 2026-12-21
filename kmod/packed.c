@@ -2868,6 +2868,73 @@ done:
 	return ret;
 }
 
+/* Figli di una sequenza. */
+static int do_seq_read(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_seq_read q;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_ref_info *out;
+	struct hfs_seq_item *h;
+	u8 *buf;
+	u32 n = 0, i;
+	int ret;
+
+	if (copy_from_user(&q, arg, sizeof(q)))
+		return -EFAULT;
+	buf = kmalloc(SEQ_BUF, GFP_KERNEL);
+	out = kcalloc(HFS_SEQ_MAX_REFS, sizeof(*out), GFP_KERNEL);
+	if (!buf || !out) {
+		kfree(buf);
+		kfree(out);
+		return -ENOMEM;
+	}
+	h = (void *)buf;
+	down_read(&sbi->tree_lock);
+	ret = seq_get(sb, q.id, buf, &n);
+	if (ret == -EUCLEAN)
+		ret = -ENOENT;		/* sequenza inesistente (o malformata: fsck la segnala) */
+	if (ret)
+		goto out;
+	q.len = le64_to_cpu(h->len);
+	q.depth = h->depth;
+	q.refs = le32_to_cpu(h->refs);
+	q.nrefs = n;
+	for (i = 0; i < n; i++) {
+		const struct hfs_packed_ref *r = &seq_refs(buf)[i];
+
+		out[i].id = le64_to_cpu(r->id);
+		out[i].len = ref_len(r);
+		if (ref_seq(r)) {
+			u8 *cb = kmalloc(SEQ_BUF, GFP_KERNEL);
+			u32 cn;
+
+			if (!cb) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			ret = seq_get(sb, out[i].id, cb, &cn);
+			if (!ret) {
+				out[i].kind = HFS_REF_SEQ;
+				out[i].depth = ((struct hfs_seq_item *)cb)->depth;
+				out[i].refs = le32_to_cpu(((struct hfs_seq_item *)cb)->refs);
+			}
+			kfree(cb);
+			if (ret)
+				goto out;
+		}
+	}
+out:
+	up_read(&sbi->tree_lock);
+	kfree(buf);
+	if (!ret) {
+		q.nret = min(q.max, n);
+		if ((q.nret && copy_to_user(u64_to_user_ptr(q.buf), out, q.nret * sizeof(*out))) || copy_to_user(arg, &q, sizeof(q)))
+			ret = -EFAULT;
+	}
+	kfree(out);
+	return ret;
+}
+
 /*
  * Stessa successione di chunk (id e lunghezza)? Confronto a flussi, senza materializzare le liste: ogni flusso e' un elenco
  * di riferimenti (livello 0, in memoria) con discesa nelle sequenze (livelli 1..HFS_SEQ_MAX_DEPTH, letti dall'albero).
@@ -3260,6 +3327,8 @@ long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 		return do_file_refs(sb, arg);
 	case HYPERFS_IOC_SEQ_APPLY:
 		return do_seq_apply(sb, arg);
+	case HYPERFS_IOC_SEQ_READ:
+		return do_seq_read(sb, arg);
 	case HYPERFS_IOC_PACK:
 		return do_pack(sb, arg);
 	case HYPERFS_IOC_UNPACK:

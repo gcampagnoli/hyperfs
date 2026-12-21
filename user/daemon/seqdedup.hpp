@@ -25,10 +25,14 @@ struct SeqOpts {
     unsigned max_rounds = 12;
     unsigned max_depth = HFS_SEQ_MAX_DEPTH;
     unsigned max_kids = HFS_SEQ_MAX_REFS;
+    unsigned min_reuse_kids = 4;             // una sequenza esistente di profondita' 1 si riusa solo se ha almeno tanti figli (ogni riuso risparmia (figli-1) x 12 byte)
 };
 
+// Sequenza gia' presente nel volume (letta con SEQ_READ): il planner ne riconosce le successioni nei file.
+struct SeqKnown { uint64_t id = 0; uint32_t len = 0; uint8_t depth = 1; std::vector<hfs_ref_info> kids; };
+
 struct SeqPlanOp { uint32_t file, start, count, node; };      // start: indice nel vettore del file AL MOMENTO dell'operazione
-struct SeqNode { std::vector<uint32_t> kids; uint8_t depth = 1; uint64_t len = 0; uint32_t uses = 0; };
+struct SeqNode { std::vector<uint32_t> kids; uint8_t depth = 1; uint64_t len = 0; uint32_t uses = 0; uint64_t existing = 0; };   // existing != 0: sequenza gia' nel volume (seq_id)
 struct SeqSymInfo { uint64_t id = 0; uint32_t len = 0; uint8_t kind = HFS_REF_CHUNK, depth = 0; int32_t node = -1; };
 
 struct SeqPlan {
@@ -36,7 +40,7 @@ struct SeqPlan {
     std::vector<SeqNode> nodes;
     std::vector<SeqPlanOp> ops;              // nell'ordine di applicazione (per file, l'ordine e' quello da rispettare)
     std::vector<std::vector<uint32_t>> final_lists;   // dopo il piano (per i controlli)
-    uint64_t refs_before = 0, refs_after = 0, node_bytes = 0, saved_bytes = 0;
+    uint64_t refs_before = 0, refs_after = 0, node_bytes = 0, saved_bytes = 0, reused_nodes = 0, reused_ops = 0;
     int64_t net() const { return (int64_t)saved_bytes - (int64_t)node_bytes; }
 };
 
@@ -52,7 +56,7 @@ inline int64_t gain(uint64_t n, uint64_t k) { return (int64_t)n * (int64_t)(k - 
 }
 
 // files[i] = riferimenti di primo livello del file i (chunk e sequenze gia' esistenti, come simboli opachi).
-inline SeqPlan seq_plan(const std::vector<std::vector<hfs_ref_info>>& files, const SeqOpts& o = {}) {
+inline SeqPlan seq_plan(const std::vector<std::vector<hfs_ref_info>>& files, const SeqOpts& o = {}, const std::vector<SeqKnown>& known = {}) {
     using namespace seqdetail;
     SeqPlan P;
     std::map<std::pair<uint8_t, uint64_t>, uint32_t> symidx;
@@ -73,6 +77,57 @@ inline SeqPlan seq_plan(const std::vector<std::vector<hfs_ref_info>>& files, con
         for (size_t i = 0; i < n; i++) F[f][i] = {sym_of(files[f][i]), i + 1 < n ? int32_t(i + 1) : -1, int32_t(i) - 1, false};
         fw[f].init(n);
         P.refs_before += n;
+    }
+    // 0. Riconoscimento delle sequenze esistenti: dal livello piu' basso, le corse di riferimenti che coincidono con i figli di una
+    //    sequenza gia' nel volume si sostituiscono con essa (nessun nodo nuovo: il kernel verifica la successione appiattita).
+    if (!known.empty()) {
+        std::vector<size_t> order;
+        for (size_t i = 0; i < known.size(); i++) if (known[i].kids.size() >= 2 && (known[i].depth > 1 || known[i].kids.size() >= o.min_reuse_kids)) order.push_back(i);   // i livelli alti raccolgono solo simboli gia' riusati
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return known[a].depth < known[b].depth; });
+        std::map<uint64_t, uint32_t> node_of;
+        for (size_t at = 0; at < order.size();) {
+            size_t end = at; while (end < order.size() && known[order[end]].depth == known[order[at]].depth) end++;
+            struct K { size_t k; std::vector<uint32_t> ks; uint32_t sidx; };
+            std::unordered_map<uint32_t, std::vector<K>> by_first;
+            for (size_t i = at; i < end; i++) {
+                const auto& kn = known[order[i]];
+                K k; k.k = order[i];
+                for (auto& r : kn.kids) k.ks.push_back(sym_of(r));
+                hfs_ref_info self{}; self.id = kn.id; self.len = kn.len; self.kind = HFS_REF_SEQ; self.depth = kn.depth;
+                k.sidx = sym_of(self);
+                by_first[k.ks[0]].push_back(std::move(k));
+            }
+            for (auto& [s, v] : by_first) std::sort(v.begin(), v.end(), [](const K& a, const K& b) { return a.ks.size() > b.ks.size(); });
+            for (size_t f = 0; f < F.size(); f++)
+                for (int32_t c = F[f].empty() ? -1 : 0; c >= 0; c = F[f][c].nxt) {
+                    auto it = by_first.find(F[f][c].sym);
+                    if (it == by_first.end()) continue;
+                    for (auto& k : it->second) {
+                        int32_t x = c; size_t m = 0;
+                        while (m < k.ks.size() && x >= 0 && F[f][x].sym == k.ks[m]) { x = F[f][x].nxt; m++; }
+                        if (m != k.ks.size()) continue;
+                        const auto& kn = known[k.k];
+                        auto nit = node_of.find(kn.id);
+                        if (nit == node_of.end()) {
+                            SeqNode nd; nd.kids = k.ks; nd.depth = kn.depth; nd.len = kn.len; nd.existing = kn.id;
+                            nit = node_of.emplace(kn.id, (uint32_t)P.nodes.size()).first;
+                            P.nodes.push_back(nd);
+                            P.reused_nodes++;
+                        }
+                        P.ops.push_back({(uint32_t)f, (uint32_t)fw[f].sum_before(c), (uint32_t)k.ks.size(), nit->second});
+                        P.nodes[nit->second].uses++;
+                        P.reused_ops++;
+                        P.saved_bytes += (uint64_t)(k.ks.size() - 1) * 12;
+                        int32_t d = F[f][c].nxt;
+                        F[f][c].sym = k.sidx;
+                        for (size_t i = 1; i < k.ks.size(); i++) { int32_t nx = F[f][d].nxt; fw[f].add(d, -1); F[f][d].dead = true; d = nx; }
+                        F[f][c].nxt = d;
+                        if (d >= 0) F[f][d].prv = c;
+                        break;
+                    }
+                }
+            at = end;
+        }
     }
     auto pair_depth = [&](uint32_t a, uint32_t b) { return 1u + std::max(P.syms[a].depth, P.syms[b].depth); };
     for (unsigned round = 0; round < o.max_rounds; round++) {
@@ -193,6 +248,7 @@ inline SeqApplyStats seq_apply_plan(Control& c, const std::vector<uint64_t>& ino
     std::vector<std::vector<const SeqPlanOp*>> per(inos.size());
     for (auto& op : P.ops) per[op.file].push_back(&op);
     std::vector<uint32_t> real(P.nodes.size(), 0);
+    for (size_t i = 0; i < P.nodes.size(); i++) real[i] = (uint32_t)P.nodes[i].existing;
     for (size_t f = 0; f < inos.size(); f++) {
         if (per[f].empty()) continue;
         if (pause) pause();

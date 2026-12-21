@@ -349,7 +349,25 @@ parziale, uno diverso: riferimenti 2826 → 488 con 8 nodi, contenuto identico, 
 Test unitario del piano (`hyperfd-unittest`): rigioco delle operazioni, appiattimento uguale all'originale, limiti del formato,
 24000 chunk × 4 copie ridotti a ≤ 40 riferimenti.
 
-**Limiti.** I nodi esistenti sono simboli opachi: una nuova copia di un file già fattorizzato resta con riferimenti diretti a chunk
-(i dati sono comunque condivisi; si perde solo il risparmio di metadati), a meno di non spacchettare e ripianificare. Una sequenza
+**Limiti.** Una sequenza
 non si scioglie da sola quando il suo ultimo file cambia in parte (il file torna PLAIN e rilascia tutto). Il guadagno resta quello
 misurato sopra: da pochi centesimi a una frazione dei metadati, solo con ripetizioni lunghe.
+
+## F23 — Riconoscimento e riutilizzo delle sequenze esistenti
+
+Chiude il limite di F21: una nuova copia (o un file con una successione già fattorizzata) ora si aggancia alle sequenze già nel volume.
+- **Kernel:** ioctl `SEQ_READ` (CAP_SYS_ADMIN): figli di una sequenza (id, lunghezza, per le sequenze figlie anche profondità e
+  conteggio), più lunghezza, profondità e `refs` della sequenza. Nessun cambio di formato: il riuso passa da `SEQ_APPLY` con
+  `seq_id` esistente, che il kernel verifica come prima (successione appiattita identica).
+- **Demone:** raccoglie le sequenze di primo livello di *tutti* i file archiviati (anche con un solo riferimento) e, con `SEQ_READ`,
+  risale ricorsivamente ai figli (fino a 20000). Il planner (`seq_plan(files, opts, known)`) fa prima una fase di riconoscimento, dal
+  livello di profondità più basso: le corse di simboli uguali ai figli diretti di una sequenza nota si sostituiscono con essa, anche
+  nel caso nidificato (una copia grezza di un file con una sequenza di profondità 3 diventa un solo riferimento passando per i livelli 1,
+  2, 3). Non crea nodi: nessun costo, e `real[nodo]` è già l'id esistente all'applicazione. Soglia `min_reuse_kids` (4) per le sequenze
+  di profondità 1; i livelli alti raccolgono simboli già riusati. Poi il Re-Pair di F21 gira sul resto, trattando le sequenze note come
+  simboli.
+- **Prove:** unitario (rigioco, tre sequenze note, copia grezza → un riferimento, soglia); `run-vm-daemon-seq-test.sh` passo 2b: una nuova
+  copia di c1 diventa `SEQ 8` (lo stesso riferimento di c1, refs 3 → 4) con 14 operazioni su sequenze esistenti e 0 nodi creati; `run-vm-seq-test.sh`
+  verifica `seq-read` (profondità, figli, sequenza inesistente).
+- **Limiti:** si riconoscono solo successioni uguali ai figli *diretti* di una sequenza nota (corse parziali di una sequenza non sono
+  riusabili: le sequenze sono immutabili); due sequenze con lo stesso contenuto già presenti non si unificano.

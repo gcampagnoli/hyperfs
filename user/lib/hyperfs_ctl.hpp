@@ -134,6 +134,11 @@ public:
         }
         return all;
     }
+    // Figli di una sequenza (con profondita' e conteggio dei figli che sono sequenze).
+    std::vector<hfs_ref_info> seq_read(uint64_t id, hfs_ioc_seq_read* info = nullptr) const {
+        std::vector<hfs_ref_info> v(HFS_SEQ_READ_MAX); hfs_ioc_seq_read q{}; q.id = id; q.buf = reinterpret_cast<uintptr_t>(v.data()); q.max = HFS_SEQ_READ_MAX;
+        call(HYPERFS_IOC_SEQ_READ, q, "SEQ_READ"); v.resize(q.nret); if (info) *info = q; return v;
+    }
     // Applica fino a HFS_SEQ_OPS_MAX operazioni; ritorna quante ne ha eseguite (ops[i].out_id = sequenza). Un'operazione
     // rifiutata prima di toccare l'albero (EINVAL/E2BIG) non annulla le precedenti: *err = errno, ritorno = eseguite.
     uint32_t seq_apply(uint64_t ino, uint64_t gen, std::vector<hfs_seq_op>& ops, int* err = nullptr) const {

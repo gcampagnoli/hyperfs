@@ -298,6 +298,8 @@ static void check_plan(const std::vector<std::vector<hfs_ref_info>>& files, cons
     for (size_t f = 0; f < files.size(); f++) for (auto& r : files[f]) v[f].push_back(idx.at({(uint8_t)r.kind, r.id}));
     std::vector<uint32_t> nodesym(P.nodes.size());
     for (uint32_t i = 0; i < P.syms.size(); i++) if (P.syms[i].node >= 0) nodesym[P.syms[i].node] = i;
+    std::map<uint64_t, uint32_t> exist_node;                      // sequenze gia' nel volume sostituite dal piano
+    for (uint32_t n = 0; n < P.nodes.size(); n++) if (P.nodes[n].existing) { exist_node[P.nodes[n].existing] = n; nodesym[n] = idx.at({HFS_REF_SEQ, P.nodes[n].existing}); }
     for (auto& op : P.ops) {
         auto& L = v[op.file];
         CHECK(op.count >= 2 && op.start + op.count <= L.size(), "%s: operazione fuori dai limiti", what);
@@ -309,17 +311,24 @@ static void check_plan(const std::vector<std::vector<hfs_ref_info>>& files, cons
     CHECK(v == P.final_lists, "%s: le liste finali non coincidono con il rigioco", what);
     // 2. appiattisce e confronta con l'originale
     std::function<void(uint32_t, std::vector<uint64_t>&)> flat = [&](uint32_t s, std::vector<uint64_t>& out) {
-        if (P.syms[s].node < 0) { if (P.syms[s].kind == HFS_REF_CHUNK) out.push_back(P.syms[s].id); else out.push_back(~P.syms[s].id); return; }
+        if (P.syms[s].node < 0) {
+            if (P.syms[s].kind == HFS_REF_CHUNK) { out.push_back(P.syms[s].id); return; }
+            auto e = exist_node.find(P.syms[s].id);
+            if (e == exist_node.end()) { out.push_back(~P.syms[s].id); return; }       // sequenza opaca
+            for (auto k : P.nodes[e->second].kids) flat(k, out);
+            return;
+        }
         for (auto k : P.nodes[P.syms[s].node].kids) flat(k, out);
     };
     for (size_t f = 0; f < files.size(); f++) {
         std::vector<uint64_t> got, want;
         for (auto s : v[f]) flat(s, got);
-        for (auto& r : files[f]) want.push_back(r.kind == HFS_REF_CHUNK ? r.id : ~r.id);
+        for (auto& r : files[f]) flat(idx.at({(uint8_t)r.kind, r.id}), want);
         CHECK(got == want, "%s: file %zu appiattito diverso dall'originale", what, f);
     }
     for (auto& n : P.nodes) {
         CHECK(n.kids.size() >= 2 && n.kids.size() <= HFS_SEQ_MAX_REFS, "%s: figli %zu", what, n.kids.size());
+        if (n.existing) continue;
         CHECK(n.depth >= 1 && n.depth <= HFS_SEQ_MAX_DEPTH, "%s: profondita' %u", what, n.depth);
         uint64_t l = 0; unsigned d = 0;
         for (auto k : n.kids) { l += P.syms[k].len; d = std::max<unsigned>(d, P.syms[k].depth); }
@@ -357,6 +366,33 @@ static void test_seqdedup() {
     auto M = seq_plan(mix);
     check_plan(mix, M, "misto");
     CHECK(M.nodes.size() >= 1, "il blocco comune [seq 77, 60 chunk] va fattorizzato");
+    // riuso di sequenze esistenti: S1 = chunk 1..60 (id 11), S2 = chunk 61..120 (id 12), T = [S1, S2] (id 13, profondita' 2)
+    {
+        std::vector<SeqKnown> kn(3);
+        kn[0].id = 11; kn[0].len = 60 * 4096; kn[0].depth = 1; for (uint64_t i = 1; i <= 60; i++) kn[0].kids.push_back(mkref(i));
+        kn[1].id = 12; kn[1].len = 60 * 4096; kn[1].depth = 1; for (uint64_t i = 61; i <= 120; i++) kn[1].kids.push_back(mkref(i));
+        auto sref = [](uint64_t id, uint8_t d) { hfs_ref_info r{}; r.id = id; r.len = 60 * 4096; r.kind = HFS_REF_SEQ; r.depth = d; return r; };
+        kn[2].id = 13; kn[2].len = 120 * 4096; kn[2].depth = 2; kn[2].kids = {sref(11, 1), sref(12, 1)}; kn[2].kids[1].id = 12;
+        std::vector<std::vector<hfs_ref_info>> fl(4);
+        fl[0] = {sref(13, 2)};                                                  // il file che ha gia' T
+        for (uint64_t i = 1; i <= 120; i++) fl[1].push_back(mkref(i));          // copia grezza di tutto: deve diventare T (via S1, S2)
+        for (uint64_t i = 1; i <= 60; i++) fl[2].push_back(mkref(i));           // solo S1, con code diverse
+        for (uint64_t i = 900; i < 910; i++) fl[2].push_back(mkref(i));
+        for (uint64_t i = 3000; i < 3050; i++) fl[3].push_back(mkref(i));      // senza relazione
+        // un file con S1 (i primi 60 chunk) non e' T: prima 40 chunk diversi
+        auto Pk = seq_plan(fl, SeqOpts{}, kn);
+        check_plan(fl, Pk, "riuso");
+        CHECK(Pk.final_lists[1].size() == 1, "la copia grezza di 120 chunk deve ridursi a un riferimento (%zu)", Pk.final_lists[1].size());
+        CHECK(Pk.final_lists[1] == Pk.final_lists[0], "e coincidere con la lista del file che ha gia' T");
+        CHECK(Pk.final_lists[2].size() == 11, "S1 + 10 chunk (%zu)", Pk.final_lists[2].size());
+        CHECK(Pk.final_lists[3].size() == 50, "file estraneo intatto");
+        unsigned created = 0; for (auto& n : Pk.nodes) if (!n.existing) created++;
+        CHECK(created == 0 && Pk.reused_nodes == 3, "nessun nodo nuovo, tre sequenze esistenti riusate (nuovi %u, riusati %llu)", created, (unsigned long long)Pk.reused_nodes);
+        // sotto la soglia di figli: nessun riuso
+        SeqOpts hi; hi.min_reuse_kids = 100;
+        auto Ph = seq_plan(fl, hi, kn);
+        CHECK(Ph.reused_nodes == 0, "con soglia 100 niente riuso");
+    }
     // profondita' massima: copie molto lunghe (3000 chunk) -> 89*89 > 3000 ma i nodi restano entro 4 livelli
     std::vector<std::vector<hfs_ref_info>> big(4);
     for (auto& f : big) for (uint64_t i = 1; i <= 24000; i++) f.push_back(mkref(i, 4096));

@@ -329,6 +329,11 @@ int main(int argc, char** argv) try {
             else { nchunk++; if (argc > 4) printf("CHUNK %016llx len=%u refs=%u\n", (unsigned long long)r.id, r.len, r.refs); }
         }
         printf("%llu chunk, %llu sequenze (primo livello)\n", (unsigned long long)nchunk, (unsigned long long)nseq);
+    } else if (cmd == "seq-read") {
+        hfs_ioc_seq_read q{};
+        auto v = c.seq_read(strtoull(path(3).c_str(), nullptr, 0), &q);
+        printf("sequenza: len=%llu profondita'=%u refs=%u figli=%u\n", (unsigned long long)q.len, q.depth, q.refs, q.nrefs);
+        for (auto& r : v) printf("  %s %llu len=%u%s\n", r.kind == HFS_REF_SEQ ? "SEQ  " : "CHUNK", (unsigned long long)r.id, r.len, r.kind == HFS_REF_SEQ ? "" : "");
     } else if (cmd == "seq-factor") {
         // seq-factor <file> <inizio> <quanti> [seq_id]: raggruppa refs[inizio, inizio+quanti) in una sequenza (nuova o esistente)
         uint64_t ino = Control::ino_of(path(3));

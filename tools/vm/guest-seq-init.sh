@@ -30,6 +30,9 @@ echo "INFO sequenze: $SID"
 OUT=$($C /mnt seq-factor /mnt/B1 0 5) || fail "livello 2"; T=$(echo "$OUT" | sed 's/.*sequenza //')
 echo "INFO sequenza di secondo livello: $T"
 [ "$(seqs)" = 6 ] || fail "attese 6 sequenze, trovate $(seqs)"
+$C /mnt seq-read $T | head -1 | grep -q "profondita'=2 refs=1 figli=5" || fail "seq-read di T: $($C /mnt seq-read $T | head -1)"
+[ "$($C /mnt seq-read $T | grep -c '  SEQ')" = 5 ] || fail "T deve avere 5 figli sequenza"
+$C /mnt seq-read 99999 >/dev/null 2>&1 && fail "seq-read di una sequenza inesistente doveva fallire"
 $C /mnt refs /mnt/B1 | grep -q "profondita'=2" || fail "B1 deve avere un riferimento di profondita' 2"
 echo 3 > /proc/sys/vm/drop_caches
 [ "$(sha B1)" = "$H_B1" ] || fail "B1 letto male dopo la fattorizzazione"

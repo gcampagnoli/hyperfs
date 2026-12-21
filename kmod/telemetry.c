@@ -502,6 +502,7 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case HYPERFS_IOC_FILE_CHUNKS:
 	case HYPERFS_IOC_FILE_REFS:
 	case HYPERFS_IOC_SEQ_APPLY:
+	case HYPERFS_IOC_SEQ_READ:
 	case HYPERFS_IOC_CHUNK_MOVE:
 	case HYPERFS_IOC_CHUNK_RECOMP:
 		return hfs_pack_ioctl(sb, cmd, uarg);

@@ -244,6 +244,9 @@ struct hfs_ref_info { __u64 id; __u32 len; __u8 kind; __u8 depth; __u16 pad; __u
 struct hfs_seq_op { __u32 start, count, seq_id, out_id; };
 struct hfs_ioc_seq_apply { __u64 ino; __u64 expect_gen; __u64 ops; __u32 nops; __u32 done; __u64 nrefs_after; };
 #define HFS_SEQ_OPS_MAX	4096u
+#define HFS_SEQ_READ_MAX	89u	/* = HFS_SEQ_MAX_REFS */
+/* SEQ_READ: figli di una sequenza (hfs_ref_info; per un figlio sequenza anche profondita' e conteggio). */
+struct hfs_ioc_seq_read { __u64 id; __u64 buf; __u32 max, nret; __u64 len; __u32 depth, refs; __u32 nrefs, pad; };
 
 /* Snapshot: creazione (nome in, id/radice/generazione out), eliminazione per id, elenco. */
 struct hfs_ioc_snap { __u32 id, flags; __u64 root_blocknr, root_gen, created_ns; __u8 name[40]; };
@@ -273,6 +276,7 @@ struct hfs_ioc_snap_list { __u64 buf; __u32 max, nret, total, pad; };
 #define HYPERFS_IOC_SNAP_LIST		_IOWR(HFS_IOC_MAGIC, 23, struct hfs_ioc_snap_list)
 #define HYPERFS_IOC_FILE_REFS		_IOWR(HFS_IOC_MAGIC, 24, struct hfs_ioc_file_chunks)
 #define HYPERFS_IOC_SEQ_APPLY		_IOWR(HFS_IOC_MAGIC, 25, struct hfs_ioc_seq_apply)
+#define HYPERFS_IOC_SEQ_READ		_IOWR(HFS_IOC_MAGIC, 26, struct hfs_ioc_seq_read)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
 #endif
