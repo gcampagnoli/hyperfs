@@ -157,6 +157,9 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.discard_blocks = sbi->st_discard_blocks;
 	i.discard_fail = sbi->st_discard_fail;
 	i.trim_blocks = sbi->st_trim_blocks;
+	i.rd_chunks = sbi->st_rd_chunks;
+	i.rd_seeks = sbi->st_rd_seeks;
+	i.rd_seek_blocks = sbi->st_rd_seek_blocks;
 	mutex_lock(&sbi->cclock);
 	i.cc_bytes = sbi->cc_bytes;
 	i.cc_hits = sbi->cc_hits;
@@ -489,6 +492,7 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case HYPERFS_IOC_CHUNK_LIST:
 	case HYPERFS_IOC_CHUNK_READ:
 	case HYPERFS_IOC_SEG_LIST:
+	case HYPERFS_IOC_FILE_CHUNKS:
 	case HYPERFS_IOC_CHUNK_MOVE:
 	case HYPERFS_IOC_CHUNK_RECOMP:
 		return hfs_pack_ioctl(sb, cmd, uarg);

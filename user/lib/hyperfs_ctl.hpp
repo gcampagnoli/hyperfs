@@ -112,6 +112,17 @@ public:
         } while (since);
         return all;
     }
+    // Chunk di un file PACKED nell'ordine del file, con la posizione fisica (vuoto se non e' PACKED).
+    std::vector<hfs_chunk_info> file_chunks(uint64_t ino) const {
+        std::vector<hfs_chunk_info> all; uint64_t skip = 0;
+        for (;;) {
+            std::vector<hfs_chunk_info> v(4096); hfs_ioc_file_chunks f{}; f.ino = ino; f.skip = skip; f.buf = reinterpret_cast<uintptr_t>(v.data()); f.max = 4096;
+            call(HYPERFS_IOC_FILE_CHUNKS, f, "FILE_CHUNKS"); v.resize(f.nret);
+            all.insert(all.end(), v.begin(), v.end()); skip += f.nret;
+            if (!f.nret || skip >= f.total) break;
+        }
+        return all;
+    }
     hfs_ioc_chunk_move chunk_move(const std::vector<uint64_t>& ids) const {
         hfs_ioc_chunk_move m{}; m.ids = reinterpret_cast<uintptr_t>(ids.data()); m.n = (uint32_t)ids.size();
         call(HYPERFS_IOC_CHUNK_MOVE, m, "CHUNK_MOVE"); return m;

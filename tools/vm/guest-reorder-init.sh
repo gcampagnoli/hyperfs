@@ -38,6 +38,8 @@ while [ $n -lt ${ITER:-120} ]; do
     if [ $((n % 20)) = 5 ]; then rm -f /mnt/churn/big; for k in 1 2 3 4; do cat /bin/busybox >> /mnt/churn/big; done; echo "riga $n" >> /mnt/churn/big; sync; HYPERFS_PACK_SPAN_KB=1024 /hyperfs-ctl /mnt pack /mnt/churn/big >/dev/null 2>&1 && echo "SPANPACKOK n$n"; sync; fi
     if [ $((n % 20)) = 12 ]; then rm -f /mnt/churn/big2; for k in 1 2 3 4; do cat /bin/busybox >> /mnt/churn/big2; done; sync; /hyperfs-ctl /mnt pack-stage /mnt/churn/big2 2 1024 >/dev/null 2>&1 && echo "STAGEOK n$n"; sync; fi
     if [ $((n % 20)) = 17 ]; then echo "x" >> /mnt/churn/big2; sync; echo "STAGEDISCARDED n$n"; fi
+    # riordino fisico dei file durevoli gia' archiviati (spostamento di chunk sotto crash)
+    if [ $((n % 15)) = 8 ]; then /hyperfs-ctl /mnt relayout --min-jump 0 $(ls /mnt/durable/* | head -40) >/dev/null 2>&1 && echo "RELAYOUTOK n$n"; sync; fi
     if [ $n = 60 ]; then /hyperfs-ctl /mnt recompress --dict 0 --force >/dev/null 2>&1; sync; /hyperfs-ctl /mnt dict-del 1 >/dev/null 2>&1 && echo "DICTDELOK"; sync; fi
   fi
   d=/mnt/churn/d$((n % 7)); mkdir -p $d

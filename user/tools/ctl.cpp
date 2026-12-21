@@ -16,6 +16,8 @@
 #include <vector>
 #include "hyperfs_ctl.hpp"
 #include "compactor.hpp"
+#include <unordered_set>
+#include "relayout.hpp"
 #include "packer.hpp"
 #include "resources.hpp"
 
@@ -52,6 +54,7 @@ int main(int argc, char** argv) try {
         printf("supporto: %s%s\n", i.profile_measured ? "misurato" : "non misurato", i.rotational ? ", rotante" : "");
         printf("media: %s; discard %s: %llu run (%llu blocchi), %llu errori; fstrim %llu blocchi\n", i.media == 1 ? "HDD" : i.media == 2 ? "SSD" : "?", i.discard_on ? "attivo" : "spento",
                (unsigned long long)i.discard_runs, (unsigned long long)i.discard_blocks, (unsigned long long)i.discard_fail, (unsigned long long)i.trim_blocks);
+        printf("letture di chunk: %llu, salti %llu, distanza totale %llu blocchi\n", (unsigned long long)i.rd_chunks, (unsigned long long)i.rd_seeks, (unsigned long long)i.rd_seek_blocks);
         printf("PACKED: %llu file, %llu chunk (%llu riferimenti), %llu byte decompressi, %llu memorizzati\n", (unsigned long long)i.packed_files,
                (unsigned long long)i.chunks, (unsigned long long)i.chunk_refs, (unsigned long long)i.chunk_raw_bytes, (unsigned long long)i.chunk_stored_bytes);
         printf("dizionari: %u (%llu byte)\n", i.dicts, (unsigned long long)i.dict_bytes);
@@ -255,6 +258,27 @@ int main(int argc, char** argv) try {
         }
         printf("chunk visti %llu, ricompressi %llu, errori %u, byte %llu -> %llu\n", (unsigned long long)seen, (unsigned long long)done, fails,
                (unsigned long long)before, (unsigned long long)after);
+    } else if (cmd == "layout" || cmd == "relayout") {
+        // layout|relayout [--dry-run] [--min-jump P] [--near KiB] <file>...: i file, nell'ordine dato, sono un gruppo di lettura
+        RelayoutOpts o; std::vector<uint64_t> inos; std::vector<std::vector<uint64_t>> groups;
+        std::unordered_set<uint64_t> placed; o.placed = &placed;
+        for (int i = 3; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "--") { groups.push_back(std::move(inos)); inos.clear(); }
+            else if (a == "--dry-run") o.dry = true;
+            else if (a == "--min-jump") o.min_jump_pct = atof(path(++i).c_str());
+            else if (a == "--near") o.near_bytes = strtoull(path(++i).c_str(), nullptr, 0) << 10;
+            else inos.push_back(Control::ino_of(a));
+        }
+        groups.push_back(std::move(inos));        // i gruppi sono separati da "--"; i chunk condivisi restano al primo gruppo che li sistema
+        if (cmd == "layout") o.dry = true;
+        RelayoutResult r;
+        size_t nseq = 0;
+        for (auto& g : groups) { nseq += group_sequence(c, g).size(); relayout_group(c, g, o, r); }
+        struct { size_t size() const { return n; } size_t n; } seq{nseq};
+        printf("gruppo: %zu file, %zu chunk; salti %llu -> %llu (%.1f%% -> %.1f%%); spostati %llu chunk (%llu byte), saltati %llu\n", r.files, seq.size(),
+               (unsigned long long)r.jumps_before, (unsigned long long)r.jumps_after, seq.size() > 1 ? 100.0 * r.jumps_before / (seq.size() - 1) : 0.0,
+               seq.size() > 1 ? 100.0 * r.jumps_after / (seq.size() - 1) : 0.0, (unsigned long long)r.moved, (unsigned long long)r.bytes, (unsigned long long)r.skipped);
     } else if (cmd == "compact") {
         double mind = 25.0; unsigned maxseg = ~0u; bool dry = false;
         for (int i = 3; i < argc; i++) {

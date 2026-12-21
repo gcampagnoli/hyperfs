@@ -468,9 +468,17 @@ static int chunk_read_stored(struct super_block *sb, const struct hfs_chunk_item
 	    off >= HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE)
 		return -EUCLEAN;
 	{	/* i chunk di un file stanno di seguito nei segmenti: oltre al chunk si legge anche la coda (di piu' su HDD, dove il seek costa) */
-		u64 first = seg + (off >> HFS_BLOCK_SHIFT);
+		u64 first = seg + (off >> HFS_BLOCK_SHIFT), last = READ_ONCE(sbi->rd_end);
 		u32 need = ((off & (HFS_BLOCK_SIZE - 1)) + comp + HFS_BLOCK_SIZE - 1) >> HFS_BLOCK_SHIFT;
 		u32 extra = sbi->media == HFS_MEDIA_HDD ? HFS_HDD_RA_TAIL : HFS_SSD_RA_TAIL;
+
+		/* salto = questo chunk non segue, vicino, l'ultimo letto (conta cio' che costerebbe un seek) */
+		sbi->st_rd_chunks++;
+		if (first < last || first - last > HFS_SEEK_NEAR) {
+			sbi->st_rd_seeks++;
+			sbi->st_rd_seek_blocks += first > last ? first - last : last - first;
+		}
+		WRITE_ONCE(sbi->rd_end, first + need - 1);	/* ultimo blocco letto: il chunk seguente puo' iniziare nello stesso */
 
 		if (first + need + extra > sbi->total_blocks)
 			extra = sbi->total_blocks - first - need;
@@ -1412,7 +1420,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	u8 *raw = NULL, *tmp = NULL;
 	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes = 0, base, foff, flen;
 	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est;
-	bool began = false, locked = false, plocked = false, part, direct;
+	bool began = false, locked = false, plocked = false, reply = false, part, direct;
 	int ret;
 
 	xa_init(&seen);
@@ -1438,9 +1446,6 @@ static int do_pack(struct super_block *sb, void __user *arg)
 		ret = S_ISREG(inode->i_mode) ? hfs_pack_discard_stage(inode) : -EINVAL;
 		goto out;
 	}
-	mutex_lock(&HFS_I(inode)->pack_lock);	/* contro lo scarto dell'archiviazione a campate (scritture, mmap) */
-	plocked = true;
-
 	ret = -EINVAL;
 	size = i_size_read(inode);
 	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN || !size || p.offset >= size)
@@ -1490,6 +1495,14 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	/* la campata sta nel file; l'ultima (senza PART) arriva esattamente alla fine, le altre si fermano prima */
 	if (doff != p.data_len || p.offset + sum_raw > size || (part ? p.offset + sum_raw == size : p.offset + sum_raw != size))
 		goto out;
+
+	/*
+	 * Da qui in poi lo stato STAGE e' protetto da pack_lock (contro lo scarto da scrittura/mmap). Si prende solo ora,
+	 * dopo le copie da user space: un page fault sul buffer dell'utente prende mmap_lock, e page_mkwrite fa il contrario
+	 * (mmap_lock, poi pack_lock): lockdep lo segnala come inversione.
+	 */
+	mutex_lock(&HFS_I(inode)->pack_lock);
+	plocked = true;
 
 	/* contenuto della campata (dalla page cache, quindi con i checksum dei blocchi verificati) */
 	base = p.offset & PAGE_MASK;
@@ -1758,8 +1771,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	 * ancora in uso) e piu' archiviazioni nello stesso intervallo condividono il segmento aperto: un commit per file
 	 * sprecherebbe un blocco intero per ogni piccolo messaggio.
 	 */
-	if (copy_to_user(arg, &p, sizeof(p)))
-		ret = -EFAULT;
+	reply = true;			/* la risposta all'utente si copia dopo aver rilasciato pack_lock e inode_lock (vedi sopra) */
 	goto out;
 fail:
 	hfs_abort(sb, "archiviazione PACKED", ret);
@@ -1779,6 +1791,8 @@ out:
 	if (locked)
 		inode_unlock(inode);
 	iput(inode);
+	if (reply && copy_to_user(arg, &p, sizeof(p)))
+		ret = -EFAULT;
 	xa_destroy(&seen);
 	kvfree(s.pc);
 	kvfree(s.doff);
@@ -2486,9 +2500,65 @@ out:
 	return ret;
 }
 
+static int do_file_chunks(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_file_chunks fc;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_info *out;
+	struct pfile f = {};
+	u64 i;
+	u32 n = 0;
+	int ret;
+
+	if (copy_from_user(&fc, arg, sizeof(fc)))
+		return -EFAULT;
+	if (!fc.max || fc.max > 8192)
+		return -EINVAL;
+	out = kvcalloc(fc.max, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	fc.total = 0;
+	down_read(&sbi->tree_lock);
+	ret = pfile_collect(sb, fc.ino, HFS_FILE_EXTENT_ITEM, &f);
+	if (ret == -ENOENT) {
+		ret = 0;
+		goto done;
+	}
+	if (ret)
+		goto done;
+	fc.total = f.nr;
+	for (i = fc.skip; i < f.nr && n < fc.max; i++, n++) {
+		struct hfs_chunk_item ci;
+
+		ret = chunk_get(sb, le64_to_cpu(f.refs[i].id), &ci);
+		if (ret) {
+			ret = ret == -ENOENT ? -EUCLEAN : ret;
+			break;
+		}
+		out[n].id = le64_to_cpu(f.refs[i].id);
+		out[n].raw_len = le32_to_cpu(ci.raw_len);
+		out[n].comp_len = le32_to_cpu(ci.comp_len);
+		out[n].refs = le32_to_cpu(ci.refs);
+		out[n].dict_id = le16_to_cpu(ci.dict_id);
+		out[n].codec = ci.codec;
+		out[n].seg_start = le64_to_cpu(ci.seg_start);
+		out[n].seg_off = le32_to_cpu(ci.seg_off);
+	}
+done:
+	up_read(&sbi->tree_lock);
+	pfile_free(&f);
+	fc.nret = n;
+	if (!ret && (copy_to_user(u64_to_user_ptr(fc.buf), out, n * sizeof(*out)) || copy_to_user(arg, &fc, sizeof(fc))))
+		ret = -EFAULT;
+	kvfree(out);
+	return ret;
+}
+
 long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 {
 	switch (cmd) {
+	case HYPERFS_IOC_FILE_CHUNKS:
+		return do_file_chunks(sb, arg);
 	case HYPERFS_IOC_PACK:
 		return do_pack(sb, arg);
 	case HYPERFS_IOC_UNPACK:

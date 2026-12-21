@@ -92,6 +92,7 @@ struct hfs_ioc_info {
 	__u32 media;		/* 1 = disco rotante, 2 = SSD (deciso al montaggio, parametro media) */
 	__u32 discard_on;	/* discard dei blocchi liberati attivo */
 	__u64 discard_runs, discard_blocks, discard_fail, trim_blocks;	/* discard emessi a ogni commit (runs, blocchi, errori) e blocchi da FITRIM */
+	__u64 rd_chunks, rd_seeks, rd_seek_blocks;	/* letture di chunk dal disco, di cui salti (non di seguito all'ultima) e distanza totale in blocchi */
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */
@@ -222,6 +223,13 @@ struct hfs_seg_info { __u64 start; __u32 nblocks, live, used, pad; };
 struct hfs_ioc_seg_list { __u64 since; __u64 buf; __u32 max; __u32 nret; __u64 next; };
 struct hfs_ioc_chunk_move { __u64 ids; __u32 n; __u32 moved; __u64 bytes_moved; __u32 skipped; __u32 pad; };
 
+/*
+ * Chunk di un file PACKED, nell'ordine del file (con la posizione fisica): serve alla politica di riordino fisico.
+ * skip = primo riferimento da restituire; total = riferimenti del file (con ripetizioni, se un chunk compare piu' volte).
+ * Un file non PACKED ha total = 0.
+ */
+struct hfs_ioc_file_chunks { __u64 ino; __u64 skip; __u64 buf; __u32 max; __u32 nret; __u64 total; };
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -240,6 +248,7 @@ struct hfs_ioc_chunk_move { __u64 ids; __u32 n; __u32 moved; __u64 bytes_moved; 
 #define HYPERFS_IOC_CHUNK_READ		_IOWR(HFS_IOC_MAGIC, 16, struct hfs_ioc_chunk_read)
 #define HYPERFS_IOC_SEG_LIST		_IOWR(HFS_IOC_MAGIC, 18, struct hfs_ioc_seg_list)
 #define HYPERFS_IOC_CHUNK_MOVE		_IOWR(HFS_IOC_MAGIC, 19, struct hfs_ioc_chunk_move)
+#define HYPERFS_IOC_FILE_CHUNKS	_IOWR(HFS_IOC_MAGIC, 20, struct hfs_ioc_file_chunks)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
 #endif

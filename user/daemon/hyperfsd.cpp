@@ -20,6 +20,7 @@
 #include "chunkstore.hpp"
 #include "groups.hpp"
 #include "compactor.hpp"
+#include "relayout.hpp"
 #include "launch.hpp"
 #include "policy.hpp"
 #include "throttle.hpp"
@@ -43,7 +44,8 @@ static Mode parse_mode(const std::string& s) {
 
 struct Config {
     std::string mnt;
-    Mode archive = Mode::Sim, restore = Mode::Sim, groups = Mode::Sim, launch = Mode::Sim, compact = Mode::Sim;
+    Mode archive = Mode::Sim, restore = Mode::Sim, groups = Mode::Sim, launch = Mode::Sim, compact = Mode::Sim, relayout = Mode::Off;
+    double relayout_min_jump = 10.0;          // percentuale di salti fisici oltre la quale un gruppo si riordina
     double compact_min_dead = 25.0; unsigned compact_max_seg = 64;   // soglia di spazio morto per segmento, segmenti per periodo
     double period_s = 3600;
     double run_for_s = 0;           // 0 = fino al segnale
@@ -209,6 +211,8 @@ private:
     LaunchTracer tracer_;
     uint64_t dropped_ = 0;
     size_t last_groups_ = 0;
+    std::map<uint64_t, int> mail_group_;       // ino -> gruppo dell'ipergrafo (posta), per il riordino fisico
+    uint64_t relayout_sig_ = 0;
     std::chrono::steady_clock::time_point last_scan_{};
     std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
     std::map<uint64_t, uint64_t> launch_sig_;
@@ -427,6 +431,41 @@ private:
         }
         if (cfg_.groups != Mode::Off) groups_report();
         if (cfg_.compact != Mode::Off) maybe_compact();
+        if (cfg_.relayout != Mode::Off) maybe_relayout();
+    }
+
+    // Riordino fisico: i file archiviati che si leggono insieme (gruppo dell'ipergrafo per la posta, altrimenti la cartella)
+    // vengono messi uno dopo l'altro sul disco, in ordine di percorso. Si rifa solo quando cambia l'insieme dei file archiviati.
+    void maybe_relayout() {
+        try {
+            std::map<std::string, std::vector<std::pair<std::string, uint64_t>>> groups;
+            uint64_t sig = 1469598103934665603ULL;
+            for (auto& [ino, t] : files_) {
+                if (!t.st.archived) continue;
+                auto g = mail_group_.find(ino);
+                std::string key = g != mail_group_.end() ? "gruppo " + std::to_string(g->second) : t.path.substr(0, t.path.rfind('/'));
+                groups[key].push_back({t.path, ino});
+                sig = (sig ^ ino) * 1099511628211ULL;
+            }
+            if (groups.empty() || sig == relayout_sig_) return;
+            RelayoutOpts o; o.min_jump_pct = cfg_.relayout_min_jump; o.dry = cfg_.relayout == Mode::Sim;
+            o.pause = [&] { th_.checkpoint(); };
+            RelayoutResult r;
+            std::unordered_set<uint64_t> placed; o.placed = &placed;
+            for (auto& [key, v] : groups) {
+                std::sort(v.begin(), v.end());
+                std::vector<uint64_t> inos;
+                for (auto& [p, ino] : v) inos.push_back(ino);
+                size_t before = r.relaid;
+                relayout_group(ctl_, inos, o, r);
+                (void)key; (void)before;
+            }
+            relayout_sig_ = sig;
+            if (o.dry) log("SIMULA riordino fisico: %zu gruppi, %zu file, %zu chunk, salti fra chunk consecutivi %llu (%.1f%%)", r.groups, r.files, r.chunks,
+                           (unsigned long long)r.jumps_before, r.chunks ? 100.0 * r.jumps_before / r.chunks : 0.0);
+            else log("RIORDINATO: %zu gruppi su %zu (%zu file, %zu chunk): salti %llu -> %llu, spostati %llu chunk (%llu byte), saltati %llu", r.relaid, r.groups, r.files, r.chunks,
+                     (unsigned long long)r.jumps_before, (unsigned long long)r.jumps_after, (unsigned long long)r.moved, (unsigned long long)r.bytes, (unsigned long long)r.skipped);
+        } catch (const std::exception& e) { log("riordino fisico non riuscito: %s", e.what()); }
     }
 
     // Compattamento dei segmenti PACKED: a fine periodo, un po' alla volta e con la stessa cortesia delle altre operazioni.
@@ -444,8 +483,9 @@ private:
 
     void groups_report() {
         std::vector<std::vector<uint8_t>> mails;
+        std::vector<uint64_t> mail_inos;
         for (auto& [ino, t] : files_)
-            if (t.st.kind == Kind::Mail && t.st.archived) try { mails.push_back(read_whole(t.path)); } catch (...) {}
+            if (t.st.kind == Kind::Mail && t.st.archived) try { mails.push_back(read_whole(t.path)); mail_inos.push_back(ino); } catch (...) {}
         if (mails.size() < 16 || mails.size() == last_groups_) return;      // niente da rifare se non e' cambiato l'insieme
         last_groups_ = mails.size();
         std::vector<std::vector<uint64_t>> sk;
@@ -457,6 +497,9 @@ private:
         const char* who = "";
         auto part = partition(g, parts, 0.25, &who);
         log("gruppi: partizionatore %s, %zu file in %d gruppi", who, mails.size(), parts);
+        mail_group_.clear();
+        for (size_t i = 0; i < mail_inos.size(); i++) mail_group_[mail_inos[i]] = part[i];
+        relayout_sig_ = 0;                                   // i gruppi sono cambiati: il riordino va rivalutato
         for (int gi = 0; gi < parts; gi++) {
             std::vector<std::vector<uint8_t>> grp;
             for (size_t i = 0; i < mails.size(); i++) if (part[i] == gi) grp.push_back(mails[i]);
@@ -540,6 +583,7 @@ static int usage() {
         "uso: hyperfsd analyze <cartella> [gruppi] [--throttle <cartella-di-prova>] [--loop]   simulazione offline (nessuna modifica)\n"
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
+        "  --relayout off|sim|apply  --relayout-min-jump PERCENTO   (riordino fisico: i file letti insieme uno dopo l'altro sul disco; predefinito off)\n"
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
@@ -572,6 +616,8 @@ int main(int argc, char** argv) try {
         else if (o == "--restore") c.restore = parse_mode(need());
         else if (o == "--groups") c.groups = parse_mode(need());
         else if (o == "--launch") c.launch = parse_mode(need());
+        else if (o == "--relayout") c.relayout = parse_mode(need());
+        else if (o == "--relayout-min-jump") c.relayout_min_jump = atof(need().c_str());
         else if (o == "--compact") c.compact = parse_mode(need());
         else if (o == "--compact-min-dead") c.compact_min_dead = atof(need().c_str());
         else if (o == "--compact-max-seg") c.compact_max_seg = (unsigned)atoi(need().c_str());
