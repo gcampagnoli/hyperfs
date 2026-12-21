@@ -42,6 +42,7 @@ Recipe ChunkStore::add(std::span<const uint8_t> data, ArchiveStats& st) {
         auto it = chunks_.find(h);
         if (it != chunks_.end()) {
             it->second.refs++;
+            if (it->second.bytes.empty()) r.complete = false;
             st.dup_chunks++;
             st.dedup_saved += c.len;
             continue;
@@ -61,6 +62,8 @@ Recipe ChunkStore::add(std::span<const uint8_t> data, ArchiveStats& st) {
         }
         st.stored += sc.bytes.size();
         st.new_chunks++;
+        if (payload_ + sc.bytes.size() > max_payload) { std::vector<uint8_t>().swap(sc.bytes); r.complete = false; }   // i conti restano giusti
+        payload_ += sc.bytes.size();
         chunks_.emplace(h, std::move(sc));
     }
     return r;
@@ -92,7 +95,7 @@ std::vector<uint8_t> ChunkStore::restore(const Recipe& r) const {
 void ChunkStore::release(const Recipe& r) {
     for (const Hash& h : r.chunks) {
         auto it = chunks_.find(h);
-        if (it != chunks_.end() && --it->second.refs == 0) chunks_.erase(it);
+        if (it != chunks_.end() && --it->second.refs == 0) { payload_ -= it->second.bytes.size(); chunks_.erase(it); }
     }
 }
 

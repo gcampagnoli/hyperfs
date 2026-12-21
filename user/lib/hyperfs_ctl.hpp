@@ -152,14 +152,19 @@ public:
         return all;
     }
     // Dedup gerarchica: riferimenti di primo livello di un file PACKED (chunk o sequenze).
+    // Una pagina di riferimenti da `skip` (al piu' `max`, e al piu' 4096 per chiamata); `total` riceve quanti sono in tutto.
+    std::vector<hfs_ref_info> file_refs_page(uint64_t ino, uint64_t skip, uint32_t max, uint64_t* total) const {
+        std::vector<hfs_ref_info> v(std::min<uint32_t>(std::max<uint32_t>(max, 1), 4096)); hfs_ioc_file_chunks f{}; f.ino = ino; f.skip = skip;
+        f.buf = reinterpret_cast<uintptr_t>(v.data()); f.max = (uint32_t)v.size();
+        call(HYPERFS_IOC_FILE_REFS, f, "FILE_REFS"); v.resize(f.nret); if (total) *total = f.total; return v;
+    }
     std::vector<hfs_ref_info> file_refs(uint64_t ino) const {
-        std::vector<hfs_ref_info> all; uint64_t skip = 0;
-        for (;;) {
-            std::vector<hfs_ref_info> v(4096); hfs_ioc_file_chunks f{}; f.ino = ino; f.skip = skip; f.buf = reinterpret_cast<uintptr_t>(v.data()); f.max = 4096;
-            call(HYPERFS_IOC_FILE_REFS, f, "FILE_REFS"); v.resize(f.nret);
-            all.insert(all.end(), v.begin(), v.end()); skip += f.nret;
-            if (!f.nret || skip >= f.total) break;
-        }
+        std::vector<hfs_ref_info> all; uint64_t total = 0;
+        do {
+            auto v = file_refs_page(ino, all.size(), 4096, &total);
+            if (v.empty()) break;
+            all.insert(all.end(), v.begin(), v.end());
+        } while (all.size() < total);
         return all;
     }
     // Figli di una sequenza (con profondita' e conteggio dei figli che sono sequenze).

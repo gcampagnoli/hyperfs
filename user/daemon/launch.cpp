@@ -121,24 +121,24 @@ LayoutResult apply_layout(const std::function<void(const std::string&)>& swap, c
     if (fd < 0) { res.why = "apertura: " + std::string(strerror(errno)); return res; }
     struct stat st;
     ::fstat(fd, &st);
-    std::vector<uint8_t> data(st.st_size);
-    for (size_t o = 0; o < data.size();) {
-        ssize_t r = ::pread(fd, data.data() + o, data.size() - o, o);
-        if (r <= 0) { ::close(fd); res.why = "lettura"; return res; }
-        o += r;
-    }
-    ::close(fd);
-    uint64_t npages = (data.size() + 4095) / 4096;
+    const uint64_t fsize = st.st_size;       // il file si copia una pagina alla volta: in memoria non c'e' mai tutto
+    uint64_t npages = (fsize + 4095) / 4096;
     std::string dir = mnt + "/.hyperfs-staging";
     ::mkdir(dir.c_str(), 0700);
     std::string stg = dir + "/" + std::to_string(ino) + ".tmp";
     int sfd = ::open(stg.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (sfd < 0) { res.why = "appoggio: " + std::string(strerror(errno)); return res; }
+    if (sfd < 0) { res.why = "appoggio: " + std::string(strerror(errno)); ::close(fd); return res; }
     std::vector<char> done(npages, 0);
     bool ok = true;
     auto put_page = [&](uint64_t p) {
-        size_t n = std::min<size_t>(4096, data.size() - p * 4096);
-        if (!write_all(sfd, data.data() + p * 4096, n, p * 4096)) return false;
+        size_t n = std::min<size_t>(4096, fsize - p * 4096);
+        uint8_t page[4096];
+        for (size_t o = 0; o < n;) {
+            ssize_t r = ::pread(fd, page + o, n - o, p * 4096 + o);
+            if (r <= 0) return false;
+            o += r;
+        }
+        if (!write_all(sfd, page, n, p * 4096)) return false;
         // scrive subito sul disco: i blocchi vengono assegnati nell'ordine in cui le pagine arrivano
         return ::sync_file_range(sfd, p * 4096, n, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) == 0;
     };
@@ -151,9 +151,10 @@ LayoutResult apply_layout(const std::function<void(const std::string&)>& swap, c
         if (done[p]) continue;
         ok = put_page(p);
     }
-    if (ok) ok = ::ftruncate(sfd, data.size()) == 0 && ::fsync(sfd) == 0;
+    if (ok) ok = ::ftruncate(sfd, fsize) == 0 && ::fsync(sfd) == 0;
     ::close(sfd);
-    if (!ok) { res.why = "scrittura dell'appoggio fallita"; ::unlink(stg.c_str()); return res; }
+    ::close(fd);                          // prima dello scambio: il kernel lo rifiuta se il file e' aperto
+    if (!ok) { res.why = "copia nell'appoggio fallita"; ::unlink(stg.c_str()); return res; }
     try {
         swap(stg);
         res.applied = true;

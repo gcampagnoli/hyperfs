@@ -35,6 +35,14 @@ inline size_t max_dict_bytes() {
 }
 
 // Memoria residente del processo, in byte (0 se illeggibile).
+// Picco di RSS del processo (VmHWM).
+inline uint64_t peak_rss_bytes() {
+    std::ifstream f("/proc/self/status");
+    std::string k;
+    while (f >> k) { if (k == "VmHWM:") { uint64_t kb = 0; f >> kb; return kb << 10; } f.ignore(1 << 16, '\n'); }
+    return 0;
+}
+
 inline uint64_t rss_bytes() {
     std::ifstream f("/proc/self/statm");
     uint64_t total = 0, rss = 0;

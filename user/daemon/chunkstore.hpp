@@ -33,6 +33,7 @@ struct StoredChunk {
 struct Recipe {
     uint64_t size = 0;
     Hash whole{};                     // BLAKE3 dell'intero file, per la verifica finale
+    bool complete = true;             // falso: qualche contenuto non e' stato tenuto (tetto), non si puo' ricostruire
     std::vector<Hash> chunks;
 };
 
@@ -54,11 +55,14 @@ public:
     void release(const Recipe& r);
 
     uint64_t stored_bytes() const;
+    uint64_t max_payload = UINT64_MAX;   // tetto ai contenuti tenuti in memoria; oltre si tiene solo l'impronta
+    uint64_t payload_bytes() const { return payload_; }
     size_t chunk_count() const { return chunks_.size(); }
     cdc::Params params;
 
 private:
     int level_;
+    uint64_t payload_ = 0;
     double min_gain_;
     std::unordered_map<Hash, StoredChunk, HashKey> chunks_;
 };

@@ -26,13 +26,12 @@ struct CompactResult {
 };
 
 // Misura soltanto lo spazio morto dei segmenti.
-inline CompactResult measure_segments(const Control& c, double min_dead, std::vector<std::pair<uint64_t, std::vector<uint64_t>>>* cand_out = nullptr) {
+inline CompactResult measure_segments(const Control& c, double min_dead, std::vector<std::pair<uint64_t, std::vector<uint64_t>>>* cand_out = nullptr, size_t max_cand = SIZE_MAX) {
     CompactResult r;
     auto segs = c.seg_list();
     std::map<uint64_t, uint64_t> live;
-    std::map<uint64_t, std::vector<uint64_t>> members;
     uint64_t since = 0;
-    do { for (auto& ch : c.chunk_list(since)) { live[ch.seg_start] += ch.comp_len; members[ch.seg_start].push_back(ch.id); } } while (since);
+    do { for (auto& ch : c.chunk_list(since)) live[ch.seg_start] += ch.comp_len; } while (since);
     struct Cand { uint64_t start, dead; };
     std::vector<Cand> cand;
     for (auto& sg : segs) {
@@ -42,7 +41,14 @@ inline CompactResult measure_segments(const Control& c, double min_dead, std::ve
     }
     std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.dead > b.dead; });
     r.segments = segs.size(); r.candidates = cand.size();
-    if (cand_out) for (auto& cd : cand) cand_out->push_back({cd.start, std::move(members[cd.start])});
+    if (cand_out) {                 // seconda passata: gli id solo dei segmenti che si lavoreranno (non di tutto il volume)
+        if (cand.size() > max_cand) cand.resize(max_cand);
+        std::map<uint64_t, std::vector<uint64_t>> members;
+        for (auto& cd : cand) members[cd.start];
+        since = 0;
+        if (!cand.empty()) do { for (auto& ch : c.chunk_list(since)) { auto it = members.find(ch.seg_start); if (it != members.end()) it->second.push_back(ch.id); } } while (since);
+        for (auto& cd : cand) cand_out->push_back({cd.start, std::move(members[cd.start])});
+    }
     return r;
 }
 
@@ -53,7 +59,7 @@ inline CompactResult compact(const Control& c, const CompactOpts& o) {
     unsigned segs_done = 0;
     for (unsigned pass = 0; pass < o.passes; pass++) {
         std::vector<std::pair<uint64_t, std::vector<uint64_t>>> cand;
-        auto m = measure_segments(c, o.min_dead, &cand);
+        auto m = measure_segments(c, o.min_dead, o.dry ? nullptr : &cand, o.max_seg - std::min(segs_done, o.max_seg));
         if (pass == 0) { res.segments = m.segments; res.candidates = m.candidates; res.alloc = m.alloc; res.dead = m.dead; }
         if (o.dry || cand.empty() || segs_done >= o.max_seg) break;
         uint64_t moved_pass = 0;

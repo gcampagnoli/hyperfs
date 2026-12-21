@@ -1,7 +1,8 @@
 // Classificazione dei file e politica di archiviazione/ripristino con isteresi.
 #pragma once
 #include <cstdint>
-#include <deque>
+#include <algorithm>
+#include <vector>
 #include <numeric>
 #include <span>
 #include <string>
@@ -66,7 +67,7 @@ struct FileState {
     bool archived = false;
     uint32_t idle = 0;                 // periodi consecutivi senza accessi
     uint32_t cooldown = 0;
-    std::deque<uint32_t> hits;         // accessi per periodo, ultimi `window`
+    std::vector<uint32_t> hits;        // accessi per periodo, ultimi `window`; vuoto se non ce ne sono (un deque peserebbe ~0,5 KiB a file)
     uint32_t cur_hits = 0;             // accessi nel periodo in corso
     bool cur_wrote = false;
     uint32_t restores = 0;             // ripristini subiti
@@ -77,8 +78,9 @@ enum class Decision { None, Archive, Restore };
 // Chiude un periodo. Isteresi: si archivia dopo `idle_periods` periodi di inattivita' continua; si ripristina solo con
 // almeno `restore_hits` accessi nella finestra (o una scrittura); dopo un ripristino parte un periodo di tregua.
 inline Decision end_period(FileState& s, const PolicyCfg& c) {
-    s.hits.push_back(s.cur_hits);
-    while (s.hits.size() > c.window) s.hits.pop_front();
+    if (!s.hits.empty() || s.cur_hits) s.hits.push_back(s.cur_hits);
+    while (s.hits.size() > c.window) s.hits.erase(s.hits.begin());
+    if (std::all_of(s.hits.begin(), s.hits.end(), [](uint32_t h) { return !h; })) std::vector<uint32_t>().swap(s.hits);
     bool wrote = s.cur_wrote;
     s.idle = s.cur_hits ? 0 : s.idle + 1;
     s.cur_hits = 0;

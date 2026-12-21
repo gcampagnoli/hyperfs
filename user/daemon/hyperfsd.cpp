@@ -28,6 +28,7 @@
 #include "dicttrain.hpp"
 #include "packer.hpp"
 #include "resources.hpp"
+#include "membudget.hpp"
 
 namespace fs = std::filesystem;
 using namespace hfs;
@@ -69,7 +70,8 @@ struct Config {
     bool verbose = false;
     bool throttle = true;
     double idle_hours = 0;          // > 0: ricava idle_periods dalla durata del periodo
-    unsigned max_mem_mb = 0;        // 0 = nessun tetto alla memoria residente del demone
+    unsigned max_mem_mb = 512;      // tetto OPERATIVO (non rigido) alla memoria residente del demone (0 = nessuno)
+    std::string max_mem_file;       // se indicato: il tetto in MiB si rilegge da qui a ogni periodo, senza riavviare
     std::string numa = "off";       // off | auto | <nodo>
     bool numa_dicts = false;        // dizionari partizionati per nodo NUMA (con numa_replicas del modulo > 0)
     Mode dict_train = Mode::Sim;    // addestramento automatico dei dizionari (apply: li crea nel volume)
@@ -182,8 +184,11 @@ public:
         log("parametri: inattivita'=%u periodi da %.0f s, memoria demone max=%s, dizionario max=%zu byte, cache kernel=%ld KiB, repliche NUMA=%ld",
             cfg_.pol.idle_periods, cfg_.period_s, cfg_.max_mem_mb ? (std::to_string(cfg_.max_mem_mb) + " MiB").c_str() : "illimitata",
             res::max_dict_bytes(), res::module_param("cache_kb").value_or(-1), res::module_param("numa_replicas").value_or(-1));
+        mem_.limit = (uint64_t)cfg_.max_mem_mb << 20;
+        reload_budget();
         load_state();
         scan();
+        if (mem_.limit && !mem_.avail()) log("attenzione: il solo stato dei file supera il tetto di %u MiB: le attivita' saranno rinviate", cfg_.max_mem_mb);
         if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply)
             for (auto& [ino, t] : files_) sync_archived(ino, t);
         ctl_.telemetry(true);
@@ -203,7 +208,7 @@ public:
             tracer_.expire(last_ns ? last_ns : 0);
             auto now = std::chrono::steady_clock::now();
             if (cfg_.launch != Mode::Off) maybe_launch(last_ns);
-            if (std::chrono::duration<double>(now - period_start).count() >= cfg_.period_s) { end_of_period(); period_start = now; }
+            if (std::chrono::duration<double>(now - period_start).count() >= cfg_.period_s) { reload_budget(); end_of_period(); period_start = now; }
             if (cfg_.run_for_s > 0 && std::chrono::duration<double>(now - t0).count() >= cfg_.run_for_s) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -211,6 +216,12 @@ public:
         if (cfg_.launch != Mode::Off) maybe_launch(~0ULL >> 1);
         ctl_.telemetry(false);
         save_state();
+        std::string per_phase;
+        uint64_t peak = res::peak_rss_bytes();
+        for (auto& [n, p] : phase_peak_) { per_phase += " " + n + " " + std::to_string(p >> 20); peak = std::max(peak, p); }
+        if (!per_phase.empty()) log("memoria per fase (MiB):%s", per_phase.c_str());
+        log("memoria: picco RSS %llu MiB (tetto operativo %s), %zu file noti", (unsigned long long)(peak >> 20),
+            cfg_.max_mem_mb ? (std::to_string(cfg_.max_mem_mb) + " MiB").c_str() : "nessuno", files_.size());
         log("terminato");
         return 0;
     }
@@ -223,7 +234,32 @@ private:
     size_t dicts_sig_ = 0;
     Throttle th_;
     std::unordered_map<uint64_t, Tracked> files_;
-    std::unordered_map<uint64_t, std::string> paths_;
+    MemBudget mem_;
+    std::set<std::pair<std::string, uint64_t>> deferred_;     // rinvii gia' registrati (attivita', inode)
+
+    // Un rinvio si registra una volta sola, con il motivo e quando si riprende.
+    void defer(const char* what, uint64_t ino, const std::string& why) {
+        if (deferred_.emplace(what, ino).second) {
+            auto it = files_.find(ino);
+            log("RINVIATO %s%s%s: %s", what, it == files_.end() ? "" : " di ", it == files_.end() ? "" : it->second.path.c_str(), why.c_str());
+        }
+    }
+    std::map<std::string, uint64_t> phase_peak_;     // picco di RSS per attivita'
+
+    void reload_budget() {
+        if (cfg_.max_mem_file.empty()) return;
+        std::ifstream f(cfg_.max_mem_file);
+        unsigned v;
+        if (f >> v && v != cfg_.max_mem_mb) { cfg_.max_mem_mb = v; mem_.limit = (uint64_t)v << 20; log("tetto di memoria ora %u MiB", v); }
+    }
+    // Esegue un'attivita' misurandone il picco (il contatore VmHWM del kernel si azzera prima, se consentito).
+    template <class F> void phase(const char* name, F&& fn) {
+        { std::ofstream c("/proc/self/clear_refs"); c << "5"; }
+        fn();
+        uint64_t& p = phase_peak_[name];
+        p = std::max(p, res::peak_rss_bytes());
+    }
+    std::string path_of(uint64_t ino) const { auto it = files_.find(ino); return it == files_.end() ? std::string() : it->second.path; }
     ChunkStore store_;
     LaunchTracer tracer_;
     uint64_t dropped_ = 0;
@@ -238,7 +274,8 @@ private:
     size_t last_groups_ = 0;
     std::map<uint64_t, int> mail_group_;       // ino -> gruppo dell'ipergrafo (posta), per il riordino fisico
     bool scrubbing_ = false; time_t scrub_last_ = 0; hfs_ioc_scrub scrub_io_{}; uint64_t scrub_errors_ = 0, scrub_blocks_ = 0;
-    uint64_t relayout_sig_ = 0, seq_sig_ = 0, tree_logged_ = 0;
+    uint64_t relayout_sig_ = 0, tree_logged_ = 0;
+    SeqSchedule seq_sched_;
     std::chrono::steady_clock::time_point last_scan_{};
     std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
     std::map<uint64_t, uint64_t> launch_sig_;
@@ -251,7 +288,7 @@ private:
         va_end(a);
     }
 
-    void scan() {
+    void scan(std::unordered_set<uint64_t>* seen = nullptr) {
         last_scan_ = std::chrono::steady_clock::now();
         std::error_code ec;
         for (auto it = fs::recursive_directory_iterator(cfg_.mnt, fs::directory_options::skip_permission_denied, ec);
@@ -261,8 +298,12 @@ private:
             if (p.find("/.hyperfs-staging") != std::string::npos) continue;
             struct stat sb;
             if (::lstat(p.c_str(), &sb) || !S_ISREG(sb.st_mode)) continue;
-            paths_.emplace(sb.st_ino, p);
             auto& t = files_[sb.st_ino];
+            if (seen) {
+                seen->insert(sb.st_ino);
+                struct stat old;
+                if (!t.path.empty() && (::lstat(t.path.c_str(), &old) || old.st_ino != sb.st_ino)) t.path = p;    // rinominato
+            }
             if (t.path.empty()) {
                 t.path = p;
                 t.st.size = sb.st_size;
@@ -341,6 +382,13 @@ private:
             DD x; x.d = chunk_digest(t.path, span, [&] { th_.checkpoint(); }); x.size = sb.st_size; x.mtime = mt;
             it = dd_.insert_or_assign(ino, std::move(x)).first;
             dd_ver_++;
+            // le impronte dei candidati (~64 byte a chunk con i conteggi) stanno entro un ottavo del tetto: oltre si buttano le altre
+            if (mem_.limit) {
+                uint64_t n = 0; for (auto& [i, y] : dd_) n += y.d.ids.size();
+                for (auto v = dd_.begin(); v != dd_.end() && n * 64 > mem_.limit / 8;)
+                    if (v->first == ino) ++v; else { n -= v->second.d.ids.size(); v = dd_.erase(v); defer("confronto fra incomprimibili", 0, "troppe impronte per il tetto: alcune si ricalcolano quando servono"); }
+                it = dd_.find(ino);
+            }
         }
         refresh_known();
         if (dd_cnt_ver_ != dd_ver_) {
@@ -475,9 +523,27 @@ private:
         } catch (const std::exception& e) { log("addestramento dei dizionari non riuscito: %s", e.what()); since_train_ = 0; }
     }
 
+    // Toglie lo stato dei file cancellati (e aggiorna il percorso di quelli rinominati): altrimenti cresce senza limite.
+    void prune() {
+        bool gone = false;
+        struct stat sb;
+        for (auto& [ino, t] : files_) if (::lstat(t.path.c_str(), &sb) || sb.st_ino != ino) { gone = true; break; }
+        if (!gone) return;
+        std::unordered_set<uint64_t> seen;
+        scan(&seen);
+        for (auto it = files_.begin(); it != files_.end();) {
+            if (seen.count(it->first)) { ++it; continue; }
+            if (it->second.has_recipe) store_.release(it->second.recipe);
+            dd_ver_ += dd_.erase(it->first); dd_verdict_.erase(it->first); mail_group_.erase(it->first);
+            it = files_.erase(it);
+        }
+    }
+
     void end_of_period() {
         period_no_++;
-        maybe_train();
+        prune();
+        phase("addestramento", [&] { maybe_train(); });
+        phase("archiviazione", [&] {
         for (auto& [ino, t] : files_) {
             th_.checkpoint();       // cortesia: aspetta se le applicazioni stanno usando il volume
             if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply) sync_archived(ino, t);
@@ -499,9 +565,16 @@ private:
                     continue;
                 }
                 try {
+                    // l'archivio simulato sta in memoria: il file si legge intero e i contenuti si tengono entro una quota
+                    if (t.st.size > mem_.share(UINT64_MAX, 1, 4)) {
+                        defer("archiviazione simulata", ino, "non sta in un quarto della memoria libera: riprende con --max-mem piu' alto o in applicazione");
+                        t.st.archived = false; continue;
+                    }
                     ArchiveStats as;
+                    store_.max_payload = store_.payload_bytes() + mem_.share(1ull << 30, 1, 4);
                     t.recipe = store_.add(read_whole(t.path), as);
-                    t.has_recipe = true;
+                    t.has_recipe = t.recipe.complete;
+                    if (!t.recipe.complete) { store_.release(t.recipe); defer("verifica di ripristino simulata", 0, "contenuti oltre la quota di memoria: per quei file si contano solo i byte"); }
                     log("SIMULA archivia %s [%s]: logico %llu -> nuovo %llu byte (chunk duplicati %llu/%llu)", t.path.c_str(), kind_name(t.st.kind),
                         (unsigned long long)as.logical, (unsigned long long)as.stored, (unsigned long long)as.dup_chunks, (unsigned long long)as.chunks);
                 } catch (const std::exception& ex) { log("archiviazione simulata di %s fallita: %s", t.path.c_str(), ex.what()); t.st.archived = false; }
@@ -522,10 +595,11 @@ private:
                 } else log("SIMULA ripristina %s", t.path.c_str());
             }
         }
-        if (cfg_.groups != Mode::Off) groups_report();
-        if (cfg_.compact != Mode::Off) maybe_compact();
-        if (cfg_.relayout != Mode::Off) maybe_relayout();
-        if (cfg_.seqdedup != Mode::Off) maybe_seqdedup();
+        });
+        if (cfg_.groups != Mode::Off) phase("gruppi", [&] { groups_report(); });
+        if (cfg_.compact != Mode::Off) phase("compattamento", [&] { maybe_compact(); });
+        if (cfg_.relayout != Mode::Off) phase("riordino", [&] { maybe_relayout(); });
+        if (cfg_.seqdedup != Mode::Off) phase("dedup-gerarchica", [&] { maybe_seqdedup(); });
         if (cfg_.treelayout != Mode::Off) maybe_treelayout();
         if (cfg_.scrub) maybe_scrub();
     }
@@ -593,12 +667,21 @@ private:
                 sig = (sig ^ ino) * 1099511628211ULL; sig = (sig ^ ctl_.stats(ino).gen) * 1099511628211ULL;
                 inos.push_back(ino);
             }
-            if (inos.size() < 1 || sig == seq_sig_) return;
-            SeqRunOpts so; so.plan.min_gain = cfg_.seq_min_gain; so.mem_bytes = cfg_.seq_mem_mb << 20; so.batch_refs = cfg_.seq_batch_refs; so.apply = cfg_.seqdedup == Mode::Apply;
+            const uint64_t budget = mem_.share(cfg_.seq_mem_mb << 20, 3, 4);
+            if (inos.size() < 1 || !seq_sched_.due(sig, period_no_, budget)) return;
+            SeqRunOpts so; so.plan.min_gain = cfg_.seq_min_gain; so.mem_bytes = budget;
+            if (!cfg_.seq_batch_refs && so.mem_bytes < 1000 * so.bytes_per_ref) {
+                seq_sched_.incomplete(sig, period_no_, budget, "memoria insufficiente per un lotto");
+                log("dedup gerarchica rinviata: %s; si riprova fra %llu periodi o se la memoria disponibile cresce", seq_sched_.why.c_str(), (unsigned long long)seq_sched_.wait);
+                return;
+            } so.batch_refs = cfg_.seq_batch_refs; so.apply = cfg_.seqdedup == Mode::Apply;
             so.pause = [&] { th_.checkpoint(); };
             so.log = [&](const std::string& m) { log("dedup gerarchica: %s", m.c_str()); };
             auto R = seq_run(ctl_, inos, so);
-            seq_sig_ = sig;                          // SEQ_APPLY non cambia la generazione dei file: lo stato resta valido
+            seq_sched_.finished(sig, period_no_, budget, R);        // SEQ_APPLY non cambia la generazione dei file
+            if (seq_sched_.wait) log("dedup gerarchica incompleta: %s; si riprova fra %llu periodi o se la memoria disponibile cresce", seq_sched_.why.c_str(), (unsigned long long)seq_sched_.wait);
+            for (auto& [ino, why] : R.reasons) defer("dedup gerarchica", ino, why);
+            if (R.windowed_files) log("dedup gerarchica: %llu file oltre il tetto lavorati a finestre (%llu finestre)", (unsigned long long)R.windowed_files, (unsigned long long)R.windows);
             if (!R.planned_ops && !R.skipped_big) { log("dedup gerarchica: nessuna successione ripetuta che convenga (%zu file, %llu riferimenti, %llu sequenze note)", inos.size(), (unsigned long long)R.refs_before, (unsigned long long)R.known); return; }
             if (!so.apply)
                 log("SIMULA dedup gerarchica: %zu file, riferimenti %llu -> %llu, %llu lotti (al massimo %llu riferimenti per lotto), %llu operazioni di cui %llu su sequenze esistenti (profondita' massima %u), metadati risparmiati ~%lld byte%s",
@@ -635,9 +718,15 @@ private:
                 std::sort(v.begin(), v.end());
                 std::vector<uint64_t> inos;
                 for (auto& [p, ino] : v) inos.push_back(ino);
-                size_t before = r.relaid;
-                relayout_group(ctl_, inos, o, r);
-                (void)key; (void)before;
+                // un gruppo grande si riordina a finestre: ogni chunk (~8 KiB di file) costa ~128 byte di memoria
+                uint64_t window = std::max<uint64_t>(1024, mem_.share(512ull << 20, 1, 2) / 128), est = 0;
+                std::vector<uint64_t> part;
+                for (uint64_t ino : inos) {
+                    part.push_back(ino); est += files_.at(ino).st.size / 8192 + 1;
+                    if (est >= window) { relayout_group(ctl_, part, o, r); part.clear(); est = 0; }
+                }
+                if (!part.empty()) relayout_group(ctl_, part, o, r);
+                (void)key;
             }
             relayout_sig_ = sig;
             if (o.dry) log("SIMULA riordino fisico: %zu gruppi, %zu file, %zu chunk, salti fra chunk consecutivi %llu (%.1f%%)", r.groups, r.files, r.chunks,
@@ -661,27 +750,44 @@ private:
     }
 
     void groups_report() {
-        std::vector<std::vector<uint8_t>> mails;
         std::vector<uint64_t> mail_inos;
         for (auto& [ino, t] : files_)
-            if (t.st.kind == Kind::Mail && t.st.archived) try { mails.push_back(read_whole(t.path)); mail_inos.push_back(ino); } catch (...) {}
-        if (mails.size() < 16 || mails.size() == last_groups_) return;      // niente da rifare se non e' cambiato l'insieme
-        last_groups_ = mails.size();
+            if (t.st.kind == Kind::Mail && t.st.archived) mail_inos.push_back(ino);
+        if (mail_inos.size() < 16 || mail_inos.size() == last_groups_) return;      // niente da rifare se non e' cambiato l'insieme
+        // i messaggi si leggono uno alla volta; in memoria restano solo gli sketch (~4 KiB a messaggio con l'ipergrafo): se non ci stanno, campione
+        size_t max_mails = std::max<uint64_t>(mem_.share(1ull << 30, 1, 2) / 4096, 0);
+        if (max_mails < 16) { defer("gruppi", 0, "memoria insufficiente: riprende con --max-mem piu' alto"); return; }
+        last_groups_ = mail_inos.size();
+        if (mail_inos.size() > max_mails) {
+            size_t step = (mail_inos.size() + max_mails - 1) / max_mails, k = 0;
+            for (size_t i = 0; i < mail_inos.size(); i += step) mail_inos[k++] = mail_inos[i];
+            log("gruppi: campione di %zu messaggi su %zu (tetto di memoria)", k, last_groups_);
+            mail_inos.resize(k);
+        }
         std::vector<std::vector<uint64_t>> sk;
-        for (auto& m : mails) { th_.checkpoint(); sk.push_back(sketch(m)); }
+        std::vector<uint64_t> read_inos;
+        for (uint64_t ino : mail_inos) {
+            th_.checkpoint();
+            try { sk.push_back(sketch(read_whole(files_.at(ino).path))); read_inos.push_back(ino); } catch (const std::exception&) {}
+        }
+        mail_inos.swap(read_inos);
+        if (mail_inos.size() < 16) return;
         auto g = build_hypergraph(sk);
         if (th_.enabled()) set_partition_threads(1);
         th_.checkpoint();
-        int parts = std::max<int>(2, (int)(mails.size() / 64));
+        int parts = std::max<int>(2, (int)(mail_inos.size() / 64));
         const char* who = "";
         auto part = partition(g, parts, 0.25, &who);
-        log("gruppi: partizionatore %s, %zu file in %d gruppi", who, mails.size(), parts);
+        log("gruppi: partizionatore %s, %zu file in %d gruppi", who, mail_inos.size(), parts);
         mail_group_.clear();
         for (size_t i = 0; i < mail_inos.size(); i++) mail_group_[mail_inos[i]] = part[i];
         relayout_sig_ = 0;                                   // i gruppi sono cambiati: il riordino va rivalutato
         for (int gi = 0; gi < parts; gi++) {
             std::vector<std::vector<uint8_t>> grp;
-            for (size_t i = 0; i < mails.size(); i++) if (part[i] == gi) grp.push_back(mails[i]);
+            uint64_t used = 0, quota = mem_.share(32ull << 20, 1, 4);       // campione del gruppo per addestramento e verifica
+            for (size_t i = 0; i < mail_inos.size() && used < quota; i++)
+                if (part[i] == gi) try { grp.push_back(read_whole(files_.at(mail_inos[i]).path)); used += grp.back().size(); } catch (const std::exception&) {}
+            if (grp.empty()) continue;
             auto r = train_and_eval(gi, grp);
             log("SIMULA dizionario gruppo %d: %zu file, guadagno sul campione di valutazione %.1f%% -> %s", gi, r.files, 100 * r.gain(), r.accepted ? "accettato" : "scartato");
         }
@@ -696,41 +802,41 @@ private:
             if (launch_sig_[exe] == sig) continue;
             // isteresi: dopo una ridisposizione si ripianifica solo quando i lanci osservati sono raddoppiati
             if (cfg_.launch == Mode::Apply && launch_applied_at_.count(exe) && tracer_.launches(exe) < 2 * launch_applied_at_[exe]) continue;
-            auto exe_path = paths_.count(exe) ? paths_[exe] : std::string("?");
+            auto exe_path = path_of(exe).empty() ? std::string("?") : path_of(exe);
             size_t total = 0;
             for (auto& [ino, o] : plan) total += o.size();
             log("lancio di %s: %zu lanci osservati, piano di %zu pagine in %zu file", exe_path.c_str(), tracer_.launches(exe), total, plan.size());
             bool all_done = true;
             for (auto& [ino, order] : plan) {
                 if (order.size() < 2) continue;
-                auto pit = paths_.find(ino);
-                if (pit == paths_.end()) { get(ino); pit = paths_.find(ino); }
-                if (pit == paths_.end()) continue;
-                if (cfg_.launch == Mode::Sim) { log("SIMULA ridisponi %s secondo la traccia (%zu pagine)", pit->second.c_str(), order.size()); continue; }
+                if (path_of(ino).empty()) get(ino);
+                const std::string path = path_of(ino);
+                if (path.empty()) continue;
+                if (cfg_.launch == Mode::Sim) { log("SIMULA ridisponi %s secondo la traccia (%zu pagine)", path.c_str(), order.size()); continue; }
                 {   // un file con un ordine di lancio ottimizzato non si archivia piu': la compressione ne perderebbe la disposizione fisica
                     auto ft = files_.find(ino);
-                    if (ft != files_.end() && ft->second.st.kind != Kind::Hot) { ft->second.st.kind = Kind::Hot; log("%s usato per i lanci: non si archivia piu'", pit->second.c_str()); }
+                    if (ft != files_.end() && ft->second.st.kind != Kind::Hot) { ft->second.st.kind = Kind::Hot; log("%s usato per i lanci: non si archivia piu'", path.c_str()); }
                 }
-                if (layout_matches(pit->second, order)) { log("%s e' gia' nell'ordine di lancio", pit->second.c_str()); continue; }
+                if (layout_matches(path, order)) { log("%s e' gia' nell'ordine di lancio", path.c_str()); continue; }
                 if (ctl_.stats(ino).open_count) { all_done = false; continue; }          // in uso: riprova piu' tardi
                 if (cfg_.launch == Mode::Apply && ctl_.stats(ino).leaf_type == HFS_LEAF_PACKED) {
                     // un programma lanciato spesso e' per definizione in uso: lo si riporta PLAIN (poi si ridispone)
                     try {
                         ctl_.unpack(ino, ctl_.stats(ino).gen);
-                        log("RIPRISTINATO %s (programma lanciato spesso: serve l'ordine di lancio)", pit->second.c_str());
+                        log("RIPRISTINATO %s (programma lanciato spesso: serve l'ordine di lancio)", path.c_str());
                         auto ft = files_.find(ino);
                         if (ft != files_.end()) { ft->second.st.archived = false; ft->second.st.cooldown = cfg_.pol.cooldown_factor * cfg_.pol.idle_periods; ft->second.st.idle = 0; }
-                    } catch (const std::exception& e) { log("ripristino di %s non riuscito: %s", pit->second.c_str(), e.what()); all_done = false; continue; }
+                    } catch (const std::exception& e) { log("ripristino di %s non riuscito: %s", path.c_str(), e.what()); all_done = false; continue; }
                 }
-                auto r = apply_layout(ctl_, cfg_.mnt, pit->second, ino, order);
+                auto r = apply_layout(ctl_, cfg_.mnt, path, ino, order);
                 if (r.applied) {
-                    log("RIDISPOSTO %s: %zu pagine in ordine di lancio (contenuto verificato dal kernel)", pit->second.c_str(), order.size());
-                    if (layout_matches(pit->second, order)) log("ordine fisico verificato (FIBMAP) per %s", pit->second.c_str());
-                    else { log("ATTENZIONE: ordine fisico NON rispettato per %s", pit->second.c_str()); all_done = false; }
+                    log("RIDISPOSTO %s: %zu pagine in ordine di lancio (contenuto verificato dal kernel)", path.c_str(), order.size());
+                    if (layout_matches(path, order)) log("ordine fisico verificato (FIBMAP) per %s", path.c_str());
+                    else { log("ATTENZIONE: ordine fisico NON rispettato per %s", path.c_str()); all_done = false; }
                 }
                 else {
                     // il file puo' essere rilanciato fra il controllo qui sopra e lo scambio: il kernel rifiuta, si riprova al prossimo periodo
-                    log(r.deferred ? "ridisposizione di %s rinviata, file in uso o cambiato (%s)" : "ridisposizione di %s non riuscita: %s", pit->second.c_str(), r.why.c_str());
+                    log(r.deferred ? "ridisposizione di %s rinviata, file in uso o cambiato (%s)" : "ridisposizione di %s non riuscita: %s", path.c_str(), r.why.c_str());
                     all_done = false;
                 }
             }
@@ -750,7 +856,6 @@ private:
             Tracked t; t.path = path; t.st.kind = (Kind)kind; t.st.idle = idle; t.st.cooldown = cool; t.st.size = size;
             t.st.archived = false;                 // lo stato simulato non sopravvive: l'archivio e' in memoria
             files_[ino] = std::move(t);
-            paths_[ino] = path;
         }
     }
     void save_state() {
@@ -774,7 +879,7 @@ static int usage() {
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
-        "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB  --numa off|auto|NODO  --numa-dicts on|off\n"
+        "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB (tetto operativo, 512; 0 = nessuno)  --max-mem-file FILE (MiB riletti a ogni periodo)  --numa off|auto|NODO  --numa-dicts on|off\n"
         "  --dict-train off|sim|apply  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
         "  --pack-span-mb MB (campata di archiviazione, predefinito 16; i file grandi si archiviano a pezzi, senza limite di dimensione)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
@@ -839,6 +944,7 @@ int main(int argc, char** argv) try {
         else if (o == "--pack-span-mb") c.pack_span = strtoull(need().c_str(), nullptr, 0) << 20;
         else if (o == "--idle-hours") c.idle_hours = atof(need().c_str());
         else if (o == "--max-mem") c.max_mem_mb = (unsigned)atoi(need().c_str());
+        else if (o == "--max-mem-file") c.max_mem_file = need();
         else if (o == "--numa") c.numa = need();
         else if (o == "--numa-dicts") c.numa_dicts = need() == "on";
         else if (o == "--throttle") { std::string v = need(); if (v != "on" && v != "off") throw std::runtime_error("--throttle on|off"); c.throttle = v == "on"; }

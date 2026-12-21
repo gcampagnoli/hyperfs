@@ -307,18 +307,18 @@ hyperfsd --dedup: chunk RAW per file incomprimibili con duplicati (docs/06, sezi
 - F28 scrubbing: ioctl SCRUB (rilettura dal disco di nodi, dati, chunk, dizionari, superblocchi), hyperfs-ctl scrub, demone --scrub; rileva, non ripara.
 - F29 metadati doppi (un solo disco): `--dup-meta` in mkfs/import; due copie di ogni nodo e della tabella snapshot, riparazione in lettura e con lo scrub. I dati si rilevano soltanto; il guasto del disco non è coperto.
 
-## Roadmap F28–F45 (docs/07-roadmap-F28-F45.md)
+## Roadmap F28–F52 (docs/07-roadmap-F28-F52.md)
 
 La roadmap riusa i numeri F28 e F29 con un altro significato rispetto alle fasi qui sopra: le sue voci si citano come **R-F28**, ecc.
 
 | Voce | Stato nel repository |
 |---|---|
 | R-F28 doppio conteggio di Re-Pair in simulazione | **Fatto** (sotto) |
-| R-F29 RAM dell'intero demone | Da fare: il tetto attuale limita solo il planner per lotto e, da R-F28, lo stato simulato |
+| R-F29 RAM e ripresa del demone | **Fatto in gran parte** (sotto): manca la scansione a finestre quando lo stato per inode supera da solo il tetto |
 | R-F30 scrubbing online | Coperto in parte dalla nostra F28: niente controllo di coerenza logica (riferimenti), ripresa non persistita |
 | R-F31 regressioni e benchmark | In parte: suite in VM, volume pieno, crash con riordino; mancano modello esterno, prova di 72 ore, misure PLAIN/PACKED |
 | R-F44 ridondanza | In parte, dalla nostra F29 (solo metadati, stesso disco) |
-| R-F32 – R-F43, R-F45 | Da verificare o fare |
+| R-F32a, R-F32 – R-F43, R-F45 – R-F52 | Da verificare o fare (la roadmap consiglia il prototipo R-F46 dopo la base di R-F31) |
 
 ### R-F28
 In simulazione il file a cavallo fra due lotti veniva riletto invariato e contato due volte: con tre file uguali da 80 riferimenti e
@@ -337,3 +337,42 @@ rilanciato mentre il demone preparava la copia d'appoggio, e il kernel giustamen
 demone, che lo registrava come fallimento. Ora `EBUSY` ed `ESTALE` sono un rinvio («rinviata, file in uso o cambiato») e si
 riprova al periodo successivo. Prove: `test_layout_deferred` in `hyperfd-unittest`; 20 prove in VM consecutive superate, con il
 rinvio scattato in 9.
+
+### R-F29: memoria dell'intero demone
+**Un tetto solo** (`--max-mem`, ora **512 MiB** di default, 0 = nessuno), misurato sull'RSS vero (`membudget.hpp`): ogni attività
+dimensiona finestre e cache su ciò che resta. Non è un limite imposto dal kernel: lo stato per file è irriducibile, e se da solo
+supera il tetto il demone lo dice e rinvia le attività.
+
+- **Re-Pair:** riferimenti letti a pagine; un file oltre il lotto si lavora a finestre consecutive (che riusano le sequenze delle
+  precedenti), controllando la generazione fra l'una e l'altra; cache delle sequenze e loro elenco limitati.
+- **Archivio simulato** (predefinito): contenuti tenuti entro una quota, oltre restano solo le impronte (i conti non cambiano, ma
+  per quei file non si prova il ripristino); un file oltre un quarto della memoria libera non si simula.
+- **Altro:** gruppi della posta su messaggi letti uno alla volta (a campione se non stanno); ridisposizione di lancio una pagina
+  alla volta; riordino fisico a finestre; compattamento con gli id dei soli segmenti lavorati; impronte degli incomprimibili
+  limitate; `deque` e percorsi duplicati tolti; lo stato dei file cancellati si elimina (prima restava per sempre).
+- **Rinvii:** riga `RINVIATO attività di file: motivo e quando riprende`, una volta per esecuzione. A fine corsa: picco RSS.
+
+**Misure** (`run-vm-daemon-mem-test.sh`: 40 041 file, ~160 MiB di contenuti, archivio simulato, 45 s):
+
+| Demone | Picco RSS | File simulati |
+|---|---:|---:|
+| precedente, nessun tetto | 276 MiB | 40 041 |
+| nuovo, 512 MiB | 247 MiB | 40 041 |
+| nuovo, 128 MiB | 118 MiB | 40 023 |
+| nuovo, 64 MiB | 53 MiB | 40 007 |
+
+File oltre soglia (53 MiB, lotti di 1000 riferimenti): 13 finestre, contenuto identico. Il solo planner (`test_seqdedup_scale`):
+494 588 riferimenti in 0,3 s, +27 MiB.
+
+**Ripresa dopo una passata incompleta.** Il demone salvava la firma anche quando la simulazione finiva PARZIALE, e non
+riprovava più, nemmeno con più memoria (riprodotto in `test_seq_resume`: 4 controlli falliti sul comportamento precedente). Ora
+`SeqSchedule` considera chiusa solo una passata completa; una incompleta (parziale, rinvii, operazioni rifiutate, memoria
+insufficiente) si riprova dopo 1, 2, 4 … 64 periodi, prima se la memoria disponibile cresce o i file cambiano. Il tetto si può
+cambiare a demone acceso con `--max-mem-file`. A fine corsa il registro riporta il picco di memoria per attività.
+
+**Non fatto di R-F29:** se lo stato per inode da solo supera il tetto, non c'è scansione a finestre né rilascio delle voci
+inattive: il demone lo segnala e rinvia le attività. Il tetto è operativo, non rigido.
+
+**Limiti.** Con pochi file grandi e tetto basso la copertura scende (rinvii). La ripetizione di una parte fra finestre diverse si
+coglie solo tramite le sequenze già create. In simulazione un file oltre soglia deve stare intero nel tetto, altrimenti è rinviato.
+`hyperfsd analyze` (strumento offline) non ha tetto. Il modulo è invariato.

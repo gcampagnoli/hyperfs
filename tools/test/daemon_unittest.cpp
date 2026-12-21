@@ -443,7 +443,14 @@ struct FakeVolume {
     std::set<uint64_t> busy;                                   // file che rifiutano SEQ_APPLY
     mutable uint64_t applies = 0;
     hfs_ioc_stat stats(uint64_t ino) const { hfs_ioc_stat s{}; s.ino = ino; s.gen = 7; return s; }
-    std::vector<hfs_ref_info> file_refs(uint64_t ino) const { return files.at(ino); }
+    mutable uint64_t biggest_page = 0;
+    std::vector<hfs_ref_info> file_refs_page(uint64_t ino, uint64_t skip, uint32_t max, uint64_t* total) const {
+        const auto& L = files.at(ino);
+        if (total) *total = L.size();
+        uint64_t from = std::min<uint64_t>(skip, L.size()), n = std::min<uint64_t>({max, L.size() - from, 4096});
+        biggest_page = std::max(biggest_page, n);
+        return {L.begin() + (long)from, L.begin() + (long)(from + n)};
+    }
     std::vector<hfs_ref_info> seq_read(uint64_t id, hfs_ioc_seq_read* q = nullptr) const {
         const Seq& s = seqs.at(id);
         if (q) { q->len = s.len; q->depth = s.depth; }
@@ -538,15 +545,29 @@ static void test_seqrun_dryrun() {
     {   // un file oltre il tetto del lotto
         FakeVolume v = copies(2, 80); for (uint64_t i = 1; i <= 400; i++) v.files[3].push_back(mkref(i));
         auto R = seq_run(v, three, o);
-        CHECK(R.skipped_big >= 1 && R.refs_after <= R.refs_before, "file grande saltato e segnalato");
-        sim_vs_apply(v, three, o, "file troppo grande");
+        CHECK(R.windowed_files >= 1 && R.windows >= 3 && R.peak_batch_refs <= 160 && !R.deferred, "file grande a finestre: %llu file, %llu finestre, picco %llu",
+              (unsigned long long)R.windowed_files, (unsigned long long)R.windows, (unsigned long long)R.peak_batch_refs);
+        sim_vs_apply(v, three, o, "file oltre il tetto");
+    }
+    {   // un file molto oltre il tetto, fatto di una parte che si ripete: le finestre successive riusano le sequenze delle prime
+        FakeVolume v; for (int r = 0; r < 100; r++) for (uint64_t i = 1; i <= 100; i++) v.files[1].push_back(mkref(i));
+        FakeVolume before = v;
+        SeqRunOpts p; p.batch_refs = 500; p.apply = true;
+        auto R = seq_run(v, {1}, p);
+        CHECK(v.content(1) == before.content(1), "contenuto cambiato dalle finestre");
+        CHECK(R.windowed_files >= 1 && R.peak_batch_refs <= 500 && R.refs_after == v.total_refs() && R.refs_after < 200,
+              "finestre: %llu, picco %llu, riferimenti %llu -> %llu", (unsigned long long)R.windows, (unsigned long long)R.peak_batch_refs,
+              (unsigned long long)R.refs_before, (unsigned long long)R.refs_after);
+        p.apply = false; p.mem_bytes = 16384;                  // in simulazione il file non sta nel tetto: rinviato con il motivo
+        FakeVolume w = before; auto S = seq_run(w, {1}, p);
+        CHECK(S.deferred == 1 && S.reasons.size() == 1 && S.reasons[0].second.find("riprende") != std::string::npos && !S.ops, "rinvio con motivo e ripresa");
     }
     {   // fallimento parziale: il file 1 rifiuta, i conti riportano solo il riuscito
         FakeVolume v = copies(3, 80); v.busy = {1};
         o.apply = true; o.batch_refs = 240;
         auto R = seq_run(v, three, o);
         CHECK(R.failed_files >= 1 && R.refs_after == v.total_refs() && R.refs_after == 82, "falliti %llu, finali %llu", (unsigned long long)R.failed_files, (unsigned long long)R.refs_after);
-        CHECK(R.net == (240 - 82) * 12 - (64 + 80 * 12) && R.planned_ops > R.ops, "netto %lld, pianificate %llu, riuscite %llu", (long long)R.net,
+        CHECK(R.net == (240 - 82) * 12 - (64 + 80 * 12) && R.planned_ops >= R.ops, "netto %lld, pianificate %llu, riuscite %llu", (long long)R.net,
               (unsigned long long)R.planned_ops, (unsigned long long)R.ops);
         o.apply = false;
     }
@@ -577,6 +598,47 @@ static void test_layout_deferred() {
     ::unlink(path.c_str()); ::rmdir((dir + "/.hyperfs-staging").c_str()); ::rmdir(dir.c_str());
 }
 
+// Tetto all'archivio simulato: oltre la quota si tengono solo le impronte; i conti restano gli stessi.
+static void test_store_cap() {
+    auto a = rnd(300000, 11), b = rnd(300000, 12);
+    ChunkStore free_, cap; cap.max_payload = 100000;
+    ArchiveStats s1, s2;
+    free_.add(a, s1); free_.add(b, s1);
+    auto ra = cap.add(a, s2), rb = cap.add(b, s2);
+    CHECK(s1.stored == s2.stored && s1.new_chunks == s2.new_chunks, "conti diversi con il tetto (%llu/%llu)", (unsigned long long)s1.stored, (unsigned long long)s2.stored);
+    CHECK(!ra.complete && !rb.complete && cap.payload_bytes() <= 100000, "tetto non rispettato (%llu)", (unsigned long long)cap.payload_bytes());
+    cap.release(ra); cap.release(rb);
+    CHECK(cap.payload_bytes() == 0 && cap.chunk_count() == 0, "rilascio");
+}
+
+// Ripresa della dedup gerarchica: un risultato parziale non chiude il lavoro (R-F29).
+static void test_seq_resume() {
+    const std::vector<uint64_t> three{1, 2, 3};
+    FakeVolume v = copies(3, 80);
+    SeqRunOpts o; o.batch_refs = 160; o.mem_bytes = 64;
+    auto R = seq_run(v, three, o);
+    CHECK(R.partial && R.deferred == 0, "atteso parziale senza rinvii (partial %d, rinviati %llu)", R.partial, (unsigned long long)R.deferred);
+    SeqSchedule s;
+    const uint64_t sig = 42;
+    CHECK(s.due(sig, 1, 64), "il primo giro si fa");
+    s.finished(sig, 1, 64, R);
+    CHECK(!s.why.empty(), "motivo registrato");
+    CHECK(s.due(sig, 2, 64), "il risultato parziale va ripreso al primo giro utile");
+    // memoria sempre insufficiente: l'attesa raddoppia fino al massimo, niente tentativi continui
+    unsigned runs = 0;
+    for (uint64_t p = 2; p < 1000; p++) if (s.due(sig, p, 64)) { ++runs; s.finished(sig, p, 64, R); }
+    CHECK(runs >= 10 && runs <= 25, "tentativi in 1000 periodi: %u", runs);
+    // la memoria cresce, senza riavvio: si riprende subito e si finisce
+    s.finished(sig, 1000, 64, R);
+    CHECK(!s.due(sig, 1001, 64) && s.due(sig, 1001, 8u << 20), "con piu' memoria si anticipa");
+    o.mem_bytes = 8u << 20;
+    auto C = seq_run(v, three, o);
+    CHECK(!C.partial && C.refs_after == 3, "il giro successivo termina (%llu)", (unsigned long long)C.refs_after);
+    s.finished(sig, 1001, o.mem_bytes, C);
+    CHECK(!s.due(sig, 1002, o.mem_bytes) && !s.due(sig, 5000, 1ull << 40) && s.why.empty(), "una scansione completa e invariata si salta");
+    CHECK(s.due(sig + 1, 1002, o.mem_bytes), "se i file cambiano si rifa");
+}
+
 static void test_numa_assign() {
     std::vector<Trained> t(5);
     uint64_t b[5] = {900, 100, 500, 400, 300};
@@ -589,7 +651,7 @@ static void test_numa_assign() {
     CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
 }
 int main() {
-    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_store_cap(); test_seq_resume(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

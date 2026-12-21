@@ -291,7 +291,13 @@ struct SeqSim {
     uint64_t next_id = SEQ_VIRTUAL, refs = 0;                          // refs: riferimenti tenuti in memoria (file + figli)
     uint64_t bytes() const { return refs * sizeof(hfs_ref_info); }
 
-    void apply(const std::vector<uint64_t>& inos, const SeqPlan& P, std::map<uint64_t, SeqKnown>& cache) {
+    void set(uint64_t ino, std::vector<hfs_ref_info> v) {
+        auto& L = files[ino];
+        refs -= L.size(); L = std::move(v); refs += L.size();
+    }
+    // `pos` != nullptr: le liste del piano sono finestre di un solo file, e la finestra [*pos, *pos + len) si sostituisce
+    // (il file deve gia' essere in `files`).
+    void apply(const std::vector<uint64_t>& inos, const SeqPlan& P, std::map<uint64_t, SeqKnown>& cache, const uint64_t* pos = nullptr, uint64_t len = 0) {
         std::vector<std::vector<const SeqPlanOp*>> per(inos.size());
         for (auto& op : P.ops) per[op.file].push_back(&op);
         std::vector<uint64_t> id(P.nodes.size(), 0), fresh;
@@ -312,11 +318,15 @@ struct SeqSim {
         }
         for (size_t f = 0; f < inos.size(); f++) {
             if (per[f].empty()) continue;
-            auto& L = files[inos[f]];
-            refs -= L.size();
-            L.clear();
+            std::vector<hfs_ref_info> L;
             for (uint32_t s : P.final_lists[f]) L.push_back(ref(s));
-            refs += L.size();
+            if (pos) {
+                auto& all = files.at(inos[f]);
+                refs -= all.size();
+                all.erase(all.begin() + (long)*pos, all.begin() + (long)(*pos + len));
+                all.insert(all.begin() + (long)*pos, L.begin(), L.end());
+                refs += all.size();
+            } else set(inos[f], std::move(L));
         }
     }
 };
@@ -333,13 +343,16 @@ struct SeqRunOpts {
     uint64_t bytes_per_ref = 96;             // stima conservativa
     uint64_t batch_refs = 0;                 // 0 = ricavato dal tetto di memoria (solo per le prove: lotti piccoli)
     unsigned max_passes = 3;
-    uint32_t max_known = 20000;              // sequenze note tenute in memoria
+    uint32_t max_known = 20000;              // sequenze note tenute in memoria (oltre, si rileggono quando servono)
     bool apply = false;
     std::function<void()> pause;
     std::function<void(const std::string&)> log;
 };
 struct SeqRunResult {
     uint64_t files = 0, batches = 0, passes = 0, ops = 0, reused_ops = 0, created = 0, failed_files = 0, skipped_big = 0, planned_nodes = 0;
+    uint64_t windowed_files = 0, windows = 0;      // file oltre il tetto, lavorati a finestre
+    uint64_t deferred = 0;                         // file rinviati; le prime ragioni sono in `reasons`
+    std::vector<std::pair<uint64_t, std::string>> reasons;
     uint64_t refs_before = 0, refs_after = 0, peak_batch_refs = 0, known = 0;
     uint64_t planned_ops = 0;               // operazioni pianificate (ops = riuscite; in simulazione coincidono)
     bool partial = false;                   // simulazione interrotta: lo stato simulato superava il tetto di memoria
@@ -351,26 +364,60 @@ struct SeqRunResult {
 template <class Ctl>                              // Control, o un volume finto nelle prove
 inline SeqRunResult seq_run(Ctl& c, const std::vector<uint64_t>& inos, const SeqRunOpts& o) {
     SeqRunResult R;
-    struct Ent { uint64_t ino, gen, n, minid; };
+    struct Ent { uint64_t ino, gen, n, minid; bool skip; };
     std::vector<Ent> ents;
-    std::set<uint64_t> top_seqs;                      // sequenze di primo livello di tutti i file (anche quelli con un solo riferimento)
+    std::set<uint64_t> top_seqs;                      // sequenze di primo livello dei file (al piu' max_known)
     std::map<uint64_t, SeqKnown> cache;               // le sequenze sono immutabili finche' esistono
     SeqSim sim;                                       // solo in simulazione
-    auto refs_of = [&](uint64_t ino) {
+    auto defer = [&](Ent& e, const std::string& why) {
+        e.skip = true; R.deferred++;
+        if (R.reasons.size() < 16) R.reasons.push_back({e.ino, why});
+    };
+    // una pagina della lista (simulata, se il file e' gia' stato pianificato)
+    auto page = [&](uint64_t ino, uint64_t skip, uint64_t max, uint64_t* total) {
         auto it = sim.files.find(ino);
-        return it != sim.files.end() ? it->second : c.file_refs(ino);
+        if (it == sim.files.end()) return c.file_refs_page(ino, skip, (uint32_t)std::min<uint64_t>(max, 4096), total);
+        const auto& L = it->second;
+        if (total) *total = L.size();
+        uint64_t from = std::min<uint64_t>(skip, L.size()), n = std::min<uint64_t>(max, L.size() - from);
+        return std::vector<hfs_ref_info>(L.begin() + (long)from, L.begin() + (long)(from + n));
     };
-    auto scan = [&](uint64_t ino, Ent& e) {
-        e.ino = ino; e.gen = c.stats(ino).gen;
-        auto refs = refs_of(ino);
-        e.n = refs.size(); e.minid = ~0ull;
-        for (auto& r : refs) { if (r.kind == HFS_REF_SEQ) top_seqs.insert(r.id); else e.minid = std::min<uint64_t>(e.minid, r.id); }
+    auto range = [&](uint64_t ino, uint64_t skip, uint64_t max) {
+        std::vector<hfs_ref_info> v; uint64_t total = 0;
+        do {
+            auto p = page(ino, skip + v.size(), max - v.size(), &total);
+            if (p.empty()) break;
+            v.insert(v.end(), p.begin(), p.end());
+        } while (v.size() < max && skip + v.size() < total);
+        return v;
     };
-    for (uint64_t ino : inos) { if (o.pause) o.pause(); Ent e; scan(ino, e); if (e.n) { ents.push_back(e); R.refs_before += e.n; } }
+    // conta i riferimenti a pagine, senza tenere la lista; falso se il file e' cambiato mentre lo si leggeva
+    auto scan = [&](Ent& e) {
+        e.gen = c.stats(e.ino).gen;
+        e.n = 0; e.minid = ~0ull;
+        uint64_t total = 0;
+        do {
+            auto p = page(e.ino, e.n, 4096, &total);
+            if (p.empty()) break;
+            e.n += p.size();
+            for (auto& r : p) {
+                if (r.kind != HFS_REF_SEQ) e.minid = std::min<uint64_t>(e.minid, r.id);
+                else if (top_seqs.size() < o.max_known) top_seqs.insert(r.id);
+            }
+        } while (e.n < total);
+        return c.stats(e.ino).gen == e.gen;
+    };
+    for (uint64_t ino : inos) {
+        if (o.pause) o.pause();
+        Ent e{ino, 0, 0, ~0ull, false};
+        try { if (!scan(e)) { defer(e, "cambiato durante la lettura: riprende alla prossima passata"); continue; } }
+        catch (const std::exception& x) { defer(e, std::string("lettura non riuscita (") + x.what() + "): riprende alla prossima passata"); continue; }
+        if (e.n) { ents.push_back(e); R.refs_before += e.n; }
+    }
     R.refs_after = R.refs_before;
-    auto fetch_known = [&](const std::set<uint64_t>& roots) {
-        std::vector<uint64_t> todo(roots.begin(), roots.end());
-        std::set<uint64_t> seen(roots.begin(), roots.end());
+    auto fetch_known = [&]() {
+        std::vector<uint64_t> todo(top_seqs.begin(), top_seqs.end());
+        std::set<uint64_t> seen(top_seqs.begin(), top_seqs.end());
         std::vector<SeqKnown> out;
         while (!todo.empty() && out.size() < o.max_known) {
             uint64_t id = todo.back(); todo.pop_back();
@@ -386,62 +433,130 @@ inline SeqRunResult seq_run(Ctl& c, const std::vector<uint64_t>& inos, const Seq
             for (auto& kid : it->second.kids) if (kid.kind == HFS_REF_SEQ && seen.insert(kid.id).second) todo.push_back(kid.id);
             out.push_back(it->second);
         }
+        // oltre il doppio del tetto si buttano le sequenze vere (si rileggono); quelle simulate esistono solo qui
+        if (cache.size() > 2ull * o.max_known) for (auto it = cache.begin(); it != cache.end() && it->first < SEQ_VIRTUAL;) it = cache.erase(it);
         return out;
     };
     uint64_t batch_refs = o.batch_refs ? o.batch_refs : std::max<uint64_t>(1000, o.mem_bytes / std::max<uint64_t>(1, o.bytes_per_ref));
-    std::unordered_map<uint64_t, size_t> ent_of;
-    for (size_t i = 0; i < ents.size(); i++) ent_of[ents[i].ino] = i;
+    uint64_t pass_ops = 0;
+    auto plan = [&](const std::vector<std::vector<hfs_ref_info>>& lists, uint64_t sum) {
+        auto known = fetch_known();
+        R.known = std::max<uint64_t>(R.known, known.size());
+        auto P = seq_plan(lists, o.plan, known);
+        R.batches++; R.peak_batch_refs = std::max(R.peak_batch_refs, sum);
+        for (auto& n : P.nodes) { R.deepest = std::max<unsigned>(R.deepest, n.depth); if (!n.existing) R.planned_nodes++; }   // ogni nodo nuovo una volta sola
+        R.planned_ops += P.ops.size();
+        return P;
+    };
+    // esegue (o simula) il piano; falso se qualche file ha rifiutato
+    auto run = [&](const std::vector<uint64_t>& bi, const std::vector<uint64_t>& bg, SeqPlan& P, const uint64_t* pos, uint64_t len) {
+        if (P.ops.empty()) return true;
+        if (!o.apply) {
+            sim.apply(bi, P, cache, pos, len);
+            R.ops += P.ops.size(); R.reused_ops += P.reused_ops; R.net += P.net(); pass_ops += P.ops.size();
+            return true;
+        }
+        if (pos) for (auto& op : P.ops) op.start += (uint32_t)*pos;
+        auto r = seq_apply_plan(c, bi, bg, P, o.pause);
+        R.files += r.files; R.ops += r.ops; R.created += r.nodes; R.failed_files += r.failed_files; pass_ops += r.ops;
+        R.reused_ops += r.reused_ops; R.net += (int64_t)r.saved_bytes - (int64_t)r.node_bytes;      // solo cio' che e' riuscito
+        if (!r.last_error.empty()) R.last_error = r.last_error;
+        return !r.failed_files;
+    };
+    auto update = [&](Ent& e) {                  // nuovo stato del file dopo il piano
+        R.refs_after -= e.n;
+        try { scan(e); } catch (const std::exception&) { e.n = 0; }
+        R.refs_after += e.n;
+    };
+    // lo stato simulato ha lo stesso tetto del planner: oltre, il resto non si puo' simulare fedelmente
+    auto sim_full = [&] { if (!o.apply && sim.bytes() > o.mem_bytes) R.partial = true; return R.partial; };
+    // Un file piu' lungo del tetto si lavora a finestre consecutive: la finestra successiva comincia dopo quella gia'
+    // fattorizzata, e riconosce le sequenze create dalle precedenti.
+    auto windows = [&](Ent& e) {
+        R.windowed_files++;
+        const uint64_t files_before = R.files;
+        if (!o.apply && !sim.files.count(e.ino)) {
+            if (sim.bytes() + e.n * sizeof(hfs_ref_info) > o.mem_bytes) {
+                defer(e, "troppo grande da simulare entro il tetto (" + std::to_string(e.n) + " riferimenti): riprende con un tetto piu' alto o in applicazione");
+                return;
+            }
+            sim.set(e.ino, range(e.ino, 0, e.n));
+        }
+        for (uint64_t pos = 0; pos < e.n;) {
+            if (o.pause) o.pause();
+            if (c.stats(e.ino).gen != e.gen) { defer(e, "cambiato fra una finestra e l'altra: riprende alla prossima passata"); break; }
+            std::vector<std::vector<hfs_ref_info>> one{range(e.ino, pos, batch_refs)};
+            uint64_t len = one[0].size();
+            if (len < 2) break;
+            auto P = plan(one, len);
+            R.windows++;
+            uint64_t next = pos + P.final_lists[0].size();
+            if (!run({e.ino}, {e.gen}, P, &pos, len)) { defer(e, "operazione rifiutata (" + R.last_error + "): riprende alla prossima passata"); break; }
+            pos = next;
+            uint64_t total = 0; page(e.ino, pos, 1, &total);
+            if (pos >= total) break;
+        }
+        R.files = std::min(R.files, files_before + 1);      // le finestre sono di un solo file
+        update(e);
+    };
     for (unsigned pass = 0; pass < std::max(1u, o.max_passes) && !R.partial; pass++) {   // stesse passate in simulazione e applicazione
         std::vector<Ent*> cand;
-        for (auto& e : ents) if (e.n >= 2) cand.push_back(&e);
+        for (auto& e : ents) if (e.n >= 2 && !e.skip) cand.push_back(&e);
         std::sort(cand.begin(), cand.end(), [](Ent* a, Ent* b) { return a->minid != b->minid ? a->minid < b->minid : a->ino < b->ino; });
-        uint64_t pass_ops = 0;
-        for (size_t at = 0; at < cand.size();) {
+        pass_ops = 0;
+        for (size_t at = 0; at < cand.size() && !R.partial;) {
             size_t end = at; uint64_t sum = 0;
-            while (end < cand.size() && (end == at || sum + cand[end]->n <= batch_refs)) {
-                if (cand[end]->n > batch_refs) break;
-                sum += cand[end]->n; end++;
+            while (end < cand.size() && cand[end]->n <= batch_refs && sum + cand[end]->n <= batch_refs) { sum += cand[end]->n; end++; }
+            if (end == at) {
+                if (batch_refs < 2) { R.skipped_big++; defer(*cand[at], "tetto di memoria insufficiente per una finestra: riprende con un tetto piu' alto"); }
+                else windows(*cand[at]);
+                at++;
+                if (sim_full()) break;
+                continue;
             }
-            if (end == at) { R.skipped_big++; at++; continue; }               // un file solo piu' grande del tetto: non si pianifica
             if (o.pause) o.pause();
             std::vector<uint64_t> bi, bg; std::vector<std::vector<hfs_ref_info>> lists;
-            for (size_t i = at; i < end; i++) { bi.push_back(cand[i]->ino); bg.push_back(cand[i]->gen); lists.push_back(refs_of(cand[i]->ino)); }
-            std::set<uint64_t> roots = top_seqs;
-            auto known = fetch_known(roots);
-            R.known = std::max<uint64_t>(R.known, known.size());
-            auto P = seq_plan(lists, o.plan, known);
-            R.batches++; R.peak_batch_refs = std::max(R.peak_batch_refs, sum);
-            for (auto& n : P.nodes) R.deepest = std::max<unsigned>(R.deepest, n.depth);
-            for (auto& n : P.nodes) if (!n.existing) R.planned_nodes++;       // ogni nodo nuovo una sola volta
-            R.planned_ops += P.ops.size();
-            if (!P.ops.empty()) {
-                std::set<uint32_t> touched; for (auto& op : P.ops) touched.insert(op.file);
-                if (!o.apply) {
-                    sim.apply(bi, P, cache);
-                    R.ops += P.ops.size(); R.reused_ops += P.reused_ops; R.net += P.net(); pass_ops += P.ops.size();
-                } else {
-                    auto r = seq_apply_plan(c, bi, bg, P, o.pause);
-                    R.files += r.files; R.ops += r.ops; R.created += r.nodes; R.failed_files += r.failed_files; pass_ops += r.ops;
-                    R.reused_ops += r.reused_ops; R.net += (int64_t)r.saved_bytes - (int64_t)r.node_bytes;     // solo cio' che e' riuscito
-                    if (!r.last_error.empty()) R.last_error = r.last_error;
-                }
-                // aggiorna lo stato dei file toccati: nuovi riferimenti di primo livello e sequenze nuove
-                for (uint32_t f : touched) {
-                    Ent& e = ents[ent_of[bi[f]]];
-                    R.refs_after -= e.n; scan(e.ino, e); R.refs_after += e.n;
-                }
-            }
-            // lo stato simulato ha lo stesso tetto del planner: oltre, il resto non si puo' simulare fedelmente
-            if (!o.apply && sim.bytes() > o.mem_bytes) { R.partial = true; break; }
+            for (size_t i = at; i < end; i++) { bi.push_back(cand[i]->ino); bg.push_back(cand[i]->gen); lists.push_back(range(cand[i]->ino, 0, cand[i]->n)); }
+            auto P = plan(lists, sum);
+            run(bi, bg, P, nullptr, 0);
+            std::set<uint32_t> touched; for (auto& op : P.ops) touched.insert(op.file);
+            lists.clear();
+            for (uint32_t f : touched) update(*cand[at + f]);
+            if (sim_full()) break;
             // l'ultimo file del lotto apre il successivo: i file che condividono contenuto stanno vicini nell'ordine, e uno a cavallo del
             // confine non resta senza controparte (dopo il primo lotto le sequenze create lo fanno riconoscere comunque)
             at = (end - at >= 2 && end < cand.size()) ? end - 1 : end;
         }
         R.passes++;
-        if (!o.apply || !pass_ops) break;
-        if (o.log) o.log("passata " + std::to_string(pass + 1) + ": " + std::to_string(pass_ops) + " operazioni");
+        if (!pass_ops) break;
+        if (o.log && o.apply) o.log("passata " + std::to_string(pass + 1) + ": " + std::to_string(pass_ops) + " operazioni");
     }
     return R;
 }
+
+// Quando rifare la passata. Una passata COMPLETA non si ripete finche' i file non cambiano. Una incompleta (risultato
+// parziale, file rinviati, operazioni rifiutate, memoria insufficiente) si riprova con attesa crescente (1, 2, 4 ... 64
+// periodi); si anticipa se la memoria disponibile cresce o se i file cambiano.
+struct SeqSchedule {
+    static constexpr uint64_t MAX_WAIT = 64;
+    uint64_t done = 0, partial_sig = 0, partial_budget = 0, next = 0, wait = 0;
+    std::string why;                                   // motivo dell'ultima passata incompleta
+
+    bool due(uint64_t sig, uint64_t period, uint64_t budget) const {
+        if (wait && sig == partial_sig)
+            return period >= next || budget > partial_budget + std::max<uint64_t>(partial_budget / 4, 1u << 20);
+        return sig != done;
+    }
+    void incomplete(uint64_t sig, uint64_t period, uint64_t budget, const std::string& reason) {
+        wait = wait && sig == partial_sig ? std::min(wait * 2, MAX_WAIT) : 1;
+        partial_sig = sig; partial_budget = budget; next = period + wait; why = reason; done = 0;
+    }
+    void finished(uint64_t sig, uint64_t period, uint64_t budget, const SeqRunResult& R) {
+        if (R.partial) incomplete(sig, period, budget, "simulazione parziale: lo stato simulato supera il tetto");
+        else if (R.deferred) incomplete(sig, period, budget, std::to_string(R.deferred) + " file rinviati");
+        else if (R.failed_files) incomplete(sig, period, budget, std::to_string(R.failed_files) + " file con operazioni rifiutate");
+        else { done = sig; wait = 0; why.clear(); }
+    }
+};
 
 }  // namespace hfs
