@@ -16,6 +16,7 @@
 #include "resources.hpp"
 #include "dicttrain.hpp"
 #include "seqdedup.hpp"
+#include "filetable.hpp"
 
 using namespace hfs;
 static int failures = 0;
@@ -639,6 +640,40 @@ static void test_seq_resume() {
     CHECK(s.due(sig + 1, 1002, o.mem_bytes), "se i file cambiano si rifa");
 }
 
+// Tabella dei file: oltre il tetto va a fette su disco; lo stato e la politica devono restare gli stessi.
+static void test_filetable() {
+    char tmpl[] = "/tmp/hfs-table-XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr, "cartella temporanea");
+    const std::string dir = tmpl;
+    FileTable mem, cut;
+    mem.configure(0, "");
+    cut.configure(64 << 10, dir, 3);                 // ~200 voci a fetta
+    for (auto* t : {&mem, &cut}) t->init = [](uint64_t ino, Tracked& x) { x.st.size = 1000 + ino; x.st.kind = Kind::Other; };
+    PolicyCfg pol; pol.idle_periods = 3; pol.window = 4;
+    std::mt19937 g(3);
+    auto path = [](uint64_t ino) { return "/inesistente/d" + std::to_string(ino % 17) + "/file con spazi\n a capo " + std::to_string(ino); };
+    std::set<uint64_t> alive;
+    for (uint64_t i = 1; i <= 3000; i++) alive.insert(i);
+    uint64_t next = 3001;
+    for (int period = 0; period < 8; period++) {
+        if (period == 3) for (uint64_t i = 1; i <= 3000; i += 5) alive.erase(i);          // cancellati
+        if (period == 5) for (int i = 0; i < 9000; i++) alive.insert(next++);              // cresce: piu' fette
+        for (auto* t : {&mem, &cut}) { t->begin_scan(); for (uint64_t i : alive) t->seen(i, path(i)); t->end_scan(); }
+        for (int e = 0; e < 500; e++) { uint64_t ino = 1 + g() % 3000; if (!alive.count(ino)) continue; bool w = g() % 4 == 0; mem.touch(ino, w, 5000); cut.touch(ino, w, 5000); }
+        std::map<uint64_t, std::string> a, b;
+        mem.for_each([&](uint64_t i, Tracked& x) { end_period(x.st, pol); if (x.st.idle >= 3) x.st.archived = true; a[i] = FileTable::line_of(i, x); });
+        cut.for_each([&](uint64_t i, Tracked& x) { end_period(x.st, pol); if (x.st.idle >= 3) x.st.archived = true; b[i] = FileTable::line_of(i, x); });
+        CHECK(a.size() == alive.size() && a == b, "periodo %d: tabella a fette diversa (%zu, %zu, %zu vivi)", period, a.size(), b.size(), alive.size());
+        CHECK(cut.size() == alive.size(), "conteggio %llu", (unsigned long long)cut.size());
+    }
+    CHECK(!mem.sharded() && cut.sharded() && cut.shards() > 8, "fette %u", cut.shards());
+    CHECK(cut.peak_loaded() < 1000, "in memoria al piu' una fetta (%llu voci)", (unsigned long long)cut.peak_loaded());
+    const uint64_t probe = *alive.rbegin();
+    CHECK(cut.path_of(probe) == path(probe) && cut.path_of(1) == "", "ricerca di una voce");
+    uint64_t ino; Tracked back;
+    CHECK(FileTable::parse(FileTable::line_of(7, Tracked{}) + "x", ino, back) && ino == 7 && back.path == "x", "formato dello stato");
+}
+
 static void test_numa_assign() {
     std::vector<Trained> t(5);
     uint64_t b[5] = {900, 100, 500, 400, 300};
@@ -651,7 +686,7 @@ static void test_numa_assign() {
     CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
 }
 int main() {
-    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_store_cap(); test_seq_resume(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_store_cap(); test_seq_resume(); test_filetable(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

@@ -314,7 +314,7 @@ La roadmap riusa i numeri F28 e F29 con un altro significato rispetto alle fasi 
 | Voce | Stato nel repository |
 |---|---|
 | R-F28 doppio conteggio di Re-Pair in simulazione | **Fatto** (sotto) |
-| R-F29 RAM e ripresa del demone | **Fatto in gran parte** (sotto): manca la scansione a finestre quando lo stato per inode supera da solo il tetto |
+| R-F29 RAM e ripresa del demone | **Fatto** (sotto) |
 | R-F30 scrubbing online | Coperto in parte dalla nostra F28: niente controllo di coerenza logica (riferimenti), ripresa non persistita |
 | R-F31 regressioni e benchmark | In parte: suite in VM, volume pieno, crash con riordino; mancano modello esterno, prova di 72 ore, misure PLAIN/PACKED |
 | R-F44 ridondanza | In parte, dalla nostra F29 (solo metadati, stesso disco) |
@@ -370,8 +370,19 @@ riprovava più, nemmeno con più memoria (riprodotto in `test_seq_resume`: 4 con
 insufficiente) si riprova dopo 1, 2, 4 … 64 periodi, prima se la memoria disponibile cresce o i file cambiano. Il tetto si può
 cambiare a demone acceso con `--max-mem-file`. A fine corsa il registro riporta il picco di memoria per attività.
 
-**Non fatto di R-F29:** se lo stato per inode da solo supera il tetto, non c'è scansione a finestre né rilascio delle voci
-inattive: il demone lo segnala e rinvia le attività. Il tetto è operativo, non rigido.
+**Stato per inode oltre il tetto** (`user/daemon/filetable.hpp`). La tabella dei file ha una quota di un quarto del tetto
+(almeno 4 MiB). Oltre, va su disco a fette di inode vicini e se ne tiene in memoria una alla volta; gli eventi di uso si
+accumulano a parte e si applicano quando la fetta viene caricata, quindi ogni file è valutato a ogni periodo come prima
+(`test_filetable`: stato identico con e senza fette, con file cancellati e aggiunti). Le fette stanno in una cartella privata
+sotto `--state-dir` (predefinito `/var/tmp`), mai sul volume seguito, e si cancellano all'uscita.
+
+Misure in VM (40.041 file): tetto 24 MiB → 5 fette, picco 19 MiB, 40.040 file simulati, 2 rinvii. Con 16 MiB e archiviazione
+reale: 300 file archiviati, ripristino di un file riletto, file creati e cancellati a demone acceso, `--state` completo,
+contenuti identici e fsck pulito.
+
+Costi delle fette: ogni attività che visita i file rilegge e riscrive le fette (I/O in più a ogni periodo); l'archivio
+*simulato* non conta i duplicati fra file e non prova il ripristino; il riordino fisico può spezzare una cartella fra più
+passate; l'elenco dei candidati all'addestramento dei dizionari è limitato.
 
 **Limiti.** Con pochi file grandi e tetto basso la copertura scende (rinvii). La ripetizione di una parte fra finestre diverse si
 coglie solo tramite le sequenze già create. In simulazione un file oltre soglia deve stare intero nel tetto, altrimenti è rinviato.
