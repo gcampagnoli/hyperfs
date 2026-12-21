@@ -442,3 +442,7 @@ registrasse il codice di uscita; forse è il difetto 4, non è dimostrato.
 Scrittura iniziale PLAIN: 394 MB sul disco in 10,3 s (37 MB/s logici). Archiviazione di tutto: 37 s, 24 s di CPU.
 **La lettura PACKED è 3 volte più lenta di PLAIN pur leggendo meno dal disco**: è il punto di partenza di R-F46.
 Limiti: disco virtuale su HDD, una sola macchina, tempi presi nel guest; il casuale PLAIN varia molto (1,9–3,4 MB/s).
+
+**Prova di 72 ore** avviata il 2026-12-21 alle 22:30 UTC sul commit 648d3ec (seme 2026, 80%, demone attivo, smontaggio e fsck
+ogni 200 epoche). Riempimento tenuto basso per non ricadere nel difetto aperto. Registro in `<progetto>/durata-72h/run/vm.log`,
+esito finale in `<progetto>/durata-72h/esito.log`.
