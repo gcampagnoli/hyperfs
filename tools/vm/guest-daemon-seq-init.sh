@@ -27,12 +27,21 @@ for f in c1 c2 c3 parziale diverso; do [ "$(leaf /mnt/d/$f)" = 2 ] || fail "$f d
 grep -q "SIMULA dedup gerarchica" /tmp/s.log || fail "la simulazione non ha riportato il piano"
 [ "$(seqs)" = 0 ] || fail "la simulazione non deve creare sequenze"
 R0=$(/hyperfs-ctl /mnt refs /mnt/d/c1 | tail -1); echo "INFO c1 prima: $R0"
+echo "PASSO 1b: simulazione con gli stessi lotti dell'applicazione (file gia' archiviati)"
+/hyperfsd run /mnt --period 1 --run-for 8 --idle-periods 2 --min-size 100 --window 4 \
+  --archive apply --restore off --groups off --launch off --compact off --dict-train off --dedup off --seqdedup sim --seq-batch-refs 1300 > /tmp/b.log 2>&1
+[ "$(seqs)" = 0 ] || fail "la simulazione a lotti non deve creare sequenze"
+grep "SIMULA dedup gerarchica" /tmp/b.log | head -1 | cut -c1-300 | sed 's/^/D| /'
+SIM=$(grep "SIMULA dedup gerarchica" /tmp/b.log | head -1 | sed 's/.*riferimenti \([0-9]*\) -> \([0-9]*\),.*, \([0-9]*\) operazioni.*~\(-*[0-9]*\) byte.*/\1 \2 \3 \4/')
 echo "PASSO 2: dedup gerarchica applicata, a lotti piccoli (due file per lotto) con ripassata"
 /hyperfsd run /mnt --period 1 --run-for 12 --idle-periods 2 --min-size 100 --window 4 \
   --archive apply --restore off --groups off --launch off --compact off --dict-train off --dedup off --seqdedup apply --seq-batch-refs 1300 > /tmp/d.log 2>&1
 sed 's/^/D| /' /tmp/d.log | grep -E "DEDUP GERARCHICA|dedup gerarchica|non riuscit" | cut -c1-300
 grep -q "non riuscit" /tmp/d.log && fail "operazione del demone non riuscita"
 grep -q "DEDUP GERARCHICA" /tmp/d.log || fail "il demone non ha applicato la dedup gerarchica"
+APP=$(grep "DEDUP GERARCHICA" /tmp/d.log | head -1 | sed 's/.*: \([0-9]*\) operazioni.*riferimenti \([0-9]*\) -> \([0-9]*\), ~\(-*[0-9]*\) byte.*/\2 \3 \1 \4/')
+echo "INFO simulazione (rif. prima, dopo, operazioni, byte): $SIM"; echo "INFO applicazione (rif. prima, dopo, operazioni, byte): $APP"
+[ "$SIM" = "$APP" ] || fail "simulazione e applicazione non coincidono"
 B=$(grep "DEDUP GERARCHICA" /tmp/d.log | sed 's/.* in \([0-9]*\) lotti.*/\1/'); echo "INFO lotti: $B"
 [ "$B" -ge 3 ] || fail "con 1300 riferimenti per lotto attesi almeno 3 lotti (ho $B)"
 N=$(seqs); echo "INFO sequenze create: $N"

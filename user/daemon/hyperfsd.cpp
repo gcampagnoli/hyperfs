@@ -599,16 +599,17 @@ private:
             so.log = [&](const std::string& m) { log("dedup gerarchica: %s", m.c_str()); };
             auto R = seq_run(ctl_, inos, so);
             seq_sig_ = sig;                          // SEQ_APPLY non cambia la generazione dei file: lo stato resta valido
-            if (!R.ops && !R.skipped_big) { log("dedup gerarchica: nessuna successione ripetuta che convenga (%zu file, %llu riferimenti, %llu sequenze note)", inos.size(), (unsigned long long)R.refs_before, (unsigned long long)R.known); return; }
+            if (!R.planned_ops && !R.skipped_big) { log("dedup gerarchica: nessuna successione ripetuta che convenga (%zu file, %llu riferimenti, %llu sequenze note)", inos.size(), (unsigned long long)R.refs_before, (unsigned long long)R.known); return; }
             if (!so.apply)
-                log("SIMULA dedup gerarchica: %zu file, riferimenti %llu -> %llu, %llu lotti (al massimo %llu riferimenti per lotto), %llu operazioni di cui %llu su sequenze esistenti (profondita' massima %u), metadati risparmiati ~%lld byte",
+                log("SIMULA dedup gerarchica: %zu file, riferimenti %llu -> %llu, %llu lotti (al massimo %llu riferimenti per lotto), %llu operazioni di cui %llu su sequenze esistenti (profondita' massima %u), metadati risparmiati ~%lld byte%s",
                     inos.size(), (unsigned long long)R.refs_before, (unsigned long long)R.refs_after, (unsigned long long)R.batches, (unsigned long long)R.peak_batch_refs,
-                    (unsigned long long)R.ops, (unsigned long long)R.reused_ops, R.deepest, (long long)R.net);
+                    (unsigned long long)R.ops, (unsigned long long)R.reused_ops, R.deepest, (long long)R.net,
+                    R.partial ? " (PARZIALE: lo stato simulato supera il tetto di memoria)" : "");
             else
-                log("DEDUP GERARCHICA: %llu file in %llu lotti e %llu passate (al massimo %llu riferimenti per lotto): %llu operazioni (%llu su sequenze esistenti), %llu nodi creati, riferimenti %llu -> %llu, ~%lld byte; file saltati %llu, file troppo grandi per il tetto %llu%s%s",
+                log("DEDUP GERARCHICA: %llu file in %llu lotti e %llu passate (al massimo %llu riferimenti per lotto): %llu operazioni (%llu su sequenze esistenti), %llu nodi creati, riferimenti %llu -> %llu, ~%lld byte; file saltati %llu, file troppo grandi per il tetto %llu, operazioni pianificate %llu%s%s",
                     (unsigned long long)R.files, (unsigned long long)R.batches, (unsigned long long)R.passes, (unsigned long long)R.peak_batch_refs, (unsigned long long)R.ops,
                     (unsigned long long)R.reused_ops, (unsigned long long)R.created, (unsigned long long)R.refs_before, (unsigned long long)R.refs_after, (long long)R.net,
-                    (unsigned long long)R.failed_files, (unsigned long long)R.skipped_big, R.last_error.empty() ? "" : ": ", R.last_error.c_str());
+                    (unsigned long long)R.failed_files, (unsigned long long)R.skipped_big, (unsigned long long)R.planned_ops, R.last_error.empty() ? "" : ": ", R.last_error.c_str());
         } catch (const std::exception& e) { log("dedup gerarchica non riuscita: %s", e.what()); }
     }
 

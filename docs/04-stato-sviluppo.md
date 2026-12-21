@@ -306,3 +306,27 @@ hyperfsd --dedup: chunk RAW per file incomprimibili con duplicati (docs/06, sezi
 - F27 quote utenti/gruppi: uso ricostruito al montaggio, limiti in item QUOTA (bit incompatibile), EDQUOT, soft con grazia, ioctl 28-30, hyperfs-ctl quota-*.
 - F28 scrubbing: ioctl SCRUB (rilettura dal disco di nodi, dati, chunk, dizionari, superblocchi), hyperfs-ctl scrub, demone --scrub; rileva, non ripara.
 - F29 metadati doppi (un solo disco): `--dup-meta` in mkfs/import; due copie di ogni nodo e della tabella snapshot, riparazione in lettura e con lo scrub. I dati si rilevano soltanto; il guasto del disco non è coperto.
+
+## Roadmap F28–F45 (docs/07-roadmap-F28-F45.md)
+
+La roadmap riusa i numeri F28 e F29 con un altro significato rispetto alle fasi qui sopra: le sue voci si citano come **R-F28**, ecc.
+
+| Voce | Stato nel repository |
+|---|---|
+| R-F28 doppio conteggio di Re-Pair in simulazione | **Fatto** (sotto) |
+| R-F29 RAM dell'intero demone | Da fare: il tetto attuale limita solo il planner per lotto e, da R-F28, lo stato simulato |
+| R-F30 scrubbing online | Coperto in parte dalla nostra F28: niente controllo di coerenza logica (riferimenti), ripresa non persistita |
+| R-F31 regressioni e benchmark | In parte: suite in VM, volume pieno, crash con riordino; mancano modello esterno, prova di 72 ore, misure PLAIN/PACKED |
+| R-F44 ridondanza | In parte, dalla nostra F29 (solo metadati, stesso disco) |
+| R-F32 – R-F43, R-F45 | Da verificare o fare |
+
+### R-F28
+In simulazione il file a cavallo fra due lotti veniva riletto invariato e contato due volte: con tre file uguali da 80 riferimenti e
+lotti da 160 il rapporto dava 18.446.744.073.709.551.540 riferimenti finali e 1.744 byte invece di 3 e 1.820. Nessun effetto sul
+volume. Ora `SeqSim` (`seqdedup.hpp`) tiene i file già pianificati e le sequenze nuove con identificativi temporanei (bit 63), e la
+simulazione fa le stesse passate dell'applicazione. Se lo stato simulato supera `--seq-mem-mb`, il risultato è dichiarato PARZIALE.
+In applicazione guadagno e riuso contano solo le operazioni riuscite; il registro riporta anche quelle pianificate.
+Prove: `hyperfd-unittest` (`test_seqrun_dryrun`, con un volume finto: il caso della roadmap, file unici, copie parziali, sequenze
+esistenti, file troppo grande, fallimento parziale, lotti da un file, stato oltre il tetto) e `run-vm-daemon-seq-test.sh`
+(simulazione e applicazione a lotti di 1300 riferimenti: 2826→538, 26 operazioni, 19.532 byte in entrambe).
+**Limite:** con un file per lotto la dedup fra file nuovi non nasce (vale anche in applicazione, ed è invariato).

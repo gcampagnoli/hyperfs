@@ -432,6 +432,129 @@ static void test_seqdedup_scale() {
     CHECK(mb * 1048576 / total < 160, "memoria per riferimento oltre la stima di 96 byte (%.0f)", mb * 1048576 / total);
 }
 
+// Volume finto per seq_run: liste di riferimenti e sequenze, con SEQ_APPLY che si comporta come il kernel.
+struct FakeVolume {
+    struct Seq { uint32_t len = 0; uint8_t depth = 1; std::vector<hfs_ref_info> kids; };
+    std::map<uint64_t, std::vector<hfs_ref_info>> files;
+    std::map<uint64_t, Seq> seqs;
+    uint64_t next_seq = 100;
+    std::set<uint64_t> busy;                                   // file che rifiutano SEQ_APPLY
+    mutable uint64_t applies = 0;
+    hfs_ioc_stat stats(uint64_t ino) const { hfs_ioc_stat s{}; s.ino = ino; s.gen = 7; return s; }
+    std::vector<hfs_ref_info> file_refs(uint64_t ino) const { return files.at(ino); }
+    std::vector<hfs_ref_info> seq_read(uint64_t id, hfs_ioc_seq_read* q = nullptr) const {
+        const Seq& s = seqs.at(id);
+        if (q) { q->len = s.len; q->depth = s.depth; }
+        return s.kids;
+    }
+    void flat(const hfs_ref_info& r, std::vector<uint64_t>& out) const {
+        if (r.kind == HFS_REF_CHUNK) { out.push_back(r.id); return; }
+        for (auto& k : seqs.at(r.id).kids) flat(k, out);
+    }
+    std::vector<uint64_t> content(uint64_t ino) const { std::vector<uint64_t> v; for (auto& r : files.at(ino)) flat(r, v); return v; }
+    uint32_t seq_apply(uint64_t ino, uint64_t, std::vector<hfs_seq_op>& ops, int* = nullptr) {
+        ++applies;
+        if (busy.count(ino)) throw std::runtime_error("file in uso");
+        auto& L = files.at(ino);
+        uint32_t done = 0;
+        for (auto& op : ops) {
+            std::vector<hfs_ref_info> run(L.begin() + op.start, L.begin() + op.start + op.count);
+            uint64_t id = op.seq_id;
+            if (!id) {
+                Seq s; s.kids = run; for (auto& r : run) { s.len += r.len; s.depth = std::max<uint8_t>(s.depth, uint8_t((r.kind == HFS_REF_SEQ ? r.depth : 0) + 1)); }
+                id = next_seq++; seqs[id] = s; op.out_id = (uint32_t)id;
+            } else {
+                std::vector<uint64_t> a, b; for (auto& r : run) flat(r, a); for (auto& r : seqs.at(id).kids) flat(r, b);
+                if (a != b) throw std::runtime_error("successione diversa");
+                op.out_id = (uint32_t)id;
+            }
+            hfs_ref_info r{}; r.id = id; r.kind = HFS_REF_SEQ; r.len = seqs[id].len; r.depth = seqs[id].depth;
+            L.erase(L.begin() + op.start + 1, L.begin() + op.start + op.count); L[op.start] = r; ++done;
+        }
+        return done;
+    }
+    uint64_t total_refs() const { uint64_t n = 0; for (auto& [i, f] : files) n += f.size(); return n; }
+};
+
+static FakeVolume copies(unsigned n, uint64_t len) {
+    FakeVolume v;
+    for (uint64_t ino = 1; ino <= n; ino++) for (uint64_t i = 1; i <= len; i++) v.files[ino].push_back(mkref(i));
+    return v;
+}
+
+// Simulazione e applicazione sullo stesso volume, a parita' di passate, devono dare gli stessi conti.
+static void sim_vs_apply(const FakeVolume& start, const std::vector<uint64_t>& inos, SeqRunOpts o, const char* what) {
+    FakeVolume a = start, b = start;
+    o.apply = false; auto S = seq_run(a, inos, o);
+    o.apply = true;  auto A = seq_run(b, inos, o);
+    CHECK(a.applies == 0 && a.files.size() == start.files.size() && a.total_refs() == start.total_refs() && a.seqs.size() == start.seqs.size(), "%s: la simulazione ha scritto", what);
+    for (auto& [ino, f] : start.files) CHECK(a.content(ino) == start.content(ino) && b.content(ino) == start.content(ino), "%s: contenuto del file %llu cambiato", what, (unsigned long long)ino);
+    CHECK(S.refs_after <= S.refs_before, "%s: riferimenti finali simulati fuori scala (%llu)", what, (unsigned long long)S.refs_after);
+    CHECK(S.refs_after == A.refs_after && A.refs_after == b.total_refs(), "%s: riferimenti finali: simulati %llu, applicati %llu, reali %llu", what,
+          (unsigned long long)S.refs_after, (unsigned long long)A.refs_after, (unsigned long long)b.total_refs());
+    CHECK(S.net == A.net, "%s: guadagno simulato %lld, applicato %lld", what, (long long)S.net, (long long)A.net);
+    CHECK(S.planned_nodes == A.planned_nodes && A.planned_nodes == b.seqs.size() - start.seqs.size(), "%s: nodi: simulati %llu, applicati %llu, creati %zu", what,
+          (unsigned long long)S.planned_nodes, (unsigned long long)A.planned_nodes, b.seqs.size() - start.seqs.size());
+    CHECK(S.ops == A.ops, "%s: operazioni: simulate %llu, applicate %llu", what, (unsigned long long)S.ops, (unsigned long long)A.ops);
+}
+
+static void test_seqrun_dryrun() {
+    const std::vector<uint64_t> three{1, 2, 3};
+    for (uint64_t batch : {240u, 160u}) {                      // il caso della roadmap: un lotto, poi due con un file a cavallo
+        FakeVolume v = copies(3, 80);
+        SeqRunOpts o; o.batch_refs = batch;
+        auto R = seq_run(v, three, o);
+        CHECK(R.batches >= (batch == 240 ? 1u : 2u) && R.refs_before == 240, "lotti %llu", (unsigned long long)R.batches);
+        CHECK(R.refs_after == 3 && R.planned_nodes == 1 && R.net == 1820, "lotto %llu: finali %llu, nodi %llu, netto %lld", (unsigned long long)batch,
+              (unsigned long long)R.refs_after, (unsigned long long)R.planned_nodes, (long long)R.net);
+        CHECK(v.applies == 0 && !R.partial, "la simulazione non scrive");
+        sim_vs_apply(copies(3, 80), three, o, batch == 240 ? "un lotto" : "due lotti");
+    }
+    SeqRunOpts o;
+    o.batch_refs = 80;  sim_vs_apply(copies(3, 80), three, o, "lotti da un file");
+    o.batch_refs = 160;
+    {   // file unici
+        FakeVolume v; uint64_t n = 1; for (uint64_t ino = 1; ino <= 4; ino++) for (int i = 0; i < 80; i++) v.files[ino].push_back(mkref(n++));
+        auto R = seq_run(v, {1, 2, 3, 4}, o);
+        CHECK(R.refs_after == 320 && R.net == 0 && R.planned_nodes == 0, "file unici: %llu %lld", (unsigned long long)R.refs_after, (long long)R.net);
+        sim_vs_apply(v, {1, 2, 3, 4}, o, "file unici");
+    }
+    {   // copie parziali, molti lotti
+        FakeVolume v; std::vector<uint64_t> inos;
+        for (uint64_t ino = 1; ino <= 12; ino++) {
+            inos.push_back(ino);
+            for (uint64_t i = 1; i <= 100; i++) v.files[ino].push_back(mkref(i <= 40 + ino * 5 ? i : 10000 * ino + i));
+        }
+        o.batch_refs = 250; sim_vs_apply(v, inos, o, "copie parziali");
+        o.batch_refs = 160;
+    }
+    {   // sequenza gia' presente
+        FakeVolume v = copies(2, 80); FakeVolume::Seq s; s.len = 80 * 4096; s.depth = 1; for (uint64_t i = 1; i <= 80; i++) s.kids.push_back(mkref(i));
+        v.seqs[5] = s; hfs_ref_info r{}; r.id = 5; r.kind = HFS_REF_SEQ; r.len = s.len; r.depth = 1; v.files[3] = {r};
+        sim_vs_apply(v, three, o, "sequenza esistente");
+    }
+    {   // un file oltre il tetto del lotto
+        FakeVolume v = copies(2, 80); for (uint64_t i = 1; i <= 400; i++) v.files[3].push_back(mkref(i));
+        auto R = seq_run(v, three, o);
+        CHECK(R.skipped_big >= 1 && R.refs_after <= R.refs_before, "file grande saltato e segnalato");
+        sim_vs_apply(v, three, o, "file troppo grande");
+    }
+    {   // fallimento parziale: il file 1 rifiuta, i conti riportano solo il riuscito
+        FakeVolume v = copies(3, 80); v.busy = {1};
+        o.apply = true; o.batch_refs = 240;
+        auto R = seq_run(v, three, o);
+        CHECK(R.failed_files >= 1 && R.refs_after == v.total_refs() && R.refs_after == 82, "falliti %llu, finali %llu", (unsigned long long)R.failed_files, (unsigned long long)R.refs_after);
+        CHECK(R.net == (240 - 82) * 12 - (64 + 80 * 12) && R.planned_ops > R.ops, "netto %lld, pianificate %llu, riuscite %llu", (long long)R.net,
+              (unsigned long long)R.planned_ops, (unsigned long long)R.ops);
+        o.apply = false;
+    }
+    {   // stato simulato oltre il tetto di memoria: risultato dichiarato parziale
+        FakeVolume v = copies(3, 80); SeqRunOpts p; p.batch_refs = 160; p.mem_bytes = 64;
+        auto R = seq_run(v, three, p);
+        CHECK(R.partial && R.refs_after <= R.refs_before, "atteso un risultato parziale");
+    }
+}
+
 static void test_numa_assign() {
     std::vector<Trained> t(5);
     uint64_t b[5] = {900, 100, 500, 400, 300};
@@ -444,7 +567,7 @@ static void test_numa_assign() {
     CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
 }
 int main() {
-    test_seqdedup(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqrun_dryrun(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();
