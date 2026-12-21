@@ -58,8 +58,12 @@ struct hfs_sb_info {
 	struct delayed_work commit_work;
 
 	/* foglia PACKED */
-	struct mutex zlock;			/* protegge lo spazio di lavoro zstd */
-	void *zws;
+	/* pool di spazi di lavoro zstd: decompressioni concorrenti, allocati man mano fino a zp_max */
+	spinlock_t zp_lock;
+	struct list_head zp_free;		/* struct hfs_zws liberi */
+	wait_queue_head_t zp_wq;
+	u32 zp_alloc, zp_max, zp_nfree;		/* esistenti (o in allocazione), tetto, liberi */
+	u64 zp_waits;				/* volte che una decompressione ha dovuto aspettare */
 	size_t zws_size;
 	struct hfs_oseg {			/* segmento aperto: esiste solo dentro una transazione */
 		bool open;

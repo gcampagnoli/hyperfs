@@ -273,3 +273,7 @@ Parametri del modulo `cache_kb`, `max_dict_bytes`, `numa_replicas`; flag del dem
 ## F12 - addestramento automatico dei dizionari
 
 Il demone addestra un dizionario per partizione sui file prossimi all'archiviazione (`--dict-train off|sim|apply`, `--dict-partitions`, `--dict-max`, `--dict-min-kb`, `--dict-retrain-mb`, `--dict-min-gain`), li verifica su campioni esclusi e li crea nel volume. Prova: `tools/vm/run-vm-daemon-train-test.sh`. Dettagli in `docs/06-foglia-packed.md`.
+
+## F13 - decompressione parallela
+
+Pool di spazi di lavoro zstd (`zstd_workers`) al posto del mutex unico `zlock`. Prova: `tools/vm/run-vm-zpool-test.sh`. Dettagli in `docs/06-foglia-packed.md`.

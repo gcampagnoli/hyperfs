@@ -143,6 +143,11 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.dcache_evict = sbi->st_dc_evict;
 	i.dcache_load = sbi->st_dc_load;
 	mutex_unlock(&sbi->dlock);
+	spin_lock(&sbi->zp_lock);
+	i.zws_alloc = sbi->zp_alloc;
+	i.zws_max = sbi->zp_max;
+	i.zws_waits = sbi->zp_waits;
+	spin_unlock(&sbi->zp_lock);
 	up_read(&sbi->tree_lock);
 	i.block_size = HFS_BLOCK_SIZE;
 	i.telemetry = READ_ONCE(sbi->tele_on);

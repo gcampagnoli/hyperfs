@@ -187,3 +187,12 @@ Con `--dict-train apply` (predefinito `sim`: calcola e registra senza creare nul
 I dizionari sono immutabili e il kernel li verifica come sempre; quelli inutili non si cancellano da soli (`hyperfs-dictstat` li segnala, `dict-del` li toglie).
 
 Prova (`tools/vm/run-vm-daemon-train-test.sh`, corpus sintetico, volume senza dizionari, `--idle-periods 2`): il demone crea 4 dizionari da 32 KiB (guadagno 7-13% sui file di verifica, esclusi dall'addestramento; `dictstat` misura 17-31% sui soli chunk che usano il dizionario), archivia 3056 file con quei dizionari: byte memorizzati 15,0 MB contro 17,2 MB senza dizionari (-12,7%), `dictstat` stima un risparmio netto di 1,9 MiB, contenuto identico, `fsck` pulito. Il corpus e' sintetico e i dizionari sono stati addestrati sul suo stesso contenuto: il guadagno su posta reale non e' misurato. Il kernel non e' cambiato rispetto a F11. Test unitari su partizioni e addestramento (dati casuali: nessun dizionario).
+
+
+## Pool di spazi di lavoro zstd (F13)
+
+Le letture PACKED girano con `tree_lock` condiviso, ma lo spazio di lavoro zstd era uno solo per volume dietro un mutex (`zlock`): tutte le decompressioni dello stesso volume si mettevano in fila. Ora c'e' un pool: gli spazi si allocano man mano, solo quando serve una decompressione in piu', fino al tetto `zstd_workers` (parametro del modulo, letto al primo uso, 0 = una per CPU online, massimo 64); chi non ne trova uno libero aspetta. Con `numa_replicas` > 0 si preferisce lo spazio allocato sul nodo della CPU che decomprime. `hyperfs-ctl info` mostra spazi allocati, tetto e attese.
+
+Prova (`tools/vm/run-vm-zpool-test.sh`, VM con 4 vCPU su 4 core del server di prova, 3056 file PACKED, 4 lettori su 4 CPU a freddo): con 1 spazio 510 ms e 17020 attese, con 4 spazi 290 ms e nessuna attesa (circa 1,8x; sul kernel di debug 1170 -> 880 ms). Una sola misura per configurazione, su dati sintetici e dischi in cache dell'host: indica la direzione, non e' un benchmark. Contenuto identico, `fsck` pulito, nessun avviso KASAN/lockdep; ripassano packed, stress, posix, daemon-pack, params.
+
+Restano serializzati: la cache dei dizionari (`dlock`, tenuto per poco sul percorso di successo, ma per tutta la lettura da disco quando il dizionario manca) e la scrittura/verifica sotto `tree_lock` esclusivo. Non provato oltre 4 CPU: il collo di bottiglia con molti thread potrebbe spostarsi altrove.

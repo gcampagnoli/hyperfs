@@ -308,23 +308,112 @@ static int dict_adjust(struct super_block *sb, u32 id, int delta)
 }
 
 /* ------------------------------------------------------------------ decodifica */
+/*
+ * Pool di spazi di lavoro zstd. Le letture PACKED girano con tree_lock in lettura (condiviso): un solo spazio di
+ * lavoro per volume le serializzerebbe tutte. Gli spazi si allocano man mano (solo quando serve una decompressione in
+ * piu') fino a zstd_workers; chi non ne trova uno libero aspetta. Con numa_replicas > 0 si preferisce uno spazio
+ * allocato sul nodo della CPU che decomprime.
+ */
+static unsigned int zstd_workers;
+module_param(zstd_workers, uint, 0444);
+MODULE_PARM_DESC(zstd_workers, "decompressioni zstd concorrenti per volume, lette al primo uso (0 = una per CPU, al massimo 64)");
+
+struct hfs_zws {
+	struct list_head l;
+	void *mem;
+	int node;
+};
+
+static struct hfs_zws *zws_get(struct hfs_sb_info *sbi)
+{
+	int node = READ_ONCE(numa_replicas) ? numa_node_id() : NUMA_NO_NODE;
+	bool waited = false;
+
+	for (;;) {
+		struct hfs_zws *w = NULL, *it;
+
+		spin_lock(&sbi->zp_lock);
+		if (!sbi->zp_max) {
+			u32 m = READ_ONCE(zstd_workers) ? READ_ONCE(zstd_workers) : num_online_cpus();
+
+			sbi->zp_max = clamp_t(u32, m, 1, 64);
+			sbi->zws_size = zstd_dctx_workspace_bound();
+		}
+		list_for_each_entry(it, &sbi->zp_free, l) {
+			if (!w)
+				w = it;				/* qualunque, in mancanza di meglio */
+			if (it->node == node) {
+				w = it;
+				break;
+			}
+		}
+		if (w) {
+			list_del(&w->l);
+			sbi->zp_nfree--;
+			if (waited)
+				sbi->zp_waits++;
+			spin_unlock(&sbi->zp_lock);
+			return w;
+		}
+		if (sbi->zp_alloc < sbi->zp_max) {
+			void *mem;
+
+			sbi->zp_alloc++;
+			spin_unlock(&sbi->zp_lock);
+			w = kzalloc(sizeof(*w), GFP_NOFS);
+			mem = kvmalloc_node(sbi->zws_size, GFP_NOFS, node);
+			if (w && mem) {
+				w->mem = mem;
+				w->node = node;
+				return w;
+			}
+			kfree(w);
+			kvfree(mem);
+			spin_lock(&sbi->zp_lock);
+			sbi->zp_alloc--;
+			if (!sbi->zp_alloc) {			/* nessuno ne ha uno: la memoria manca davvero */
+				spin_unlock(&sbi->zp_lock);
+				return NULL;
+			}
+		}
+		spin_unlock(&sbi->zp_lock);
+		waited = true;
+		wait_event(sbi->zp_wq, READ_ONCE(sbi->zp_nfree) || READ_ONCE(sbi->zp_alloc) < READ_ONCE(sbi->zp_max));
+	}
+}
+
+static void zws_put(struct hfs_sb_info *sbi, struct hfs_zws *w)
+{
+	spin_lock(&sbi->zp_lock);
+	list_add(&w->l, &sbi->zp_free);
+	sbi->zp_nfree++;
+	spin_unlock(&sbi->zp_lock);
+	wake_up(&sbi->zp_wq);
+}
+
+static void zws_free_all(struct hfs_sb_info *sbi)
+{
+	struct hfs_zws *w, *n;
+
+	list_for_each_entry_safe(w, n, &sbi->zp_free, l) {
+		list_del(&w->l);
+		kvfree(w->mem);
+		kfree(w);
+	}
+	sbi->zp_nfree = sbi->zp_alloc = 0;
+}
+
 static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void *src, u32 src_len,
 		    const struct hfs_ddict *dd)
 {
+	struct hfs_zws *w = zws_get(sbi);
 	zstd_dctx *ctx;
 	size_t r;
 	int ret = 0;
 
-	mutex_lock(&sbi->zlock);
-	if (!sbi->zws) {
-		sbi->zws_size = zstd_dctx_workspace_bound();
-		sbi->zws = kvmalloc(sbi->zws_size, GFP_NOFS);
-		if (!sbi->zws) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	ctx = zstd_init_dctx(sbi->zws, sbi->zws_size);
+	if (!w)
+		return -ENOMEM;
+	ctx = zstd_init_dctx(w->mem, sbi->zws_size);
 	if (!ctx) {
 		ret = -ENOMEM;
 		goto out;
@@ -336,7 +425,7 @@ static int zstd_dec(struct hfs_sb_info *sbi, void *dst, u32 dst_len, const void 
 	if (zstd_is_error(r) || r != dst_len)
 		ret = -EUCLEAN;
 out:
-	mutex_unlock(&sbi->zlock);
+	zws_put(sbi, w);
 	return ret;
 }
 
@@ -418,8 +507,7 @@ void hfs_packed_free(struct hfs_sb_info *sbi)
 {
 	kfree(sbi->oseg.buf);
 	sbi->oseg.buf = NULL;
-	kvfree(sbi->zws);
-	sbi->zws = NULL;
+	zws_free_all(sbi);
 	ddict_drop_all(sbi);
 }
 

@@ -82,6 +82,9 @@ struct hfs_ioc_info {
 	__u64 dcache_bytes;	/* cache dei dizionari: memoria usata */
 	__u64 dcache_evict;	/* dizionari espulsi per il tetto cache_kb */
 	__u64 dcache_load;	/* dizionari caricati dal disco */
+	__u32 zws_alloc;	/* spazi di lavoro zstd allocati */
+	__u32 zws_max;		/* tetto di decompressioni concorrenti */
+	__u64 zws_waits;	/* decompressioni che hanno dovuto aspettare uno spazio */
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */

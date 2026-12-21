@@ -148,7 +148,9 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
 	if (!sbi)
 		return -ENOMEM;
-	mutex_init(&sbi->zlock);
+	spin_lock_init(&sbi->zp_lock);
+	INIT_LIST_HEAD(&sbi->zp_free);
+	init_waitqueue_head(&sbi->zp_wq);
 	mutex_init(&sbi->dlock);
 	xa_init(&sbi->ddicts);
 	sbi->sb = sb;

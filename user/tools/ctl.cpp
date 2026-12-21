@@ -45,6 +45,7 @@ int main(int argc, char** argv) try {
         printf("dizionari: %u (%llu byte)\n", i.dicts, (unsigned long long)i.dict_bytes);
         printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
                (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
+        printf("decompressione: %u spazi di lavoro su %u, %llu attese\n", i.zws_alloc, i.zws_max, (unsigned long long)i.zws_waits);
     } else if (cmd == "telemetry") {
         c.telemetry(path(3) == "on");
     } else if (cmd == "events") {
