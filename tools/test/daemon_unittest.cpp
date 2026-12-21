@@ -10,6 +10,7 @@
 #include "launch.hpp"
 #include "policy.hpp"
 #include "resources.hpp"
+#include "dicttrain.hpp"
 
 using namespace hfs;
 static int failures = 0;
@@ -251,10 +252,46 @@ static void test_partition() {
     CHECK(res::genre_of("/usr/bin/prog", elf, 4) == "elf", "partition");
 }
 
+static void test_train() {
+    std::mt19937_64 rng(7);
+    std::map<std::string, std::vector<uint8_t>> files;
+    std::vector<res::PartItem> items;
+    const char* genre[] = {"eml", "html", "log"};
+    for (int g = 0; g < 3; g++) {
+        std::vector<std::string> lex;                                   // vocabolario proprio del genere
+        for (int w = 0; w < 400; w++) { std::string x; for (int k = 0; k < 6 + (int)(rng() % 6); k++) x += (char)('a' + rng() % 26); lex.push_back(x); }
+        for (int f = 0; f < 40; f++) {
+            std::string c;
+            while (c.size() < 12000) c += lex[rng() % lex.size()] + (rng() % 9 ? " " : "\n");
+            std::string name = std::string("/m/") + genre[g] + "/f" + std::to_string(f) + "." + genre[g];
+            files[name] = std::vector<uint8_t>(c.begin(), c.end());
+            items.push_back({name, c.size(), genre[g]});
+        }
+    }
+    TrainCfg tc; tc.partitions = 3; tc.cap = 8192; tc.min_part_bytes = 1000;
+    std::vector<std::string> notes; int ticks = 0;
+    auto got = train_partitions(items, tc, "t", [&](const std::string& p) { return files.at(p); }, [&] { ticks++; }, notes);
+    CHECK(got.size() == 3, "tre generi, tre dizionari (trovati %zu)", got.size());
+    for (auto& d : got) { CHECK(d.dict.size() <= 8192 && d.dict.size() > 16, "dimensione %zu", d.dict.size()); CHECK(d.gain >= 3.0, "guadagno %.1f", d.gain); }
+    CHECK(ticks > 0, "cortesia");
+    // contenuti casuali senza struttura comune: nessun dizionario utile
+    std::map<std::string, std::vector<uint8_t>> rnd; std::vector<res::PartItem> ri;
+    for (int f = 0; f < 30; f++) { std::vector<uint8_t> v(20000); for (auto& b : v) b = (uint8_t)rng(); rnd["/r/" + std::to_string(f)] = v; ri.push_back({"/r/" + std::to_string(f), v.size(), "-"}); }
+    notes.clear();
+    auto none = train_partitions(ri, tc, "r", [&](const std::string& p) { return rnd.at(p); }, [] {}, notes);
+    CHECK(none.empty(), "dati casuali: nessun dizionario (trovati %zu)", none.size());
+    // troppo pochi file
+    std::vector<res::PartItem> few(items.begin(), items.begin() + 3);
+    notes.clear();
+    CHECK(train_partitions(few, tc, "f", [&](const std::string& p) { return files.at(p); }, [] {}, notes).empty(), "pochi file");
+    CHECK(!notes.empty(), "motivo registrato");
+}
+
 int main() {
     test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
+    test_train();
     printf("UNITTEST_OK\n");
     return 0;
 }

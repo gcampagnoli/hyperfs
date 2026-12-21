@@ -269,3 +269,7 @@ Tutto PACKED tranne database, contenuti incomprimibili (intestazione + campionam
 ## F11 - parametri di risorsa
 
 Parametri del modulo `cache_kb`, `max_dict_bytes`, `numa_replicas`; flag del demone `--idle-hours`, `--max-mem`, `--numa`; `dict-train --partitions/--size`. Dettagli e limiti in `docs/06-foglia-packed.md` (sezione F11). Prova: `tools/vm/run-vm-params-test.sh`.
+
+## F12 - addestramento automatico dei dizionari
+
+Il demone addestra un dizionario per partizione sui file prossimi all'archiviazione (`--dict-train off|sim|apply`, `--dict-partitions`, `--dict-max`, `--dict-min-kb`, `--dict-retrain-mb`, `--dict-min-gain`), li verifica su campioni esclusi e li crea nel volume. Prova: `tools/vm/run-vm-daemon-train-test.sh`. Dettagli in `docs/06-foglia-packed.md`.

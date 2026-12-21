@@ -23,6 +23,7 @@
 #include "launch.hpp"
 #include "policy.hpp"
 #include "throttle.hpp"
+#include "dicttrain.hpp"
 #include "packer.hpp"
 #include "resources.hpp"
 
@@ -54,6 +55,11 @@ struct Config {
     double idle_hours = 0;          // > 0: ricava idle_periods dalla durata del periodo
     unsigned max_mem_mb = 0;        // 0 = nessun tetto alla memoria residente del demone
     std::string numa = "off";       // off | auto | <nodo>
+    Mode dict_train = Mode::Sim;    // addestramento automatico dei dizionari (apply: li crea nel volume)
+    unsigned dict_partitions = 4, dict_max = 16;
+    uint64_t dict_min_bytes = 1 << 20;        // candidati minimi per addestrare
+    uint64_t dict_retrain_bytes = 256ull << 20;  // dati archiviati dall'ultimo addestramento prima di ripeterlo
+    double dict_min_gain = 3.0;
 };
 
 static std::vector<uint8_t> head_of(const std::string& p) {
@@ -193,6 +199,7 @@ private:
     Config cfg_;
     Control ctl_;
     std::unique_ptr<DictSet> dicts_;
+    uint64_t since_train_ = UINT64_MAX;     // byte archiviati dall'ultimo addestramento (MAX = mai addestrato)
     size_t dicts_sig_ = 0;
     Throttle th_;
     std::unordered_map<uint64_t, Tracked> files_;
@@ -305,6 +312,7 @@ private:
             st = ctl_.stats(ino);
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
             auto r = ctl_.pack(ino, st.gen, plan.chunks, plan.data);
+            if (since_train_ != UINT64_MAX) since_train_ += plan.file_bytes;
             log("ARCHIVIATO %s [%s]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati", t.path.c_str(),
                 kind_name(t.st.kind), (unsigned long long)plan.file_bytes, plan.chunks.size(), r.new_chunks, r.dedup_chunks,
                 (unsigned long long)r.stored_bytes);
@@ -328,7 +336,46 @@ private:
         return false;
     }
 
+    // Addestra dizionari per partizione sui file che stanno per essere archiviati (prima che lo siano).
+    void maybe_train() {
+        if (cfg_.dict_train == Mode::Off) return;
+        try {
+            size_t have = dicts() ? dicts_->v.size() : 0;
+            size_t cap = res::max_dict_bytes(), limit = cfg_.dict_max;
+            long ckb = res::module_param("cache_kb").value_or(0);
+            if (ckb > 0) limit = std::min<size_t>(limit, std::max<size_t>(1, (size_t)ckb * 1024 / (cap + 32768)));   // tutti i dizionari devono stare nella cache
+            if (have >= limit) return;
+            if (have && since_train_ < cfg_.dict_retrain_bytes) return;
+            std::vector<res::PartItem> items; uint64_t tot = 0;
+            for (auto& [ino, t] : files_) {
+                auto& s = t.st;
+                bool kind_ok = s.kind == Kind::Mail || s.kind == Kind::Other || s.kind == Kind::Elf;
+                // prossimo ad essere archiviato: inattivo da idle_periods-1 periodi (questo e' il periodo che manca)
+                if (s.archived || t.no_pack || !kind_ok || s.cooldown > 1 || s.cur_hits || s.size < cfg_.pol.min_size || s.size > (16u << 20)) continue;
+                if (s.idle + 1 < cfg_.pol.idle_periods) continue;
+                auto h = head_of(t.path);
+                items.push_back({t.path, s.size, res::genre_of(t.path, h.data(), h.size())});
+                tot += s.size;
+            }
+            if (tot < cfg_.dict_min_bytes) return;
+            TrainCfg tc; tc.partitions = (unsigned)std::min<size_t>(cfg_.dict_partitions, limit - have); tc.cap = cap; tc.min_gain = cfg_.dict_min_gain;
+            if (cfg_.max_mem_mb) tc.budget = std::min<uint64_t>(tc.budget, ((uint64_t)cfg_.max_mem_mb << 20) / 4);
+            std::vector<std::string> notes;
+            auto got = train_partitions(items, tc, "auto-" + std::to_string((long long)time(nullptr)),
+                                        [&](const std::string& p) { return read_whole(p); }, [&] { th_.checkpoint(); }, notes);
+            for (auto& n : notes) log("dizionari: %s", n.c_str());
+            for (auto& d : got) {
+                if (cfg_.dict_train == Mode::Apply) {
+                    auto r = ctl_.dict_add(d.dict, d.label);
+                    log("ADDESTRATO dizionario %u '%s': %zu byte da %zu file, guadagno misurato %.1f%%%s", r.id, d.label.c_str(), d.dict.size(), d.files, d.gain, r.existed ? " (gia' presente)" : "");
+                } else log("SIMULA addestramento '%s': %zu byte da %zu file, guadagno misurato %.1f%%", d.label.c_str(), d.dict.size(), d.files, d.gain);
+            }
+            since_train_ = 0;
+        } catch (const std::exception& e) { log("addestramento dei dizionari non riuscito: %s", e.what()); since_train_ = 0; }
+    }
+
     void end_of_period() {
+        maybe_train();
         for (auto& [ino, t] : files_) {
             th_.checkpoint();       // cortesia: aspetta se le applicazioni stanno usando il volume
             if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply) sync_archived(ino, t);
@@ -492,6 +539,7 @@ static int usage() {
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
         "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB  --numa off|auto|NODO\n"
+        "  --dict-train off|sim|apply  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
 }
@@ -530,6 +578,12 @@ int main(int argc, char** argv) try {
         else if (o == "--restore-hits") c.pol.restore_hits = (unsigned)atoi(need().c_str());
         else if (o == "--window") c.pol.window = (unsigned)atoi(need().c_str());
         else if (o == "--min-size") c.pol.min_size = strtoull(need().c_str(), nullptr, 0);
+        else if (o == "--dict-train") c.dict_train = parse_mode(need());
+        else if (o == "--dict-partitions") c.dict_partitions = (unsigned)std::max(1, atoi(need().c_str()));
+        else if (o == "--dict-max") c.dict_max = (unsigned)atoi(need().c_str());
+        else if (o == "--dict-min-kb") c.dict_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
+        else if (o == "--dict-retrain-mb") c.dict_retrain_bytes = strtoull(need().c_str(), nullptr, 0) << 20;
+        else if (o == "--dict-min-gain") c.dict_min_gain = atof(need().c_str());
         else if (o == "--idle-hours") c.idle_hours = atof(need().c_str());
         else if (o == "--max-mem") c.max_mem_mb = (unsigned)atoi(need().c_str());
         else if (o == "--numa") c.numa = need();

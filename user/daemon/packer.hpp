@@ -85,6 +85,27 @@ inline std::vector<uint8_t> train_dict(const std::vector<std::vector<uint8_t>>& 
     return d;
 }
 
+// Guadagno percentuale (sui byte compressi, chunk FastCDC, livello 3) di un dizionario sui contenuti dati.
+inline double dict_gain_pct(const std::vector<uint8_t>& dict, const std::vector<std::vector<uint8_t>>& files, int level = 3) {
+    ZSTD_CDict* cd = ZSTD_createCDict(dict.data(), dict.size(), level);
+    ZSTD_CCtx* cc = ZSTD_createCCtx();
+    uint64_t plain = 0, with = 0;
+    std::vector<uint8_t> t;
+    for (auto& f : files)
+        for (auto c : cdc::split(f)) {
+            t.resize(ZSTD_compressBound(c.len));
+            size_t a = ZSTD_compress(t.data(), t.size(), f.data() + c.off, c.len, level);
+            size_t b = cd ? ZSTD_compress_usingCDict(cc, t.data(), t.size(), f.data() + c.off, c.len, cd) : a;
+            if (ZSTD_isError(a)) a = c.len;
+            if (ZSTD_isError(b)) b = a;
+            plain += std::min<size_t>(a, c.len);
+            with += std::min<size_t>(std::min(a, b), c.len);     // il pacchetto sceglie sempre il migliore dei due
+        }
+    ZSTD_freeCCtx(cc);
+    ZSTD_freeCDict(cd);
+    return plain ? 100.0 * (1.0 - (double)with / (double)plain) : 0.0;
+}
+
 inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, double min_gain = 0.05, const DictSet* ds = nullptr) {
     PackPlan p;
     p.file_bytes = content.size();

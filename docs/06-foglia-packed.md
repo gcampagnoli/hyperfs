@@ -172,3 +172,18 @@ Demone: `--idle-hours H` (inattivita' in ore, calcolata sulla durata del periodo
 Partizionamento: `hyperfs-ctl dict-train <etichetta> [--size B] [--partitions N] <file...>` divide i campioni in N gruppi (per genere di file: estensione o ELF; si fondono i piu' piccoli o si divide il piu' pesante) e addestra un dizionario per gruppo, ciascuno entro `min(--size, max_dict_bytes)`. E' un'euristica a basso costo: il partizionamento con ipergrafo (Mt-KaHyPar) non e' ancora collegato all'addestramento, e il demone non addestra ancora dizionari da solo.
 
 Prova (`tools/vm/run-vm-params-test.sh`, VM con 2 nodi NUMA emulati): dist e kernel di debug PASS, fsck pulito. Con tetto di 100 KiB e 4 dizionari la cache resta a 96 KiB, ma **si smaglia**: 4825 caricamenti e 4823 espulsioni nella lettura a freddo (ogni lettura rilegge un dizionario dal disco). Il tetto va quindi tenuto almeno a (dizionari in uso insieme) x (dimensione + 32 KiB). Con repliche=2 e letture da due CPU i caricamenti raddoppiano (4 -> 8) e la memoria pure; con repliche=1 restano 4. Non provato: il vantaggio di velocita' delle repliche (il server di prova ha un solo nodo e la VM emula i nodi su memoria uguale), ne' un tetto di memoria per i buffer dei chunk (transitori) e per lo spazio di lavoro zstd (uno solo per volume).
+
+
+## Addestramento automatico dei dizionari (F12)
+
+Con `--dict-train apply` (predefinito `sim`: calcola e registra senza creare nulla; `off` lo spegne) il demone addestra i dizionari da solo, **prima** di archiviare i file che stanno per diventare inattivi:
+
+1. Candidati: i file che al periodo in corso raggiungono l'inattivita' richiesta (tipi archiviabili, fra `--min-size` e 16 MiB). Servono almeno `--dict-min-kb` (predefinito 1024 KiB).
+2. Partizioni: i candidati si dividono in `--dict-partitions` gruppi (predefinito 4) con lo stesso partizionatore euristico di `dict-train --partitions`, entro lo spazio libero per i dizionari.
+3. Un dizionario per gruppo, di `max_dict_bytes` byte al massimo, addestrato su campioni a misura di chunk. Un file ogni cinque non si usa per addestrare ma per **verificare**: il dizionario si tiene solo se su quei file comprime almeno `--dict-min-gain` (predefinito 3%) meglio di zstd semplice. Gruppi con meno di 6 file o 128 KiB si saltano; il motivo e' nel log.
+4. Quanti dizionari: al massimo `--dict-max` (16) e comunque quanti ne stanno nella cache del kernel (`cache_kb` / (dimensione + 32 KiB)), cosi' non si ricade nel caso che ricarica un dizionario a ogni lettura. Si riaddestra solo dopo `--dict-retrain-mb` (256) MiB archiviati dall'ultimo giro e se c'e' ancora posto.
+5. Il lavoro di lettura ha un tetto di 64 MiB (un quarto di `--max-mem`, se dato) ed e' fatto con la stessa cortesia delle altre operazioni.
+
+I dizionari sono immutabili e il kernel li verifica come sempre; quelli inutili non si cancellano da soli (`hyperfs-dictstat` li segnala, `dict-del` li toglie).
+
+Prova (`tools/vm/run-vm-daemon-train-test.sh`, corpus sintetico, volume senza dizionari, `--idle-periods 2`): il demone crea 4 dizionari da 32 KiB (guadagno 7-13% sui file di verifica, esclusi dall'addestramento; `dictstat` misura 17-31% sui soli chunk che usano il dizionario), archivia 3056 file con quei dizionari: byte memorizzati 15,0 MB contro 17,2 MB senza dizionari (-12,7%), `dictstat` stima un risparmio netto di 1,9 MiB, contenuto identico, `fsck` pulito. Il corpus e' sintetico e i dizionari sono stati addestrati sul suo stesso contenuto: il guadagno su posta reale non e' misurato. Il kernel non e' cambiato rispetto a F11. Test unitari su partizioni e addestramento (dati casuali: nessun dizionario).
