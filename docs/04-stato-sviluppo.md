@@ -263,4 +263,5 @@ Vedi `docs/06-foglia-packed.md` (sezione F9). `SEG_LIST`/`CHUNK_MOVE` nel kernel
 
 ## F10: politica del demone (fatto)
 Tutto PACKED tranne database, contenuti incomprimibili (intestazione + campionamento) e file attivi (ripristinati ripetutamente); eseguibili compresi; compattamento a fine periodo (`--compact`). Vedi `docs/06-foglia-packed.md` (F10).
-- NON fatto: prova in VM di eseguibile archiviato + ridisposizione per lancio, taratura delle soglie su dati reali, ordinamento per localita' di lettura, misure di lettura a freddo su SSD/HDD.
+- Prova in VM di eseguibile archiviato + ridisposizione per lancio: fatta (21/12); i programmi lanciati spesso restano PLAIN (vedi docs/06).
+- NON fatto: taratura delle soglie su dati reali, ordinamento per localita' di lettura, misure di lettura a freddo su SSD/HDD.

@@ -413,6 +413,10 @@ private:
                 if (pit == paths_.end()) { get(ino); pit = paths_.find(ino); }
                 if (pit == paths_.end()) continue;
                 if (cfg_.launch == Mode::Sim) { log("SIMULA ridisponi %s secondo la traccia (%zu pagine)", pit->second.c_str(), order.size()); continue; }
+                {   // un file con un ordine di lancio ottimizzato non si archivia piu': la compressione ne perderebbe la disposizione fisica
+                    auto ft = files_.find(ino);
+                    if (ft != files_.end() && ft->second.st.kind != Kind::Hot) { ft->second.st.kind = Kind::Hot; log("%s usato per i lanci: non si archivia piu'", pit->second.c_str()); }
+                }
                 if (layout_matches(pit->second, order)) { log("%s e' gia' nell'ordine di lancio", pit->second.c_str()); continue; }
                 if (ctl_.stats(ino).open_count) { all_done = false; continue; }          // in uso: riprova piu' tardi
                 if (cfg_.launch == Mode::Apply && ctl_.stats(ino).leaf_type == HFS_LEAF_PACKED) {

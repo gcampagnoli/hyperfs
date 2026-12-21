@@ -141,8 +141,13 @@ Il tipo di file non decide piu' da solo: la fase PLAIN iniziale (inattivita' per
 - VM (dist; debug per daemon-pack): `hyperfsd` archivia 15 messaggi e l'eseguibile di 2,4 MB (1,12 MB memorizzati), lascia com'e' un file JPEG, un file casuale (rilevato dal campione, nessuna intestazione) e un `.ldb`; dopo aver cancellato 15 messaggi il demone compatta (`COMPATTATO: 32 chunk spostati`); tutti i contenuti identici e dopo il rimontaggio.
 
 ## Limiti
-- **Non provato in VM:** il percorso "programma lanciato spesso archiviato -> ripristinato -> ridisposto" (e' scritto, e' coperto solo dalla compilazione e dalle prove F5 senza archivio).
 - Un file incomprimibile identico a un altro (stessa copia) non viene deduplicato: il campione lo scarta prima. Si perde la dedup di allegati gia' compressi presenti in copie.
 - Le soglie (95 %, 2 ripristini, 25 % di spazio morto, 64 segmenti per periodo) sono valori ragionevoli non tarati su dati reali.
 - L'esclusione per estensione puo' sbagliare nome (`.db` che non e' un database); l'errore costa solo un file non archiviato.
 - L'ordinamento per localita' di lettura dei chunk non e' implementato.
+
+## Aree di lancio e file PACKED (prova in VM, 21/12/2026)
+`run-vm-daemon-launch-test.sh`: `prog` (ELF di 2,4 MB) e `data` (1,6 MB, 400 pagine lette in ordine sparso) archiviati in PACKED, poi `hyperfsd --archive apply --restore apply --launch apply` con il programma lanciato 5 volte. Esito (dist e debug): il demone riconosce il lancio ripetuto, **riporta PLAIN** i due file (`RIPRISTINATO ... programma lanciato spesso`), li **ridispone** (587 e 178 pagine in ordine di lancio, contenuto verificato dal kernel, ordine fisico verificato con FIBMAP), i contenuti restano identici a freddo, `fsck` pulito.
+
+**Difetto trovato dalla prova:** senza altro, dopo qualche periodo di inattivita' il demone **riarchiviava** il programma e la disposizione fisica andava persa (in un file PACKED l'ordine dei chunk segue il file, non i lanci). Correzione di politica: un file per cui il demone ha applicato un ordine di lancio diventa `Kind::Hot` e non si archivia piu'. Conseguenza dichiarata: **i programmi lanciati spesso (>= `--min-launches`) restano non compressi**; quelli lanciati poco si comprimono. Un ordine dei chunk per lancio dentro i segmenti consentirebbe di comprimerli comunque: non implementato.
+Nella prima esecuzione la ridisposizione di `prog` e' fallita una volta con EBUSY (programma in esecuzione in quel momento) e si e' risolta al giro successivo; la seconda esecuzione e' riuscita al primo tentativo: la ritentativa funziona ma il caso non e' garantito a ogni giro.
