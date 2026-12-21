@@ -420,3 +420,33 @@ partizionamento ha due livelli:
 dizionario con origine sul nodo 1 crea una copia in più letto da CPU 0 (L0+1 caricamenti) e dopo CPU 1 ogni dizionario ha 2 copie;
 con repliche=1 una sola copia; contenuto identico, fsck pulito. Unitario: `test_numa_assign`.
 **Non verificato:** guadagno di banda/latenza su NUMA fisico (la VM emula i nodi), il piazzamento effettivo delle pagine (non c'è un contatore).
+
+## F25 — Prenotazione dinamica dello spazio dei metadati
+
+**Il difetto (trovato misurando).** F15 prenotava un blocco di dati per pagina sporca, ma i metadati che il writeback produce (copia
+dei nodi del B-tree, divisioni) pescavano da una riserva fissa di 128 blocchi. Nuova prova `run-vm-metafull-test.sh` (volume da
+16 MiB riempito di file piccoli): le ultime 94 pagine sporche restavano prenotate **dopo `sync`** (dati accettati dalla `write()` e
+mai scritti: il writeback trovava 23 blocchi liberi, sotto il minimo 24) e **tutte le 50 `rm` a volume pieno fallivano con ENOSPC**,
+anche senza snapshot.
+
+**La correzione.** La riserva dei metadati non è più una costante ma una funzione dello stato (`hfs_meta_resv`):
+
+    riserva(r) = min(r * livelli, nodi_albero) + 6,4% * r + 2 * livelli        con r = pagine sporche prenotate
+
+- `r * livelli`: ogni pagina può toccare al massimo un percorso di nodi da copiare; mai più dei nodi che l'albero ha (`nodi_albero`).
+- `6,4% * r`: nodi nuovi per le divisioni (un nodo ogni ~16 item inseriti in nodi pieni a metà).
+- `2 * livelli`: il percorso dell'operazione in corso.
+`nodi_albero` e `livelli` si ricavano alla scansione del montaggio e si tengono aggiornati in `new_node`/`free_node`, alla crescita e
+al collasso della radice. La riserva entra in `hfs_resv_folio` (una `write()` che non ci sta riceve ENOSPC subito) e in
+`hfs_avail_blocks` (quindi `statfs`, `pack`, ricompressione, spostamento, ...). Il minimo per le operazioni che liberano spazio
+(unlink, truncate, rmdir, rimozione xattr) segue l'altezza: `max(24, 4 * livelli + 8)`. `hyperfs-ctl info` mostra nodi, livelli,
+riserva corrente e massimo. Nessun cambio di formato su disco.
+
+**Misure** (volume 16 MiB, solo file piccoli): prima 3630 file creati, 50/50 `rm` fallite, 94 prenotazioni orfane; dopo 3166 file
+creati (il 13 % in meno: a volume così piccolo la riserva massima, 504 blocchi, è il 12 % del volume), 0 `rm` fallite, 0
+prenotazioni dopo `sync`, rimozione delle prime 5000 voci e di 10000 directory a volume pieno riuscite, fsck pulito.
+Con uno snapshot che trattiene i blocchi le `rm` riescono ugualmente.
+**Limiti.** Il costo è una stima per eccesso (il caso peggiore: ogni pagina tocca un percorso diverso): su volumi piccoli o quasi
+pieni toglie spazio utilizzabile, su volumi grandi pesa solo quando i blocchi liberi sono comparabili alle pagine sporche. Un
+fattore misurato (nodi effettivamente copiati per pagina scritta) potrebbe stringerla senza perdere la garanzia solo se la
+garanzia fosse statistica: per ora si preferisce il limite sicuro.

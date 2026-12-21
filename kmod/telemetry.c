@@ -133,6 +133,10 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.used_blocks = sbi->total_blocks - sbi->free_blocks - sbi->pending_count;
 	i.seqs = sbi->st_seqs;
 	i.seq_refs = sbi->st_seq_refs;
+	i.tree_nodes = sbi->tree_nodes;
+	i.tree_height = sbi->tree_height;
+	i.meta_resv = hfs_meta_resv(sbi, atomic64_read(&sbi->resv_blocks));
+	i.meta_resv_peak = sbi->st_meta_peak;
 	i.chunks = sbi->st_chunks;
 	i.chunk_refs = sbi->st_chunk_refs;
 	i.chunk_raw_bytes = sbi->st_chunk_raw;

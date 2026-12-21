@@ -326,6 +326,7 @@ static struct buffer_head *new_node(struct super_block *sb, u8 level)
 	bh = sb_getblk(sb, b);
 	if (!bh)
 		return ERR_PTR(-ENOMEM);
+	sbi->tree_nodes++;
 	lock_buffer(bh);
 	memset(bh->b_data, 0, HFS_BLOCK_SIZE);
 	h = NH(bh);
@@ -340,6 +341,8 @@ static struct buffer_head *new_node(struct super_block *sb, u8 level)
 
 static void free_node(struct super_block *sb, struct buffer_head *bh)
 {
+	if (HFS_SB(sb)->tree_nodes)
+		HFS_SB(sb)->tree_nodes--;
 	clear_buffer_dirty(bh);		/* mai scrivere un nodo ormai libero */
 	hfs_free_block(sb, bh->b_blocknr);
 }
@@ -511,6 +514,7 @@ static int make_root(struct hfs_cursor *c)
 	node_insert_ptr(r, 0, &k, c->bh[top]->b_blocknr, sbi->cur_gen);
 	hfs_seal(r);
 	sbi->root_blocknr = r->b_blocknr;
+	sbi->tree_height = c->nlevels + 1;
 	c->bh[top + 1] = r;
 	c->idx[top + 1] = 0;
 	c->nlevels++;
@@ -689,6 +693,8 @@ static void collapse_root(struct super_block *sb)
 		free_node(sb, r);
 		brelse(r);
 		sbi->root_blocknr = child;
+		if (sbi->tree_height > 1)
+			sbi->tree_height--;
 	}
 }
 

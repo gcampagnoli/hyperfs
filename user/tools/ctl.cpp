@@ -63,6 +63,7 @@ int main(int argc, char** argv) try {
         printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
                (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
         printf("decompressione: %u spazi di lavoro su %u, %llu attese\n", i.zws_alloc, i.zws_max, (unsigned long long)i.zws_waits);
+        printf("B-tree: %llu nodi, %u livelli; riserva dinamica dei metadati: %llu blocchi (massimo %llu)\n", (unsigned long long)i.tree_nodes, i.tree_height, (unsigned long long)i.meta_resv, (unsigned long long)i.meta_resv_peak);
         printf("prenotati per pagine sporche: %llu blocchi; scritture rifiutate per spazio: %llu\n", (unsigned long long)i.resv_blocks, (unsigned long long)i.resv_fail);
         printf("chunk decompressi: %llu decompressioni; cache %llu byte, %llu successi, %llu mancati, %llu espulsi\n", (unsigned long long)i.decomp,
                (unsigned long long)i.cc_bytes, (unsigned long long)i.cc_hits, (unsigned long long)i.cc_miss, (unsigned long long)i.cc_evict);

@@ -301,3 +301,4 @@ hyperfsd --dedup: chunk RAW per file incomprimibili con duplicati (docs/06, sezi
 - F21 dedup gerarchica ricorsiva: sequenze condivise annidate (SEQ_ITEM), FILE_REFS/SEQ_APPLY, planner Re-Pair nel demone (vedi 06).
 - F22 Re-Pair incrementale: lotti con tetto di memoria (--seq-mem-mb), min-hash, passate ripetute, nessun lavoro se invariato; F23 riuso sequenze esistenti (SEQ_READ).
 - F24 NUMA gerarchico: nodo d'origine per dizionario (campo home, suggerimento), demone --numa-dicts, prima copia sul nodo d'origine.
+- F25 prenotazione dinamica dei metadati: riserva in funzione di pagine sporche, altezza e nodi dell'albero; corregge writeback bloccato e rm falliti a volume pieno (run-vm-metafull-test.sh).

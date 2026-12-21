@@ -246,7 +246,8 @@ void hfs_abort(struct super_block *sb, const char *why, int err)
 /* ------------------------------------------------------------------ montaggio rw */
 struct scan_ctx {
 	struct super_block *sb;
-	u64 used;
+	u64 used, nodes;
+	u32 height;
 };
 
 static int mark(struct scan_ctx *x, u64 b, u64 n)
@@ -298,6 +299,9 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 	if (IS_ERR(bh))
 		return PTR_ERR(bh);
 	h = (struct hfs_node_header *)bh->b_data;
+	x->nodes++;
+	if (!depth)
+		x->height = h->level + 1;
 	n = le32_to_cpu(h->nritems);
 	if (h->level) {
 		struct hfs_node_ptr *p = (struct hfs_node_ptr *)(bh->b_data + sizeof(*h));
@@ -383,6 +387,8 @@ int hfs_prepare_rw(struct super_block *sb)
 		goto fail;
 	}
 	sbi->free_blocks = sbi->total_blocks - x.used;
+	sbi->tree_nodes = x.nodes;
+	sbi->tree_height = x.height;
 	ret = hfs_snap_prepare(sb);
 	if (ret)
 		goto fail;
@@ -448,7 +454,9 @@ static int begin(struct super_block *sb, int mode)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	bool raw = mode != BEGIN_NORMAL;		/* liberare e scrivere pagine prenotate possono usare i blocchi riservati */
-	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? HFS_MIN_FREE_BLOCKS : HFS_RESERVE_BLOCKS;
+	/* liberare richiede il percorso COW + divisioni: dipende dall'altezza dell'albero (24 e' il minimo storico) */
+	u64 minf = max_t(u64, HFS_MIN_FREE_BLOCKS, 4 * (u64)READ_ONCE(sbi->tree_height) + 8);
+	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? minf : HFS_RESERVE_BLOCKS;
 	u64 avail;
 
 	down_write(&sbi->tree_lock);
@@ -462,7 +470,7 @@ static int begin(struct super_block *sb, int mode)
 		avail = raw ? sbi->free_blocks : hfs_avail_blocks(sbi);
 	}
 	if (mode == BEGIN_WRITEBACK)
-		min_free = HFS_MIN_FREE_BLOCKS;
+		min_free = minf;
 	if (sbi->aborted || avail < min_free) {
 		bool ab = sbi->aborted;
 
@@ -508,16 +516,24 @@ int hfs_resv_folio(struct folio *folio, bool force)
 	if (folio_test_checked(folio))
 		return 0;
 	r = atomic64_inc_return(&sbi->resv_blocks);
-	if (!force && (u64)READ_ONCE(sbi->free_blocks) < (u64)r + HFS_RESERVE_BLOCKS) {
+	if (!force && (u64)READ_ONCE(sbi->free_blocks) < (u64)r + hfs_meta_resv(sbi, r) + HFS_RESERVE_BLOCKS) {
 		/* i blocchi liberati nella transazione corrente tornano disponibili con un commit: si prova una volta */
+		u64 rr;
+
 		if (READ_ONCE(sbi->pending_count) && !hfs_commit(sb) &&
-		    (u64)READ_ONCE(sbi->free_blocks) >= (u64)atomic64_read(&sbi->resv_blocks) + HFS_RESERVE_BLOCKS)
+		    (rr = atomic64_read(&sbi->resv_blocks), (u64)READ_ONCE(sbi->free_blocks) >= rr + hfs_meta_resv(sbi, rr) + HFS_RESERVE_BLOCKS))
 			goto ok;
 		atomic64_dec(&sbi->resv_blocks);
 		sbi->st_resv_fail++;
 		return -ENOSPC;
 	}
 ok:
+	{
+		u64 m = hfs_meta_resv(sbi, r);
+
+		if (m > READ_ONCE(sbi->st_meta_peak))
+			WRITE_ONCE(sbi->st_meta_peak, m);
+	}
 	folio_set_checked(folio);
 	return 0;
 }

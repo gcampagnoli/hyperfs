@@ -93,6 +93,8 @@ struct hfs_ioc_info {
 	__u32 discard_on;	/* discard dei blocchi liberati attivo */
 	__u64 discard_runs, discard_blocks, discard_fail, trim_blocks;	/* discard emessi a ogni commit (runs, blocchi, errori) e blocchi da FITRIM */
 	__u64 seqs, seq_refs;	/* nodi di sequenza condivisi e loro riferimenti (dedup gerarchica) */
+	__u64 tree_nodes, meta_resv, meta_resv_peak;	/* nodi del B-tree vivo, blocchi di metadati prenotati ora (dinamica) e al massimo */
+	__u32 tree_height, pad_meta;	/* livelli del B-tree */
 	__u64 rd_chunks, rd_seeks, rd_seek_blocks;	/* letture di chunk dal disco, di cui salti (non di seguito all'ultima) e distanza totale in blocchi */
 };
 

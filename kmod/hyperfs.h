@@ -82,6 +82,9 @@ struct hfs_sb_info {
 	u32 st_dicts;
 	u64 st_dict_bytes;
 	atomic64_t resv_blocks;			/* blocchi prenotati per pagine sporche non ancora scritte */
+	u64 tree_nodes;				/* nodi del B-tree vivo (stima per la riserva dei metadati; modificato con tree_lock) */
+	u32 tree_height;			/* livelli del B-tree vivo */
+	u64 st_meta_peak;			/* massimo della riserva dinamica dei metadati */
 	u64 st_resv_fail;			/* prenotazioni rifiutate (ENOSPC al write) */
 	u32 media;				/* HFS_MEDIA_HDD / HFS_MEDIA_SSD (deciso al montaggio) */
 	bool discard_on;			/* discard dei blocchi liberati a ogni commit */
@@ -176,11 +179,25 @@ int hfs_prepare_rw(struct super_block *sb);
 int hfs_commit(struct super_block *sb);
 void hfs_abort(struct super_block *sb, const char *why, int err);
 /* Blocchi liberi non prenotati dalle pagine sporche. */
+/*
+ * Riserva dinamica dei metadati. Ogni pagina sporca prenotata (r) costera' al writeback, oltre al suo blocco, nodi del
+ * B-tree: la copia (COW) dei nodi esistenti che tocca, al piu' h per pagina e mai piu' dei nodi dell'albero, piu' i
+ * nodi nuovi delle divisioni (qui 6,4% dei blocchi prenotati: un nodo ogni ~16 item inseriti in un nodo pieno a meta')
+ * e il percorso dell'operazione in corso. Cresce con le pagine sporche e con l'altezza dell'albero, non e' piu' una costante.
+ */
+static inline u64 hfs_meta_resv(struct hfs_sb_info *sbi, u64 r)
+{
+	u64 h = READ_ONCE(sbi->tree_height) ?: 4, nodes = READ_ONCE(sbi->tree_nodes);
+
+	return min(r * h, nodes) + r * 64 / 1000 + 2 * h;
+}
+/* Blocchi liberi non prenotati dalle pagine sporche ne' dai loro metadati. */
 static inline u64 hfs_avail_blocks(struct hfs_sb_info *sbi)
 {
 	u64 f = sbi->free_blocks, r = atomic64_read(&sbi->resv_blocks);
+	u64 need = r + hfs_meta_resv(sbi, r);
 
-	return f > r ? f - r : 0;
+	return f > need ? f - need : 0;
 }
 int hfs_begin_free(struct super_block *sb);		/* come hfs_begin, ma per operazioni che liberano spazio */
 int hfs_begin_meta(struct super_block *sb);		/* aggiorna un inode esistente anche a volume quasi pieno */
