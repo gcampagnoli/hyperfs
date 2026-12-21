@@ -479,13 +479,16 @@ static int do_snap_delete(struct super_block *sb, void __user *arg)
 	sbi->snap_table = newb;
 	sbi->snap_table_m = newm;
 	sbi->txn_dirty = true;
+	/* il superblocco che toglie lo snapshot deve gia' contare i soli blocchi che restano: un crash subito dopo non
+	 * deve trovare used_blocks piu' alto di quanto gli alberi referenziano */
+	sbi->commit_used = bitmap_weight(new_used, sbi->total_blocks);
 	ret = hfs_commit_locked(sb);		/* da qui lo snapshot non esiste piu' su disco */
+	sbi->commit_used = 0;
 	if (ret)
 		goto out;
 	/* i blocchi raggiungibili solo da quello snapshot tornano liberi */
 	bitmap_copy(sbi->used_map, new_used, sbi->total_blocks);
 	sbi->free_blocks = sbi->total_blocks - bitmap_weight(sbi->used_map, sbi->total_blocks);
-	sbi->txn_dirty = true;			/* used_blocks del superblocco appena scritto e' ancora quello con i blocchi dello snapshot: si riscrive al prossimo commit */
 	kvfree(sbi->snap_map);
 	sbi->snap_map = new_snap;
 	new_snap = NULL;

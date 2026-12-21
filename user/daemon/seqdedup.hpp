@@ -233,7 +233,7 @@ inline SeqPlan seq_plan(const std::vector<std::vector<hfs_ref_info>>& files, con
     }
     P.final_lists.resize(F.size());
     for (size_t f = 0; f < F.size(); f++) {
-        for (int32_t c = 0; c >= 0; c = F[f][c].nxt) P.final_lists[f].push_back(F[f][c].sym);
+        for (int32_t c = F[f].empty() ? -1 : 0; c >= 0; c = F[f][c].nxt) P.final_lists[f].push_back(F[f][c].sym);
         P.refs_after += P.final_lists[f].size();
     }
     return P;
@@ -516,7 +516,15 @@ inline SeqRunResult seq_run(Ctl& c, const std::vector<uint64_t>& inos, const Seq
             }
             if (o.pause) o.pause();
             std::vector<uint64_t> bi, bg; std::vector<std::vector<hfs_ref_info>> lists;
-            for (size_t i = at; i < end; i++) { bi.push_back(cand[i]->ino); bg.push_back(cand[i]->gen); lists.push_back(range(cand[i]->ino, 0, cand[i]->n)); }
+            for (size_t i = at; i < end; i++) {
+                bi.push_back(cand[i]->ino); bg.push_back(cand[i]->gen);
+                std::vector<hfs_ref_info> l;
+                try { l = range(cand[i]->ino, 0, cand[i]->n); } catch (const std::exception&) {}
+                if (l.size() != cand[i]->n) {           // troncato, riscritto o cancellato dopo la scansione: resta fuori dal lotto
+                    l.clear(); defer(*cand[i], "cambiato dopo la scansione: riprende alla prossima passata");
+                }
+                lists.push_back(std::move(l));
+            }
             auto P = plan(lists, sum);
             run(bi, bg, P, nullptr, 0);
             std::set<uint32_t> touched; for (auto& op : P.ops) touched.insert(op.file);

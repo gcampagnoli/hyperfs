@@ -318,6 +318,7 @@ La roadmap riusa i numeri F28 e F29 con un altro significato rispetto alle fasi 
 | R-F30 scrubbing online | Coperto in parte dalla nostra F28: niente controllo di coerenza logica (riferimenti), ripresa non persistita |
 | R-F31 regressioni e benchmark | In parte: suite in VM, volume pieno, crash con riordino; mancano modello esterno, prova di 72 ore, misure PLAIN/PACKED |
 | R-F44 ridondanza | In parte, dalla nostra F29 (solo metadati, stesso disco) |
+| R-F31 Regressioni e misure iniziali | **Suite e misure fatte** (sotto); prova di 72 ore avviata, esito da raccogliere |
 | R-F32a, R-F32 – R-F43, R-F45 – R-F52 | Da verificare o fare (la roadmap consiglia il prototipo R-F46 dopo la base di R-F31) |
 
 ### R-F28
@@ -387,3 +388,57 @@ passate; l'elenco dei candidati all'addestramento dei dizionari è limitato.
 **Limiti.** Con pochi file grandi e tetto basso la copertura scende (rinvii). La ripetizione di una parte fra finestre diverse si
 coglie solo tramite le sequenze già create. In simulazione un file oltre soglia deve stare intero nel tetto, altrimenti è rinviato.
 `hyperfsd analyze` (strumento offline) non ha tetto. Il modulo è invariato.
+
+### R-F31: stress con modello esterno e misure di base
+
+**Strumenti.** `hfs-torture` (`tools/test/torture.cpp`) è un carico deterministico (seme) che tiene un modello di ciò che le
+chiamate hanno davvero accettato: creazione, riscrittura, append, scrittura in mezzo, mmap, truncate, unlink, rename, fsync,
+pack/unpack/compact, snapshot, quota, riempimento al livello scelto. Ogni chiamata fallita è controllata subito: non deve aver
+cambiato nulla. `torture_replay.py` costruisce i crash con riordino delle scritture e per ognuno fa fsck, export e confronto:
+ciò che non è stato toccato dopo l'ultimo `syncfs` dev'essere identico, snapshot compresi. Alcune immagini di crash si montano
+poi nel kernel, si confrontano, si scrivono e si ricontrollano. Ogni corsa salva `meta.txt` (commit, kernel, modulo, seme).
+
+```bash
+FILL=95 SEED=2 tools/vm/run-vm-torture-test.sh crash <cartella>
+tools/vm/run-vm-torture-test.sh durata <cartella>          # 72 ore
+tools/vm/run-vm-baseline-test.sh <cartella> <corpus>
+```
+
+**Difetti trovati e corretti.**
+1. A volume quasi pieno `truncate()` e `open(O_TRUNC)` potevano rispondere `ENOSPC` **dopo** aver già troncato il file
+   (`hfs_setattr`): il chiamante crede fallita un'operazione che ha perso il contenuto. Riprodotto a 95, 99 e 100%.
+2. Un crash subito dopo l'eliminazione di uno snapshot lasciava `used_blocks` nel superblocco più alto del vero fino al commit
+   successivo (fsck: 935 blocchi referenziati contro 1456). Nessun dato perso: il montaggio rw ricalcola la mappa.
+3. Con snapshot e volume quasi pieno `fsync`/`msync` potevano rispondere `ENOSPC` su pagine già accettate: `truncate`,
+   `unlink` e gli aggiornamenti di inode consumavano i blocchi prenotati (23 liberi contro un minimo di 24). Ora li lasciano,
+   e la scrittura differita chiede solo lo spazio del suo percorso nell'albero.
+4. Demone: segmentation fault nella dedup gerarchica se un file veniva troncato fra la scansione e il caricamento del lotto
+   (lista vuota in `seq_plan`). Regressione della lettura a pagine di R-F29; coperta da `test_seq_emptied`.
+
+**DIFETTO APERTO.** Con snapshot, volume al 97% e demone attivo, una volta il modulo ha abortito (`ABORT (eliminazione
+inode, errore -28)`, volume in sola lettura; su disco resta l'ultimo commit valido). Cancellare un file in quelle condizioni
+copia molti blocchi senza liberarne, in una sola transazione, con un minimo d'ingresso fisso. Comando che l'ha prodotto, non
+deterministico (una prova dedicata con migliaia di file non lo riproduce):
+`SEED=11 FILL=97 DAEMON=1 SECONDS_RUN=240 EVERY=15 tools/vm/run-vm-torture-test.sh durata <cartella>`.
+Serve una cancellazione a passi (elenco degli inode orfani) o una stima del costo prima di iniziare.
+
+**Un caso non spiegato:** alla prima prova di durata il demone è terminato senza messaggio di chiusura, prima che lo script
+registrasse il codice di uscita; forse è il difetto 4, non è dimostrato.
+
+****Crash, 25 epoche e 1500 operazioni per riga** e 1500 operazioni per riga** (tutte: 0 punti incoerenti, recupero nel kernel e fsck riusciti):
+0% · 95% · 99% · 100% · demone in parallelo a 0% e 95% (semi 1–6; 63–66 punti di crash ciascuna).
+
+**Misure di base** (VM 4 CPU e 1 GiB, volume su disco rotante dell'host senza cache, mediana di 3 letture a freddo;
+3.376 file piccoli per 98 MB, un file da 256 MiB comprimibile senza duplicati, 16 MiB per il casuale):
+
+| Prova | PLAIN | PACKED |
+|---|---:|---:|
+| Spazio usato | 375 MiB | 243 MiB |
+| File piccoli, sequenza di lettura | 19,9 MB/s | 7,4 MB/s |
+| File grande, lettura sequenziale | 45,8 MB/s | 13,1 MB/s |
+| Casuale 4 KiB (16 MiB) | 2,3 MB/s | 2,0 MB/s |
+| CPU per leggere il file grande | 2,5 s | 5,0 s |
+
+Scrittura iniziale PLAIN: 394 MB sul disco in 10,3 s (37 MB/s logici). Archiviazione di tutto: 37 s, 24 s di CPU.
+**La lettura PACKED è 3 volte più lenta di PLAIN pur leggendo meno dal disco**: è il punto di partenza di R-F46.
+Limiti: disco virtuale su HDD, una sola macchina, tempi presi nel guest; il casuale PLAIN varia molto (1,9–3,4 MB/s).

@@ -479,10 +479,25 @@ static int do_commit(struct super_block *sb);
  */
 enum { BEGIN_NORMAL, BEGIN_FREEING, BEGIN_WRITEBACK, BEGIN_META };
 
+/*
+ * Blocchi su cui una transazione puo' contare. Le operazioni normali lasciano le prenotazioni e la riserva dei metadati;
+ * liberare spazio e aggiornare inode possono usare la riserva, ma NON i blocchi prenotati dalle pagine sporche (con uno
+ * snapshot quelle operazioni non liberano niente, e li consumerebbero). La scrittura di una pagina prenotata usa tutto.
+ */
+static u64 begin_avail(struct hfs_sb_info *sbi, int mode)
+{
+	u64 free = sbi->free_blocks, resv = atomic64_read(&sbi->resv_blocks);
+
+	if (mode == BEGIN_NORMAL)
+		return hfs_avail_blocks(sbi);
+	if (mode == BEGIN_WRITEBACK)
+		return free;
+	return free > resv ? free - resv : 0;
+}
+
 static int begin(struct super_block *sb, int mode)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
-	bool raw = mode != BEGIN_NORMAL;		/* liberare e scrivere pagine prenotate possono usare i blocchi riservati */
 	/* liberare richiede il percorso COW + divisioni: dipende dall'altezza dell'albero (24 e' il minimo storico) */
 	u64 minf = max_t(u64, HFS_MIN_FREE_BLOCKS, 4 * (u64)READ_ONCE(sbi->tree_height) + 8);
 	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? minf * (sbi->dup ? 2 : 1) : HFS_RESERVE_BLOCKS;
@@ -493,13 +508,15 @@ static int begin(struct super_block *sb, int mode)
 		up_write(&sbi->tree_lock);
 		return -EROFS;
 	}
-	avail = raw ? sbi->free_blocks : hfs_avail_blocks(sbi);
+	avail = begin_avail(sbi, mode);
 	if (avail < HFS_RESERVE_BLOCKS && sbi->pending_count) {
 		do_commit(sb);
-		avail = raw ? sbi->free_blocks : hfs_avail_blocks(sbi);
+		avail = begin_avail(sbi, mode);
 	}
+	/* scrivere una pagina prenotata chiede solo il suo percorso nell'albero (copia e divisioni): meno di quanto le altre
+	 * operazioni devono lasciare, cosi' cio' che write() ha accettato arriva sempre su disco */
 	if (mode == BEGIN_WRITEBACK)
-		min_free = minf * (sbi->dup ? 2 : 1);
+		min_free = (2 * (u64)READ_ONCE(sbi->tree_height) + 4) * (sbi->dup ? 2 : 1);
 	if (sbi->aborted || avail < min_free) {
 		bool ab = sbi->aborted;
 
@@ -636,7 +653,8 @@ static int do_commit(struct super_block *sb)
 	d->root_blocknr = cpu_to_le64(sbi->root_blocknr);
 	d->root_gen = cpu_to_le64(sbi->cur_gen);
 	d->next_ino = cpu_to_le64(sbi->next_ino);
-	d->used_blocks = cpu_to_le64(sbi->total_blocks - (sbi->free_blocks + sbi->commit_released));
+	d->used_blocks = cpu_to_le64(sbi->commit_used ? sbi->commit_used :
+				     sbi->total_blocks - (sbi->free_blocks + sbi->commit_released));
 	d->csum = 0;
 	slot = sbi->cur_gen & 1;
 	bh = sb_getblk(sb, slot);

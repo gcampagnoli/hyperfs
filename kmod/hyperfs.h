@@ -100,6 +100,7 @@ struct hfs_sb_info {
 	u32 discard_min;			/* blocchi: runs piu' corte non si scartano (granularita' del supporto) */
 	/* snapshot */
 	u64 commit_released;			/* blocchi liberati dall'ultimo commit (esclusi quelli trattenuti da uno snapshot) */
+	u64 commit_used;			/* se non 0: used_blocks che il prossimo commit deve scrivere (eliminazione di uno snapshot) */
 	u64 snap_table;				/* blocco della tabella (0 = nessuno) */
 	u32 snap_count, snap_next_id;
 	struct hfs_snap_entry snaps[HFS_SNAP_MAX];

@@ -674,6 +674,14 @@ static void test_filetable() {
     CHECK(FileTable::parse(FileTable::line_of(7, Tracked{}) + "x", ino, back) && ino == 7 && back.path == "x", "formato dello stato");
 }
 
+// Un file puo' svuotarsi fra la scansione e il caricamento del lotto (troncato da un'applicazione): lista vuota.
+static void test_seq_emptied() {
+    std::vector<hfs_ref_info> L;
+    for (uint64_t i = 1; i <= 80; i++) { hfs_ref_info r{}; r.kind = HFS_REF_CHUNK; r.id = i; r.len = 4096; L.push_back(r); }
+    auto P = seq_plan({L, {}, L});
+    CHECK(P.final_lists.size() == 3 && P.final_lists[1].empty() && P.refs_before == 160, "lista vuota nel lotto");
+}
+
 static void test_numa_assign() {
     std::vector<Trained> t(5);
     uint64_t b[5] = {900, 100, 500, 400, 300};
@@ -686,7 +694,7 @@ static void test_numa_assign() {
     CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
 }
 int main() {
-    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_store_cap(); test_seq_resume(); test_filetable(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_store_cap(); test_seq_resume(); test_filetable(); test_seq_emptied(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

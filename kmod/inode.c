@@ -391,7 +391,7 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 	}
 	if (S_ISREG(inode->i_mode) && HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
 		if (newsize == 0) {
-			ret = hfs_begin(sb);
+			ret = hfs_begin_free(sb);	/* svuotare deve riuscire anche a volume pieno */
 			if (ret)
 				return ret;
 			ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
@@ -417,10 +417,13 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 			return ret;
 	}
 	truncate_setsize(inode, newsize);
-	ret = newsize < old ? hfs_begin_free(sb) : hfs_begin(sb);
-	if (ret)
+	/* estendere non alloca blocchi: basta aggiornare l'inode. Se la transazione non si apre, la dimensione torna quella
+	 * di prima: un truncate che riporta un errore non deve aver cambiato il file */
+	ret = newsize < old ? hfs_begin_free(sb) : hfs_begin_meta(sb);
+	if (ret) {
+		truncate_setsize(inode, old);
 		return ret;
-	ret = 0;
+	}
 	if (newsize < old) {
 		ret = hfs_truncate_extents(sb, inode->i_ino, DIV_ROUND_UP_ULL(newsize, HFS_BLOCK_SIZE), &freed);
 		if (!ret)
@@ -467,9 +470,15 @@ int hfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *at
 			return ret;
 	}
 	setattr_copy(idmap, inode, attr);
-	ret = hfs_begin(sb);
-	if (ret)
-		return ret;
+	/* da qui le modifiche sono gia' applicate (anche un truncate): non si puo' piu' rispondere ENOSPC. Se la
+	 * transazione non si apre, l'inode resta da scrivere e ci pensa ->write_inode */
+	ret = hfs_begin_meta(sb);
+	if (ret) {
+		if (ret == -EROFS)
+			return ret;
+		mark_inode_dirty(inode);
+		return 0;
+	}
 	ret = hfs_update_inode(inode);
 	if (ret)
 		hfs_abort(sb, "setattr", ret);
