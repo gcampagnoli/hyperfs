@@ -50,6 +50,8 @@ struct Config {
     double dedup_min_share = 25.0;            // percentuale minima di byte gia' presenti (o in altri candidati) perche' convenga
     uint64_t dedup_min_bytes = 16384;         // file piu' piccoli non si considerano
     Mode seqdedup = Mode::Sim;                // dedup gerarchica: sequenze condivise di riferimenti (metadati)
+    uint64_t seq_batch_refs = 0;              // solo per le prove: riferimenti per lotto (0 = dal tetto di memoria)
+    uint64_t seq_mem_mb = 256;                // tetto di memoria del planner della dedup gerarchica (a lotti)
     uint64_t seq_min_gain = 256;              // byte netti minimi perche' un nodo si crei
     double relayout_min_jump = 10.0;          // percentuale di salti fisici oltre la quale un gruppo si riordina
     double compact_min_dead = 25.0; unsigned compact_max_seg = 64;   // soglia di spazio morto per segmento, segmenti per periodo
@@ -517,58 +519,34 @@ private:
     }
 
     // Dedup gerarchica: i riferimenti di primo livello dei file archiviati si raccolgono in sequenze condivise (nodi annidati)
-    // dove la stessa successione di chunk ricorre. Cambia solo i metadati: i dati non si toccano.
+    // dove la stessa successione di chunk ricorre, riusando quelle gia' nel volume. Si lavora a lotti entro --seq-mem-mb. Cambia solo
+    // i metadati: i dati non si toccano. Se nessun file e' cambiato dall'ultima passata non si fa nulla.
     void maybe_seqdedup() {
         try {
-            std::vector<uint64_t> inos, gens;
-            std::vector<std::vector<hfs_ref_info>> lists;
-            std::set<uint64_t> top_seqs;
+            std::vector<uint64_t> inos;
             uint64_t sig = 1469598103934665603ULL;
             for (auto& [ino, t] : files_) {
                 if (!t.st.archived) continue;
                 th_.checkpoint();
-                auto gen = ctl_.stats(ino).gen;
-                auto refs = ctl_.file_refs(ino);
-                if (refs.empty()) continue;
-                for (auto& r : refs) if (r.kind == HFS_REF_SEQ) top_seqs.insert(r.id);      // anche i file con un solo riferimento portano sequenze note
-                if (refs.size() < 2) { sig = (sig ^ ino) * 1099511628211ULL; sig = (sig ^ refs[0].id) * 1099511628211ULL; continue; }
-                sig = (sig ^ ino) * 1099511628211ULL; sig = (sig ^ refs.size()) * 1099511628211ULL;
-                for (auto& r : refs) sig = (sig ^ r.id) * 1099511628211ULL;
-                inos.push_back(ino); gens.push_back(gen); lists.push_back(std::move(refs));
+                sig = (sig ^ ino) * 1099511628211ULL; sig = (sig ^ ctl_.stats(ino).gen) * 1099511628211ULL;
+                inos.push_back(ino);
             }
-            if (inos.empty() || sig == seq_sig_) return;
-            SeqOpts so; so.min_gain = cfg_.seq_min_gain;
-            // sequenze gia' nel volume: quelle che i file referenziano e, ricorsivamente, i loro figli
-            std::vector<SeqKnown> known;
-            {
-                std::set<uint64_t> seen; std::vector<uint64_t> todo;
-                for (uint64_t id : top_seqs) if (seen.insert(id).second) todo.push_back(id);
-                while (!todo.empty() && known.size() < 20000) {
-                    uint64_t id = todo.back(); todo.pop_back();
-                    try {
-                        hfs_ioc_seq_read q{};
-                        auto kids = ctl_.seq_read(id, &q);
-                        SeqKnown k; k.id = id; k.len = (uint32_t)q.len; k.depth = (uint8_t)q.depth; k.kids = std::move(kids);
-                        for (auto& c : k.kids) if (c.kind == HFS_REF_SEQ && seen.insert(c.id).second) todo.push_back(c.id);
-                        known.push_back(std::move(k));
-                    } catch (const std::exception&) { /* sparita nel frattempo: si tratta come simbolo opaco */ }
-                }
-            }
-            auto P = seq_plan(lists, so, known);
-            unsigned deepest = 0; for (auto& n : P.nodes) deepest = std::max<unsigned>(deepest, n.depth);
-            if (P.nodes.empty()) { seq_sig_ = sig; log("dedup gerarchica: nessuna successione ripetuta che convenga (%zu file, %llu riferimenti, %zu sequenze note)", inos.size(), (unsigned long long)P.refs_before, known.size()); return; }
-            if (cfg_.seqdedup == Mode::Sim) {
-                log("SIMULA dedup gerarchica: %zu file, riferimenti %llu -> %llu, %zu nodi di cui %llu esistenti riusati in %llu punti (profondita' massima %u), metadati risparmiati ~%lld byte",
-                    inos.size(), (unsigned long long)P.refs_before, (unsigned long long)P.refs_after, P.nodes.size(), (unsigned long long)P.reused_nodes, (unsigned long long)P.reused_ops, deepest, (long long)P.net());
-                seq_sig_ = sig;
-                return;
-            }
-            auto r = seq_apply_plan(ctl_, inos, gens, P, [&] { th_.checkpoint(); });
-            seq_sig_ = 0;                           // lo stato e' cambiato: al prossimo periodo si rivaluta (di norma non c'e' piu' nulla da fare)
-            log("DEDUP GERARCHICA: %llu file, %llu operazioni (%llu su sequenze esistenti), %llu nodi creati (piano: %zu nodi, riferimenti %llu -> %llu, ~%lld byte); file saltati %llu%s%s",
-                (unsigned long long)r.files, (unsigned long long)r.ops, (unsigned long long)P.reused_ops, (unsigned long long)r.nodes, P.nodes.size(), (unsigned long long)P.refs_before,
-                (unsigned long long)P.refs_after, (long long)P.net(), (unsigned long long)r.failed_files, r.last_error.empty() ? "" : ": ", r.last_error.c_str());
-            if (r.failed_files) seq_sig_ = sig;      // niente nuovi tentativi finche' non cambia qualcosa
+            if (inos.size() < 1 || sig == seq_sig_) return;
+            SeqRunOpts so; so.plan.min_gain = cfg_.seq_min_gain; so.mem_bytes = cfg_.seq_mem_mb << 20; so.batch_refs = cfg_.seq_batch_refs; so.apply = cfg_.seqdedup == Mode::Apply;
+            so.pause = [&] { th_.checkpoint(); };
+            so.log = [&](const std::string& m) { log("dedup gerarchica: %s", m.c_str()); };
+            auto R = seq_run(ctl_, inos, so);
+            seq_sig_ = sig;                          // SEQ_APPLY non cambia la generazione dei file: lo stato resta valido
+            if (!R.ops && !R.skipped_big) { log("dedup gerarchica: nessuna successione ripetuta che convenga (%zu file, %llu riferimenti, %llu sequenze note)", inos.size(), (unsigned long long)R.refs_before, (unsigned long long)R.known); return; }
+            if (!so.apply)
+                log("SIMULA dedup gerarchica: %zu file, riferimenti %llu -> %llu, %llu lotti (al massimo %llu riferimenti per lotto), %llu operazioni di cui %llu su sequenze esistenti (profondita' massima %u), metadati risparmiati ~%lld byte",
+                    inos.size(), (unsigned long long)R.refs_before, (unsigned long long)R.refs_after, (unsigned long long)R.batches, (unsigned long long)R.peak_batch_refs,
+                    (unsigned long long)R.ops, (unsigned long long)R.reused_ops, R.deepest, (long long)R.net);
+            else
+                log("DEDUP GERARCHICA: %llu file in %llu lotti e %llu passate (al massimo %llu riferimenti per lotto): %llu operazioni (%llu su sequenze esistenti), %llu nodi creati, riferimenti %llu -> %llu, ~%lld byte; file saltati %llu, file troppo grandi per il tetto %llu%s%s",
+                    (unsigned long long)R.files, (unsigned long long)R.batches, (unsigned long long)R.passes, (unsigned long long)R.peak_batch_refs, (unsigned long long)R.ops,
+                    (unsigned long long)R.reused_ops, (unsigned long long)R.created, (unsigned long long)R.refs_before, (unsigned long long)R.refs_after, (long long)R.net,
+                    (unsigned long long)R.failed_files, (unsigned long long)R.skipped_big, R.last_error.empty() ? "" : ": ", R.last_error.c_str());
         } catch (const std::exception& e) { log("dedup gerarchica non riuscita: %s", e.what()); }
     }
 
@@ -722,7 +700,7 @@ static int usage() {
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
         "  --dedup off|sim|apply  --dedup-min-share PERCENTO  --dedup-min-kb KB   (dedup dei contenuti incomprimibili: chunk RAW, solo se convengono)\n"
-        "  --seqdedup off|sim|apply  --seq-min-gain BYTE   (dedup gerarchica: sequenze condivise di riferimenti fra i file archiviati; predefinito sim)\n"
+        "  --seqdedup off|sim|apply  --seq-min-gain BYTE  --seq-mem-mb MB   (dedup gerarchica: sequenze condivise di riferimenti fra i file archiviati; predefinito sim)\n"
         "  --relayout off|sim|apply  --relayout-min-jump PERCENTO   (riordino fisico: i file letti insieme uno dopo l'altro sul disco; predefinito off)\n"
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
@@ -760,6 +738,8 @@ int main(int argc, char** argv) try {
         else if (o == "--dedup-min-share") c.dedup_min_share = atof(need().c_str());
         else if (o == "--dedup-min-kb") c.dedup_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
         else if (o == "--seqdedup") c.seqdedup = parse_mode(need());
+        else if (o == "--seq-batch-refs") c.seq_batch_refs = strtoull(need().c_str(), nullptr, 0);
+        else if (o == "--seq-mem-mb") c.seq_mem_mb = strtoull(need().c_str(), nullptr, 0);
         else if (o == "--seq-min-gain") c.seq_min_gain = strtoull(need().c_str(), nullptr, 0);
         else if (o == "--relayout") c.relayout = parse_mode(need());
         else if (o == "--relayout-min-jump") c.relayout_min_jump = atof(need().c_str());

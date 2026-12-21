@@ -371,3 +371,29 @@ Chiude il limite di F21: una nuova copia (o un file con una successione già fat
   verifica `seq-read` (profondità, figli, sequenza inesistente).
 - **Limiti:** si riconoscono solo successioni uguali ai figli *diretti* di una sequenza nota (corse parziali di una sequenza non sono
   riusabili: le sequenze sono immutabili); due sequenze con lo stesso contenuto già presenti non si unificano.
+
+## F22 — Re-Pair incrementale con memoria limitata
+
+Il planner di F21 teneva in memoria le liste di tutti i file (celle, indici di Fenwick, conteggi delle coppie, occorrenze). Misurato:
+**58 byte per riferimento** (494588 riferimenti in 0,27 s, +27 MB); stima conservativa usata per il tetto: 96 byte/riferimento.
+Ora la passata è incrementale e limitata (`seq_run` in `seqdedup.hpp`):
+- **Lotti entro il tetto** `--seq-mem-mb` (predefinito 256 MB ≈ 2,8 M riferimenti per lotto). I file si ordinano per il più piccolo id
+  di chunk che contengono (un min-hash: file che condividono contenuto tendono a stare vicini) e si tagliano lotti entro il tetto; l'ultimo
+  file di un lotto apre il successivo, così una coppia a cavallo del confine non resta senza controparte. Un file da solo oltre il tetto
+  non si pianifica (si segnala).
+- **Apprendimento fra lotti attraverso il volume, non la memoria**: ogni lotto applicato lascia sequenze che i lotti successivi
+  riconoscono e riusano (F23); le sequenze note sono in una cache (immutabili finché esistono) rinnovata a ogni invocazione.
+- **Passate ripetute** (fino a 3) finché una non produce più operazioni: i riferimenti rimasti si consolidano ai livelli superiori.
+- **Niente lavoro se non è cambiato nulla**: la firma è (inode, generazione) dei file archiviati; `SEQ_APPLY` non cambia la
+  generazione, quindi dopo una passata riuscita i periodi successivi non fanno nulla finché non arriva o cambia un file.
+- Memoria di fondo del demone: per ogni file solo (inode, generazione, n, min-hash) e le sequenze di primo livello; le liste intere
+  si leggono per lotto.
+- Opzioni: `--seq-mem-mb`, e per le prove `--seq-batch-refs N` (lotti piccoli forzati).
+
+**Misure.** `run-vm-daemon-seq-test.sh` con lotti da 1300 riferimenti (2 file per lotto): 4 lotti e 2 passate, 2826 → 538 riferimenti
+(a lotto unico erano 488: i lotti costano circa il 10 % del guadagno perché una successione condivisa da tre copie si vede
+completa solo in un lotto con tutte e tre); le copie nuove riusano le sequenze del lotto precedente (13 operazioni su esistenti) e
+il contenuto è identico. Unitario di scala nel `hyperfd-unittest`.
+**Limiti.** Il min-hash raggruppa bene copie e versioni, meno file che condividono solo una porzione (il min-hash cade altrove): lì il
+guadagno dipende da quale lotto vede prima la successione; il costo è una perdita di compressione dei metadati, mai di correttezza
+(il kernel verifica ogni riuso).

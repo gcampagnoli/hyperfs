@@ -5,6 +5,8 @@
 #include <cstring>
 #include <random>
 #include <set>
+#include <chrono>
+#include <sys/resource.h>
 #include "chunkstore.hpp"
 #include "groups.hpp"
 #include "launch.hpp"
@@ -402,8 +404,36 @@ static void test_seqdedup() {
     CHECK(B.final_lists[0] == B.final_lists[3], "copie uguali, liste uguali");
 }
 
+// Scala del planner: molti file con lunghe successioni comuni (copie, versioni): tempo e memoria per riferimento.
+static void test_seqdedup_scale() {
+    std::mt19937_64 g(5);
+    std::vector<std::vector<hfs_ref_info>> files(60);
+    std::vector<std::vector<uint64_t>> bases(6);
+    uint64_t next = 1;
+    for (auto& b : bases) for (int i = 0; i < 8000; i++) b.push_back(next++);
+    size_t total = 0;
+    for (size_t f = 0; f < files.size(); f++) {
+        auto& b = bases[f % bases.size()];
+        for (int i = 0; i < 8000; i++) {
+            if (g() % 100 < 3) files[f].push_back(mkref(next++));       // 3% di chunk propri
+            files[f].push_back(mkref(b[i]));
+        }
+        total += files[f].size();
+    }
+    struct rusage r0, r1; getrusage(RUSAGE_SELF, &r0);
+    auto t0 = std::chrono::steady_clock::now();
+    auto P = seq_plan(files);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    getrusage(RUSAGE_SELF, &r1);
+    double mb = (r1.ru_maxrss - r0.ru_maxrss) / 1024.0;
+    printf("planner: %zu riferimenti, %.2f s, +%.0f MB (%.0f byte/rif), nodi %zu, riferimenti dopo %llu\n", total, dt, mb, mb * 1048576 / total, P.nodes.size(), (unsigned long long)P.refs_after);
+    CHECK(dt < 60, "il planner e' troppo lento (%.1f s)", dt);
+    CHECK(P.refs_after < total / 3, "con 10 copie per base i riferimenti devono ridursi molto (%llu -> %llu)", (unsigned long long)total, (unsigned long long)P.refs_after);
+    CHECK(mb * 1048576 / total < 160, "memoria per riferimento oltre la stima di 96 byte (%.0f)", mb * 1048576 / total);
+}
+
 int main() {
-    test_seqdedup(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqdedup_scale(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "hyperfs_ctl.hpp"
@@ -271,6 +273,117 @@ inline SeqApplyStats seq_apply_plan(Control& c, const std::vector<uint64_t>& ino
         if (failed) st.failed_files++; else st.files++;
     }
     return st;
+}
+
+// ------------------------------------------------------------------ passata incrementale con memoria limitata
+// Il planner tiene in memoria tutte le liste del lotto (celle, indici di Fenwick, conteggi delle coppie, occorrenze: ~96 byte per
+// riferimento). Con molti file non entrano: si pianifica a LOTTI. I file si ordinano per il piu' piccolo id di chunk che
+// contengono (un min-hash: i file che condividono contenuto tendono a stare vicini), si tagliano lotti entro il tetto, e
+// ogni lotto applicato lascia nel volume sequenze che i lotti successivi riconoscono e riusano (F23): l'apprendimento passa da
+// un lotto all'altro attraverso il volume, non attraverso la memoria. Si ripassa finche' una passata non produce piu' operazioni.
+struct SeqRunOpts {
+    SeqOpts plan;
+    uint64_t mem_bytes = 256ull << 20;       // tetto di memoria del planner (per lotto)
+    uint64_t bytes_per_ref = 96;             // stima conservativa
+    uint64_t batch_refs = 0;                 // 0 = ricavato dal tetto di memoria (solo per le prove: lotti piccoli)
+    unsigned max_passes = 3;
+    uint32_t max_known = 20000;              // sequenze note tenute in memoria
+    bool apply = false;
+    std::function<void()> pause;
+    std::function<void(const std::string&)> log;
+};
+struct SeqRunResult {
+    uint64_t files = 0, batches = 0, passes = 0, ops = 0, reused_ops = 0, created = 0, failed_files = 0, skipped_big = 0, planned_nodes = 0;
+    uint64_t refs_before = 0, refs_after = 0, peak_batch_refs = 0, known = 0;
+    int64_t net = 0;
+    unsigned deepest = 0;
+    std::string last_error;
+};
+
+inline SeqRunResult seq_run(Control& c, const std::vector<uint64_t>& inos, const SeqRunOpts& o) {
+    SeqRunResult R;
+    struct Ent { uint64_t ino, gen, n, minid; };
+    std::vector<Ent> ents;
+    std::set<uint64_t> top_seqs;                      // sequenze di primo livello di tutti i file (anche quelli con un solo riferimento)
+    std::map<uint64_t, SeqKnown> cache;               // le sequenze sono immutabili finche' esistono
+    auto scan = [&](uint64_t ino, Ent& e) {
+        e.ino = ino; e.gen = c.stats(ino).gen;
+        auto refs = c.file_refs(ino);
+        e.n = refs.size(); e.minid = ~0ull;
+        for (auto& r : refs) { if (r.kind == HFS_REF_SEQ) top_seqs.insert(r.id); else e.minid = std::min<uint64_t>(e.minid, r.id); }
+    };
+    for (uint64_t ino : inos) { if (o.pause) o.pause(); Ent e; scan(ino, e); if (e.n) { ents.push_back(e); R.refs_before += e.n; } }
+    R.refs_after = R.refs_before;
+    auto fetch_known = [&](const std::set<uint64_t>& roots) {
+        std::vector<uint64_t> todo(roots.begin(), roots.end());
+        std::set<uint64_t> seen(roots.begin(), roots.end());
+        std::vector<SeqKnown> out;
+        while (!todo.empty() && out.size() < o.max_known) {
+            uint64_t id = todo.back(); todo.pop_back();
+            auto it = cache.find(id);
+            if (it == cache.end()) {
+                try {
+                    hfs_ioc_seq_read q{};
+                    auto kids = c.seq_read(id, &q);
+                    SeqKnown k; k.id = id; k.len = (uint32_t)q.len; k.depth = (uint8_t)q.depth; k.kids = std::move(kids);
+                    it = cache.emplace(id, std::move(k)).first;
+                } catch (const std::exception&) { continue; }          // sparita nel frattempo: simbolo opaco
+            }
+            for (auto& kid : it->second.kids) if (kid.kind == HFS_REF_SEQ && seen.insert(kid.id).second) todo.push_back(kid.id);
+            out.push_back(it->second);
+        }
+        return out;
+    };
+    uint64_t batch_refs = o.batch_refs ? o.batch_refs : std::max<uint64_t>(1000, o.mem_bytes / std::max<uint64_t>(1, o.bytes_per_ref));
+    std::unordered_map<uint64_t, size_t> ent_of;
+    for (size_t i = 0; i < ents.size(); i++) ent_of[ents[i].ino] = i;
+    for (unsigned pass = 0; pass < std::max(1u, o.apply ? o.max_passes : 1u); pass++) {
+        std::vector<Ent*> cand;
+        for (auto& e : ents) if (e.n >= 2) cand.push_back(&e);
+        std::sort(cand.begin(), cand.end(), [](Ent* a, Ent* b) { return a->minid != b->minid ? a->minid < b->minid : a->ino < b->ino; });
+        uint64_t pass_ops = 0;
+        for (size_t at = 0; at < cand.size();) {
+            size_t end = at; uint64_t sum = 0;
+            while (end < cand.size() && (end == at || sum + cand[end]->n <= batch_refs)) {
+                if (cand[end]->n > batch_refs) break;
+                sum += cand[end]->n; end++;
+            }
+            if (end == at) { R.skipped_big++; at++; continue; }               // un file solo piu' grande del tetto: non si pianifica
+            if (o.pause) o.pause();
+            std::vector<uint64_t> bi, bg; std::vector<std::vector<hfs_ref_info>> lists;
+            for (size_t i = at; i < end; i++) { bi.push_back(cand[i]->ino); bg.push_back(cand[i]->gen); lists.push_back(c.file_refs(cand[i]->ino)); }
+            std::set<uint64_t> roots = top_seqs;
+            auto known = fetch_known(roots);
+            R.known = std::max<uint64_t>(R.known, known.size());
+            auto P = seq_plan(lists, o.plan, known);
+            R.batches++; R.peak_batch_refs = std::max(R.peak_batch_refs, sum);
+            for (auto& n : P.nodes) R.deepest = std::max<unsigned>(R.deepest, n.depth);
+            R.planned_nodes += P.nodes.size();
+            R.net += P.net();
+            if (!P.ops.empty()) {
+                if (!o.apply) { pass_ops += 0; R.ops += P.ops.size(); R.reused_ops += P.reused_ops; R.refs_after -= P.refs_before - P.refs_after; }
+                else {
+                    auto r = seq_apply_plan(c, bi, bg, P, o.pause);
+                    R.files += r.files; R.ops += r.ops; R.created += r.nodes; R.failed_files += r.failed_files; pass_ops += r.ops;
+                    R.reused_ops += P.reused_ops;
+                    if (!r.last_error.empty()) R.last_error = r.last_error;
+                    // aggiorna lo stato dei file toccati: nuovi riferimenti di primo livello e sequenze nuove
+                    std::set<uint32_t> touched; for (auto& op : P.ops) touched.insert(op.file);
+                    for (uint32_t f : touched) {
+                        Ent& e = ents[ent_of[bi[f]]];
+                        R.refs_after -= e.n; scan(e.ino, e); R.refs_after += e.n;
+                    }
+                }
+            }
+            // l'ultimo file del lotto apre il successivo: i file che condividono contenuto stanno vicini nell'ordine, e uno a cavallo del
+            // confine non resta senza controparte (dopo il primo lotto le sequenze create lo fanno riconoscere comunque)
+            at = (end - at >= 2 && end < cand.size()) ? end - 1 : end;
+        }
+        R.passes++;
+        if (!o.apply || !pass_ops) break;
+        if (o.log) o.log("passata " + std::to_string(pass + 1) + ": " + std::to_string(pass_ops) + " operazioni");
+    }
+    return R;
 }
 
 }  // namespace hfs

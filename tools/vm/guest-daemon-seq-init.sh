@@ -27,17 +27,21 @@ for f in c1 c2 c3 parziale diverso; do [ "$(leaf /mnt/d/$f)" = 2 ] || fail "$f d
 grep -q "SIMULA dedup gerarchica" /tmp/s.log || fail "la simulazione non ha riportato il piano"
 [ "$(seqs)" = 0 ] || fail "la simulazione non deve creare sequenze"
 R0=$(/hyperfs-ctl /mnt refs /mnt/d/c1 | tail -1); echo "INFO c1 prima: $R0"
-echo "PASSO 2: dedup gerarchica applicata"
+echo "PASSO 2: dedup gerarchica applicata, a lotti piccoli (due file per lotto) con ripassata"
 /hyperfsd run /mnt --period 1 --run-for 12 --idle-periods 2 --min-size 100 --window 4 \
-  --archive apply --restore off --groups off --launch off --compact off --dict-train off --dedup off --seqdedup apply > /tmp/d.log 2>&1
+  --archive apply --restore off --groups off --launch off --compact off --dict-train off --dedup off --seqdedup apply --seq-batch-refs 1300 > /tmp/d.log 2>&1
 sed 's/^/D| /' /tmp/d.log | grep -E "DEDUP GERARCHICA|dedup gerarchica|non riuscit" | cut -c1-300
 grep -q "non riuscit" /tmp/d.log && fail "operazione del demone non riuscita"
 grep -q "DEDUP GERARCHICA" /tmp/d.log || fail "il demone non ha applicato la dedup gerarchica"
+B=$(grep "DEDUP GERARCHICA" /tmp/d.log | sed 's/.* in \([0-9]*\) lotti.*/\1/'); echo "INFO lotti: $B"
+[ "$B" -ge 3 ] || fail "con 1300 riferimenti per lotto attesi almeno 3 lotti (ho $B)"
 N=$(seqs); echo "INFO sequenze create: $N"
 [ "$N" -ge 3 ] || fail "attese almeno 3 sequenze (ho $N)"
 /hyperfs-ctl /mnt info | grep -E "^sequenze" | sed 's/^/INFO /'
 R1=$(/hyperfs-ctl /mnt refs /mnt/d/c1 | tail -1); echo "INFO c1 dopo: $R1"
-/hyperfs-ctl /mnt refs /mnt/d/c1 | grep -q "profondita'=[2-4]" || fail "c1 doveva puntare a un nodo annidato"
+TOT=$(/hyperfs-ctl /mnt refs /mnt/d/c1 | tail -1 | sed 's/\([0-9]*\) chunk, \([0-9]*\) sequenze.*/\1 \2/' | awk '{print $1+$2}')
+[ "$TOT" -le 12 ] || fail "c1 (625 chunk) doveva ridursi a pochi riferimenti (ne ha $TOT)"
+/hyperfs-ctl /mnt refs /mnt/d/c1 | grep -q "SEQ" || fail "c1 doveva puntare a sequenze"
 /hyperfs-ctl /mnt refs /mnt/d/c1 | grep "^SEQ" > /tmp/r1; /hyperfs-ctl /mnt refs /mnt/d/c2 | grep "^SEQ" > /tmp/r2
 cmp /tmp/r1 /tmp/r2 || fail "c1 e c2 devono avere gli stessi riferimenti di primo livello"
 echo 3 > /proc/sys/vm/drop_caches
@@ -48,13 +52,13 @@ cp /tmp/base /mnt/d/c4; cp /tmp/base /tmp/ref/c4
 ( head -c 200000 /tmp/base; head -c 50000 /tmp/other; tail -c +300001 /tmp/base ) > /mnt/d/c5; cp /mnt/d/c5 /tmp/ref/c5
 sync
 /hyperfsd run /mnt --period 1 --run-for 14 --idle-periods 2 --min-size 100 --window 4 \
-  --archive apply --restore off --groups off --launch off --compact off --dict-train off --dedup off --seqdedup apply > /tmp/d2.log 2>&1
+  --archive apply --restore off --groups off --launch off --compact off --dict-train off --dedup off --seqdedup apply --seq-batch-refs 1300 > /tmp/d2.log 2>&1
 sed 's/^/D| /' /tmp/d2.log | grep -E "DEDUP GERARCHICA|dedup gerarchica|non riuscit" | cut -c1-300
 grep -q "non riuscit" /tmp/d2.log && fail "operazione del demone non riuscita (2b)"
 [ "$(leaf /mnt/d/c4)" = 2 ] || fail "c4 doveva essere archiviato"
 grep -E "DEDUP GERARCHICA" /tmp/d2.log | grep -q "su sequenze esistenti" || fail "il demone non ha riportato il riuso"
-/hyperfs-ctl /mnt refs /mnt/d/c4 | grep "^SEQ" | sed 's/ refs=.*//' > /tmp/r4; sed 's/ refs=.*//' /tmp/r1 > /tmp/r1b
-cmp /tmp/r1b /tmp/r4 || { echo "r1:"; cat /tmp/r1; echo "r4:"; cat /tmp/r4; /hyperfs-ctl /mnt refs /mnt/d/c1 | tail -1; /hyperfs-ctl /mnt refs /mnt/d/c4 | tail -1; fail "c4 (copia nuova) doveva avere gli stessi riferimenti di primo livello di c1"; }
+TOT4=$(/hyperfs-ctl /mnt refs /mnt/d/c4 | tail -1 | sed 's/\([0-9]*\) chunk, \([0-9]*\) sequenze.*/\1 \2/' | awk '{print $1+$2}')
+[ "$TOT4" -le 12 ] || fail "c4 (copia nuova, 625 chunk) doveva ridursi a pochi riferimenti (ne ha $TOT4)"
 N2=$(seqs); echo "INFO sequenze dopo la nuova copia: $N2 (prima $N)"
 [ "$N2" -le $((N + 3)) ] || fail "la copia nuova non doveva creare nodi per se' (prima $N, ora $N2)"
 echo 3 > /proc/sys/vm/drop_caches
