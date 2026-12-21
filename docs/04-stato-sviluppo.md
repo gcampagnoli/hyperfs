@@ -281,3 +281,7 @@ Pool di spazi di lavoro zstd (`zstd_workers`) al posto del mutex unico `zlock`. 
 ## F14 - NUMA spento di default, cache dei chunk decompressi
 
 `numa_replicas` unico interruttore NUMA (0 di default, inerte con un solo nodo); nuova cache LRU dei chunk decompressi (`chunk_cache_kb`). Prova: `tools/vm/run-vm-ccache-test.sh`. Dettagli in `docs/06-foglia-packed.md`.
+
+## F15 - prenotazione dello spazio per le pagine sporche
+
+Un blocco prenotato per ogni pagina sporca: `write()`/mmap falliscono subito a volume pieno invece di perdere i dati al writeback. Prova: `tools/vm/run-vm-fullvol-test.sh`. Dettagli e limiti in `docs/06-foglia-packed.md`.

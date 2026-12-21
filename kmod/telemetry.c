@@ -149,6 +149,8 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.zws_waits = sbi->zp_waits;
 	spin_unlock(&sbi->zp_lock);
 	i.decomp = atomic64_read(&sbi->st_decomp);
+	i.resv_blocks = atomic64_read(&sbi->resv_blocks);
+	i.resv_fail = READ_ONCE(sbi->st_resv_fail);
 	mutex_lock(&sbi->cclock);
 	i.cc_bytes = sbi->cc_bytes;
 	i.cc_hits = sbi->cc_hits;

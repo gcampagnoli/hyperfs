@@ -222,7 +222,7 @@ static int hfs_write_begin(const struct kiocb *iocb, struct address_space *mappi
 
 	if (sb_rdonly(sb) || sbi->aborted)
 		return -EROFS;
-	if (sbi->free_blocks < HFS_RESERVE_BLOCKS)
+	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS)
 		return -ENOSPC;
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* ogni foglia supporta ogni operazione: ripristino al primo write */
 		ret = hfs_unpack_inode(inode);
@@ -261,6 +261,12 @@ retry:
 			}
 		}
 	}
+	ret = hfs_resv_folio(folio, false);		/* il blocco della scrittura e' prenotato ora, non al writeback */
+	if (ret) {
+		folio_unlock(folio);
+		folio_put(folio);
+		return ret;
+	}
 	*foliop = folio;
 	return 0;
 }
@@ -278,6 +284,8 @@ static int hfs_write_end(const struct kiocb *iocb, struct address_space *mapping
 			folio_mark_uptodate(folio);
 		}
 	}
+	if (!copied && !folio_test_dirty(folio))
+		hfs_resv_release(folio);		/* niente da scrivere: la prenotazione non serve */
 	if (copied) {
 		folio_mark_dirty(folio);
 		if (pos + copied > i_size_read(inode)) {
@@ -330,6 +338,7 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 		return -EUCLEAN;
 	}
 	if (pos >= isize && !convert) {		/* troncata nel frattempo */
+		hfs_resv_release(folio);
 		folio_unlock(folio);
 		return 0;
 	}
@@ -341,7 +350,7 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	crc = crc32c(~0u, addr, HFS_BLOCK_SIZE);
 	kunmap_local(addr);
 
-	ret = hfs_begin(sb);
+	ret = folio_test_checked(folio) ? hfs_begin_wb(sb) : hfs_begin(sb);	/* prenotata: puo' usare la riserva */
 	if (ret)
 		goto redirty;
 	if (convert && HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
@@ -369,6 +378,7 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 		hfs_end(sb);
 		goto redirty;
 	}
+	hfs_resv_release(folio);		/* il blocco e' stato allocato davvero: la prenotazione finisce */
 	io = sbi->io;
 	refcount_inc(&io->ref);
 	atomic_inc(&io->inflight);		/* il commit aspettera' questo bio */
@@ -401,6 +411,20 @@ int hfs_convert_inline_folio(struct inode *inode, struct folio *folio)
 	return hfs_write_folio_core(folio, NULL, true);
 }
 
+static void hfs_invalidate_folio(struct folio *folio, size_t offset, size_t len)
+{
+	if (offset == 0 && len == folio_size(folio))
+		hfs_resv_release(folio);	/* pagina sporca eliminata (truncate): la prenotazione torna libera */
+}
+
+static bool hfs_release_folio(struct folio *folio, gfp_t gfp)
+{
+	if (folio_test_writeback(folio))
+		return false;
+	hfs_resv_release(folio);		/* pagina pulita che il kernel sta liberando */
+	return folio_buffers(folio) ? try_to_free_buffers(folio) : true;
+}
+
 static int hfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
 	struct folio *folio = NULL;
@@ -416,6 +440,8 @@ const struct address_space_operations hfs_aops = {
 	.readahead	= hfs_readahead,
 	.writepages	= hfs_writepages,
 	.dirty_folio	= filemap_dirty_folio,
+	.invalidate_folio = hfs_invalidate_folio,
+	.release_folio	= hfs_release_folio,
 	.write_begin	= hfs_write_begin,
 	.write_end	= hfs_write_end,
 	.bmap		= hfs_bmap,
@@ -497,8 +523,17 @@ static vm_fault_t hfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 
+	struct folio *folio;
+	int ret;
+
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED && hfs_unpack_inode(inode))
 		return VM_FAULT_SIGBUS;
+	folio = page_folio(vmf->page);
+	folio_lock(folio);
+	ret = folio->mapping == inode->i_mapping ? hfs_resv_folio(folio, false) : 0;	/* se e' stata troncata ci pensa filemap_page_mkwrite */
+	folio_unlock(folio);
+	if (ret)
+		return VM_FAULT_SIGBUS;		/* volume pieno: SIGBUS invece di dati che non si potranno scrivere */
 	return filemap_page_mkwrite(vmf);
 }
 

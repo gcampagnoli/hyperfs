@@ -87,6 +87,8 @@ struct hfs_ioc_info {
 	__u64 zws_waits;	/* decompressioni che hanno dovuto aspettare uno spazio */
 	__u64 decomp;		/* decompressioni zstd eseguite */
 	__u64 cc_bytes, cc_hits, cc_miss, cc_evict;	/* cache dei chunk decompressi */
+	__u64 resv_blocks;	/* blocchi prenotati per pagine sporche */
+	__u64 resv_fail;	/* scritture rifiutate per mancanza di spazio prenotabile */
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */

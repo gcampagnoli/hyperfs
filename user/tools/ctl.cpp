@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <cerrno>
+#include <csetjmp>
+#include <csignal>
+#include <sys/mman.h>
 #include <random>
 #include <fcntl.h>
 #include <memory>
@@ -29,6 +33,8 @@ static int usage() {
     return 2;
 }
 
+static sigjmp_buf g_jb;
+
 int main(int argc, char** argv) try {
     if (argc < 3) return usage();
     Control c(argv[1]);
@@ -48,6 +54,7 @@ int main(int argc, char** argv) try {
         printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
                (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
         printf("decompressione: %u spazi di lavoro su %u, %llu attese\n", i.zws_alloc, i.zws_max, (unsigned long long)i.zws_waits);
+        printf("prenotati per pagine sporche: %llu blocchi; scritture rifiutate per spazio: %llu\n", (unsigned long long)i.resv_blocks, (unsigned long long)i.resv_fail);
         printf("chunk decompressi: %llu decompressioni; cache %llu byte, %llu successi, %llu mancati, %llu espulsi\n", (unsigned long long)i.decomp,
                (unsigned long long)i.cc_bytes, (unsigned long long)i.cc_hits, (unsigned long long)i.cc_miss, (unsigned long long)i.cc_evict);
     } else if (cmd == "telemetry") {
@@ -92,6 +99,33 @@ int main(int argc, char** argv) try {
         auto ino = Control::ino_of(f);
         try { c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data); printf("ERRORE: il kernel ha accettato un piano falso\n"); return 3; }
         catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
+    } else if (cmd == "mmaptouch") {
+        // mmaptouch <file> <byte>: file sparso della dimensione indicata, scrive un byte per pagina via mmap;
+        // le pagine che danno SIGBUS (volume pieno) si contano. Nessuna pagina accettata deve poi andare persa.
+        struct sigaction sa{}; sa.sa_handler = [](int) { siglongjmp(g_jb, 1); }; sa.sa_flags = SA_NODEFER;
+        sigaction(SIGBUS, &sa, nullptr);
+        size_t len = (size_t)strtoull(path(4).c_str(), nullptr, 0);
+        int fd = open(path(3).c_str(), O_RDWR | O_CREAT, 0644);
+        struct stat fst{}; if (fd >= 0) fstat(fd, &fst);
+        if (fd < 0 || ((size_t)fst.st_size != len && ftruncate(fd, (off_t)len) != 0)) throw std::runtime_error("apertura o ftruncate fallita");
+        char* m = (char*)mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) throw std::runtime_error("mmap fallita");
+        volatile uint64_t ok = 0, bus = 0; volatile size_t o;
+        for (o = 0; o < len; o += 4096) {
+            if (sigsetjmp(g_jb, 1) == 0) { m[o] = (char)(o / 4096 % 251 + 1); ok++; } else bus++;
+        }
+        int rc = msync(m, len, MS_SYNC), er = errno;
+        printf("pagine scritte %llu, SIGBUS %llu, msync %s (errno %d)\n", (unsigned long long)ok, (unsigned long long)bus, rc == 0 ? "ok" : "ERRORE", rc == 0 ? 0 : er);
+        munmap(m, len); close(fd);
+    } else if (cmd == "mmapverify") {
+        // mmapverify <file> <byte>: conta le pagine con il byte scritto da mmaptouch (dopo rimontaggio)
+        size_t len = (size_t)strtoull(path(4).c_str(), nullptr, 0);
+        int fd = open(path(3).c_str(), O_RDONLY); if (fd < 0) throw std::runtime_error("apertura fallita");
+        uint64_t good = 0; char b;
+        for (size_t o = 0; o < len; o += 4096)
+            if (pread(fd, &b, 1, (off_t)o) == 1 && b == (char)(o / 4096 % 251 + 1)) good++;
+        printf("pagine con il contenuto atteso %llu\n", (unsigned long long)good);
+        close(fd);
     } else if (cmd == "readrand") {
         // readrand <cpu> <seed> <file...>: legge ogni file a blocchi da 4 KiB in ordine casuale (accesso casuale)
         cpu_set_t set; CPU_ZERO(&set); CPU_SET(atoi(path(3).c_str()), &set);

@@ -345,7 +345,7 @@ int hfs_swap_extents(struct super_block *sb, u64 a, u64 b)
 	u32 na = 0, nb = 0;
 	int ret;
 
-	if (HFS_SB(sb)->free_blocks < HFS_RESERVE_BLOCKS + 64)
+	if (hfs_avail_blocks(HFS_SB(sb)) < HFS_RESERVE_BLOCKS + 64)
 		return -ENOSPC;
 	ret = collect_items(sb, a, &va, &na);
 	if (ret)

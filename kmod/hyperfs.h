@@ -81,6 +81,8 @@ struct hfs_sb_info {
 	struct xarray ddicts;			/* dict_id -> struct hfs_ddict */
 	u32 st_dicts;
 	u64 st_dict_bytes;
+	atomic64_t resv_blocks;			/* blocchi prenotati per pagine sporche non ancora scritte */
+	u64 st_resv_fail;			/* prenotazioni rifiutate (ENOSPC al write) */
 	u64 dclock, st_dc_bytes, st_dc_evict, st_dc_load;	/* cache dizionari: orologio LRU, byte, espulsioni, caricamenti */
 
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */
@@ -155,7 +157,18 @@ void hfs_free_block(struct super_block *sb, u64 blocknr);
 int hfs_prepare_rw(struct super_block *sb);
 int hfs_commit(struct super_block *sb);
 void hfs_abort(struct super_block *sb, const char *why, int err);
+/* Blocchi liberi non prenotati dalle pagine sporche. */
+static inline u64 hfs_avail_blocks(struct hfs_sb_info *sbi)
+{
+	u64 f = sbi->free_blocks, r = atomic64_read(&sbi->resv_blocks);
+
+	return f > r ? f - r : 0;
+}
 int hfs_begin_free(struct super_block *sb);		/* come hfs_begin, ma per operazioni che liberano spazio */
+int hfs_begin_meta(struct super_block *sb);		/* aggiorna un inode esistente anche a volume quasi pieno */
+int hfs_begin_wb(struct super_block *sb);		/* per la scrittura di pagine prenotate: puo' usare i blocchi riservati */
+int hfs_resv_folio(struct folio *folio, bool force);	/* prenota il blocco per una pagina che sta per diventare sporca */
+void hfs_resv_release(struct folio *folio);		/* rilascia la prenotazione della pagina (se c'e') */
 int hfs_begin(struct super_block *sb);			/* prende tree_lock in scrittura, verifica stato e spazio */
 void hfs_end(struct super_block *sb);			/* rilascia e programma il commit differito */
 void hfs_commit_work(struct work_struct *w);

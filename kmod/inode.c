@@ -91,6 +91,7 @@ static void hfs_set_ops(struct inode *inode)
 		inode->i_fop = &hfs_file_fops;
 		inode->i_mapping->a_ops = &hfs_aops;
 		mapping_set_stable_writes(inode->i_mapping);
+		mapping_set_release_always(inode->i_mapping);	/* invalidate/release_folio anche senza PG_private: servono alla prenotazione */
 		break;
 	case S_IFDIR:
 		inode->i_op = &hfs_dir_iops;
@@ -242,7 +243,7 @@ int hfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 	if (sb_rdonly(sb))
 		return 0;
-	ret = hfs_begin(sb);
+	ret = hfs_begin_meta(sb);
 	if (ret)
 		return ret == -EROFS ? 0 : ret;
 	inode_to_item(inode, &d);
@@ -322,6 +323,7 @@ static int hfs_zero_tail(struct inode *inode, loff_t newsize)
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
 	folio_lock(folio);
+	hfs_resv_folio(folio, true);		/* accorciare un file non deve fallire: usa la riserva */
 	folio_zero_segment(folio, off, HFS_BLOCK_SIZE);
 	folio_mark_dirty(folio);
 	folio_unlock(folio);

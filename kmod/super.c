@@ -56,8 +56,8 @@ static int hfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_type = HFS_MAGIC;
 	buf->f_bsize = HFS_BLOCK_SIZE;
 	buf->f_blocks = sbi->total_blocks;
-	buf->f_bfree = sbi->free_blocks;
-	buf->f_bavail = sbi->free_blocks > HFS_RESERVE_BLOCKS ? sbi->free_blocks - HFS_RESERVE_BLOCKS : 0;
+	buf->f_bfree = hfs_avail_blocks(sbi);
+	buf->f_bavail = hfs_avail_blocks(sbi) > HFS_RESERVE_BLOCKS ? hfs_avail_blocks(sbi) - HFS_RESERVE_BLOCKS : 0;
 	buf->f_files = sbi->next_ino - 1;
 	buf->f_ffree = 0;
 	buf->f_namelen = HFS_MAX_NAME;

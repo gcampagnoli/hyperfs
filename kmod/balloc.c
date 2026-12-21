@@ -298,19 +298,28 @@ static int do_commit(struct super_block *sb);
  * Se lo spazio e' poco ma ci sono blocchi liberati in attesa, si fa subito un commit: lo stato
  * dell'albero e' sempre coerente quando il lock viene rilasciato.
  */
-static int begin(struct super_block *sb, bool freeing)
+enum { BEGIN_NORMAL, BEGIN_FREEING, BEGIN_WRITEBACK, BEGIN_META };
+
+static int begin(struct super_block *sb, int mode)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
-	u64 min_free = freeing ? HFS_MIN_FREE_BLOCKS : HFS_RESERVE_BLOCKS;
+	bool raw = mode != BEGIN_NORMAL;		/* liberare e scrivere pagine prenotate possono usare i blocchi riservati */
+	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? HFS_MIN_FREE_BLOCKS : HFS_RESERVE_BLOCKS;
+	u64 avail;
 
 	down_write(&sbi->tree_lock);
 	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb)) {
 		up_write(&sbi->tree_lock);
 		return -EROFS;
 	}
-	if (sbi->free_blocks < HFS_RESERVE_BLOCKS && sbi->pending_count)
+	avail = raw ? sbi->free_blocks : hfs_avail_blocks(sbi);
+	if (avail < HFS_RESERVE_BLOCKS && sbi->pending_count) {
 		do_commit(sb);
-	if (sbi->aborted || sbi->free_blocks < min_free) {
+		avail = raw ? sbi->free_blocks : hfs_avail_blocks(sbi);
+	}
+	if (mode == BEGIN_WRITEBACK)
+		min_free = HFS_MIN_FREE_BLOCKS;
+	if (sbi->aborted || avail < min_free) {
 		bool ab = sbi->aborted;
 
 		up_write(&sbi->tree_lock);
@@ -321,12 +330,60 @@ static int begin(struct super_block *sb, bool freeing)
 
 int hfs_begin(struct super_block *sb)
 {
-	return begin(sb, false);
+	return begin(sb, BEGIN_NORMAL);
 }
 
 int hfs_begin_free(struct super_block *sb)
 {
-	return begin(sb, true);
+	return begin(sb, BEGIN_FREEING);
+}
+
+/* Aggiornamento di un inode esistente (tempi, dimensione): non deve fallire per la sola riserva dei metadati,
+ * ma rispetta le pagine prenotate. */
+int hfs_begin_meta(struct super_block *sb)
+{
+	return begin(sb, BEGIN_META);
+}
+
+int hfs_begin_wb(struct super_block *sb)
+{
+	return begin(sb, BEGIN_WRITEBACK);
+}
+
+/*
+ * Prenotazione di spazio per le pagine sporche. Ogni pagina sporca ha prenotato il blocco che la scrittura
+ * (writeback) alloca: write() fallisce subito con ENOSPC se non c'e' spazio, invece di accettare dati che poi non si
+ * possono scrivere. La pagina porta il flag PG_checked finche' la prenotazione e' viva.
+ */
+int hfs_resv_folio(struct folio *folio, bool force)
+{
+	struct super_block *sb = folio->mapping->host->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	s64 r;
+
+	if (folio_test_checked(folio))
+		return 0;
+	r = atomic64_inc_return(&sbi->resv_blocks);
+	if (!force && (u64)READ_ONCE(sbi->free_blocks) < (u64)r + HFS_RESERVE_BLOCKS) {
+		/* i blocchi liberati nella transazione corrente tornano disponibili con un commit: si prova una volta */
+		if (READ_ONCE(sbi->pending_count) && !hfs_commit(sb) &&
+		    (u64)READ_ONCE(sbi->free_blocks) >= (u64)atomic64_read(&sbi->resv_blocks) + HFS_RESERVE_BLOCKS)
+			goto ok;
+		atomic64_dec(&sbi->resv_blocks);
+		sbi->st_resv_fail++;
+		return -ENOSPC;
+	}
+ok:
+	folio_set_checked(folio);
+	return 0;
+}
+
+void hfs_resv_release(struct folio *folio)
+{
+	if (folio_test_checked(folio)) {		/* sempre con la pagina bloccata */
+		folio_clear_checked(folio);
+		atomic64_dec(&HFS_SB(folio->mapping->host->i_sb)->resv_blocks);
+	}
 }
 
 void hfs_end(struct super_block *sb)

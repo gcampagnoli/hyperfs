@@ -1098,7 +1098,7 @@ int hfs_unpack_inode(struct inode *inode)
 	}
 	size = i_size_read(inode);
 	nblk = DIV_ROUND_UP(size, HFS_BLOCK_SIZE);
-	if (sbi->free_blocks < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32) {
+	if (hfs_avail_blocks(sbi) < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32) {
 		ret = -ENOSPC;
 		goto out_unlock;
 	}
@@ -1405,7 +1405,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 		}
 	}
 	nitems_est = nnew / 16 + p.nchunks / 40 + 32;
-	if (sbi->free_blocks < HFS_RESERVE_BLOCKS + nitems_est) {
+	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS + nitems_est) {
 		ret = -ENOSPC;
 		goto unplan;
 	}
@@ -1665,7 +1665,7 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 		goto out;
 	}
 	nb = DIV_ROUND_UP(a.size, HFS_BLOCK_SIZE);
-	if (sbi->free_blocks < HFS_RESERVE_BLOCKS + nb + 8) {
+	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS + nb + 8) {
 		ret = -ENOSPC;
 		goto out;
 	}
@@ -2010,7 +2010,7 @@ static int do_chunk_recomp(struct super_block *sb, void __user *arg)
 		if (ret)
 			goto out;
 	}
-	if (sbi->free_blocks < HFS_RESERVE_BLOCKS + 16 + DIV_ROUND_UP(r.comp_len, HFS_BLOCK_SIZE)) {
+	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS + 16 + DIV_ROUND_UP(r.comp_len, HFS_BLOCK_SIZE)) {
 		ret = -ENOSPC;
 		goto out;
 	}
@@ -2164,7 +2164,7 @@ static int chunk_move_one(struct super_block *sb, u64 id, u8 *buf, u64 *bytes)
 		u32 got, nblk = DIV_ROUND_UP(comp, HFS_BLOCK_SIZE);
 		u64 start;
 
-		if (sbi->free_blocks < HFS_RESERVE_BLOCKS + 16 + nblk)
+		if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS + 16 + nblk)
 			return 1;
 		start = hfs_alloc_run(sb, nblk, HFS_SEG_MAX_BLOCKS, &got);
 		if (!start)
