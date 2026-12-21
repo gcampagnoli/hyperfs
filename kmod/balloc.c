@@ -15,7 +15,134 @@
 #include <linux/vmalloc.h>
 #include <linux/blkdev.h>
 #include <linux/bitmap.h>
+#include <linux/fs.h>
+#include <linux/moduleparam.h>
 #include "hyperfs.h"
+
+/* Tipo di supporto: 0 = automatico (dal kernel), 1 = disco rotante, 2 = SSD. Letto al montaggio. */
+static unsigned int media;
+module_param(media, uint, 0644);
+MODULE_PARM_DESC(media, "tipo di supporto: 0 automatico, 1 disco rotante (HDD), 2 SSD; letto al montaggio");
+/* Discard dei blocchi liberati a ogni commit: solo SSD che lo supportano. 0 = spento (resta FITRIM). */
+static unsigned int discard = 1;
+module_param(discard, uint, 0644);
+MODULE_PARM_DESC(discard, "1 = scarta (TRIM) i blocchi liberati a ogni commit sugli SSD che lo supportano; 0 = no (si puo' usare fstrim)");
+
+static void hfs_media_init(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct block_device *bdev = sb->s_bdev;
+	unsigned int m = READ_ONCE(media);
+
+	sbi->media = m == 1 ? HFS_MEDIA_HDD : m == 2 ? HFS_MEDIA_SSD : bdev_nonrot(bdev) ? HFS_MEDIA_SSD : HFS_MEDIA_HDD;
+	sbi->discard_on = false;
+	sbi->discard_min = 1;
+	if (bdev_max_discard_sectors(bdev)) {
+		u32 gran = bdev_discard_granularity(bdev) >> HFS_BLOCK_SHIFT;
+
+		sbi->discard_min = max_t(u32, gran, 1);
+		sbi->discard_on = sbi->media == HFS_MEDIA_SSD && READ_ONCE(discard);
+	}
+	pr_info("hyperfs: supporto %s%s\n", sbi->media == HFS_MEDIA_SSD ? "SSD" : "rotante",
+		sbi->discard_on ? ", discard attivo" : bdev_max_discard_sectors(bdev) ? ", discard disponibile (fstrim)" : ", senza discard");
+}
+
+/* Scarta [start, start+n) blocchi (tree_lock in scrittura: i blocchi sono "usati" e nessuno li riassegna nel frattempo). */
+static int discard_run(struct super_block *sb, u64 start, u64 n)
+{
+	return blkdev_issue_discard(sb->s_bdev, start << (HFS_BLOCK_SHIFT - SECTOR_SHIFT), n << (HFS_BLOCK_SHIFT - SECTOR_SHIFT), GFP_NOFS);
+}
+
+/* Dopo un commit riuscito: i blocchi liberati nel commit vengono scartati (le run piu' corte della granularita' no). */
+static void discard_pending(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 b = 0, e;
+
+	if (!sbi->discard_on)
+		return;
+	while ((b = find_next_bit(sbi->pending_map, sbi->total_blocks, b)) < sbi->total_blocks) {
+		e = find_next_zero_bit(sbi->pending_map, sbi->total_blocks, b);
+		if (e - b >= sbi->discard_min) {
+			int ret = discard_run(sb, b, e - b);
+
+			if (ret == -EOPNOTSUPP) {
+				sbi->discard_on = false;
+				return;
+			}
+			if (ret)
+				sbi->st_discard_fail++;
+			else {
+				sbi->st_discard_runs++;
+				sbi->st_discard_blocks += e - b;
+			}
+		}
+		b = e;
+	}
+}
+
+/* FITRIM: scarta tutti i blocchi liberi (non quelli in attesa del commit, che risultano ancora usati). */
+int hfs_trim_fs(struct super_block *sb, void __user *arg)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct fstrim_range r;
+	u64 start, end, minb, trimmed = 0, b;
+
+	if (!bdev_max_discard_sectors(sb->s_bdev))
+		return -EOPNOTSUPP;
+	if (copy_from_user(&r, arg, sizeof(r)))
+		return -EFAULT;
+	if (sb_rdonly(sb) || !sbi->rw_ready)
+		return -EROFS;
+	start = max_t(u64, r.start >> HFS_BLOCK_SHIFT, HFS_FIRST_DATA_BLOCK);
+	end = r.len >= ((u64)sbi->total_blocks << HFS_BLOCK_SHIFT) ? sbi->total_blocks : min_t(u64, sbi->total_blocks, start + (r.len >> HFS_BLOCK_SHIFT));
+	minb = max_t(u64, r.minlen >> HFS_BLOCK_SHIFT, sbi->discard_min);
+	for (b = start; b < end;) {
+		u64 stop = min_t(u64, end, b + 4096);		/* 16 MiB alla volta: il lock non resta tenuto a lungo */
+		u64 s, e;
+
+		down_write(&sbi->tree_lock);
+		if (sbi->aborted) {
+			up_write(&sbi->tree_lock);
+			return -EROFS;
+		}
+		s = b;
+		while ((s = find_next_zero_bit(sbi->used_map, stop, s)) < stop) {
+			int ret;
+
+			e = find_next_bit(sbi->used_map, stop, s);
+			if (e - s >= minb) {
+				ret = discard_run(sb, s, e - s);
+				if (ret) {
+					up_write(&sbi->tree_lock);
+					return ret;
+				}
+				trimmed += e - s;
+			}
+			s = e;
+		}
+		up_write(&sbi->tree_lock);
+		b = stop;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	sbi->st_trim_blocks += trimmed;
+	r.len = trimmed << HFS_BLOCK_SHIFT;
+	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
+}
+
+/* Legge in anticipo n blocchi contigui: sotto plug le richieste si fondono in una sola. */
+void hfs_breadahead_range(struct super_block *sb, u64 start, u32 n)
+{
+	struct blk_plug plug;
+	u32 i;
+
+	blk_start_plug(&plug);
+	for (i = 0; i < n; i++)
+		sb_breadahead(sb, start + i);
+	blk_finish_plug(&plug);
+}
 
 u64 hfs_alloc_block(struct super_block *sb)
 {
@@ -245,6 +372,7 @@ int hfs_prepare_rw(struct super_block *sb)
 	sbi->free_blocks = sbi->total_blocks - x.used;
 	sbi->cur_gen = sbi->gen + 1;
 	sbi->alloc_hint = HFS_FIRST_DATA_BLOCK;
+	hfs_media_init(sb);
 	sbi->pending_count = 0;
 	sbi->txn_dirty = false;
 	sbi->rw_ready = true;
@@ -454,7 +582,8 @@ static int do_commit(struct super_block *sb)
 		return ret;
 	}
 
-	/* commit riuscito: i blocchi liberati diventano riusabili */
+	/* commit riuscito: i blocchi liberati diventano riusabili (prima si scartano, se il supporto lo vuole) */
+	discard_pending(sb);
 	for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
 		__clear_bit(b, sbi->used_map);
 	sbi->free_blocks += sbi->pending_count;

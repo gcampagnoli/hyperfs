@@ -8,7 +8,7 @@ echo 3 > /proc/sys/kernel/printk 2>/dev/null
 trap 'echo "HYPERFS_GUEST_DONE"; poweroff -f' EXIT
 fail() { echo "FALLITO: $*"; exit 1; }
 insmod /dm-log-writes.ko || fail "dm-log-writes"
-insmod /hyperfs.ko || fail insmod
+insmod /hyperfs.ko ${MODARGS} || fail insmod
 SECT=$(cat /sys/block/vda/size)
 dmsetup create lw --noudevsync --table "0 $SECT log-writes /dev/vda /dev/vdb" || fail "dmsetup"
 DEV=/dev/dm-0; [ -b $DEV ] || { mknod $DEV b $(cut -d: -f1 /sys/block/dm-0/dev) $(cut -d: -f2 /sys/block/dm-0/dev); }

@@ -89,6 +89,9 @@ struct hfs_ioc_info {
 	__u64 cc_bytes, cc_hits, cc_miss, cc_evict;	/* cache dei chunk decompressi */
 	__u64 resv_blocks;	/* blocchi prenotati per pagine sporche */
 	__u64 resv_fail;	/* scritture rifiutate per mancanza di spazio prenotabile */
+	__u32 media;		/* 1 = disco rotante, 2 = SSD (deciso al montaggio, parametro media) */
+	__u32 discard_on;	/* discard dei blocchi liberati attivo */
+	__u64 discard_runs, discard_blocks, discard_fail, trim_blocks;	/* discard emessi a ogni commit (runs, blocchi, errori) e blocchi da FITRIM */
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */

@@ -197,11 +197,19 @@ static void hfs_readahead(struct readahead_control *rac)
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE)
 		return;
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {
+		if (HFS_SB(inode->i_sb)->media == HFS_MEDIA_HDD && rac->ra->ra_pages < HFS_HDD_RA_PAGES)
+			rac->ra->ra_pages = HFS_HDD_RA_PAGES;
 		hfs_packed_readahead(inode, rac);
 		return;
 	}
+	struct blk_plug plug;
+
+	if (HFS_SB(inode->i_sb)->media == HFS_MEDIA_HDD && rac->ra->ra_pages < HFS_HDD_RA_PAGES)
+		rac->ra->ra_pages = HFS_HDD_RA_PAGES;	/* su disco rotante conviene leggere a finestre grandi */
+	blk_start_plug(&plug);			/* i blocchi contigui diventano una sola richiesta */
 	while ((folio = readahead_folio(rac)))
 		hfs_read_block_folio(inode, folio);
+	blk_finish_plug(&plug);
 }
 
 static sector_t hfs_bmap(struct address_space *mapping, sector_t block)
@@ -389,7 +397,7 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	hfs_end(sb);
 	folio_unlock(folio);
 
-	bio = bio_alloc(sb->s_bdev, 1, REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
+	bio = bio_alloc(sb->s_bdev, 1, REQ_OP_WRITE | (wbc ? wbc_to_write_flags(wbc) : REQ_SYNC), GFP_NOFS);
 	bio->bi_iter.bi_sector = newb << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
 	bio->bi_end_io = hfs_end_write_bio;
 	bio->bi_private = io;
@@ -433,8 +441,12 @@ static int hfs_writepages(struct address_space *mapping, struct writeback_contro
 	struct folio *folio = NULL;
 	int error = 0;
 
+	struct blk_plug plug;
+
+	blk_start_plug(&plug);			/* i blocchi allocati di seguito si fondono in poche scritture grandi */
 	while ((folio = writeback_iter(mapping, wbc, folio, &error)))
 		error = hfs_write_folio(folio, wbc);
+	blk_finish_plug(&plug);
 	return error;
 }
 

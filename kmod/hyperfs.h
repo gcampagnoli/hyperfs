@@ -83,6 +83,10 @@ struct hfs_sb_info {
 	u64 st_dict_bytes;
 	atomic64_t resv_blocks;			/* blocchi prenotati per pagine sporche non ancora scritte */
 	u64 st_resv_fail;			/* prenotazioni rifiutate (ENOSPC al write) */
+	u32 media;				/* HFS_MEDIA_HDD / HFS_MEDIA_SSD (deciso al montaggio) */
+	bool discard_on;			/* discard dei blocchi liberati a ogni commit */
+	u32 discard_min;			/* blocchi: runs piu' corte non si scartano (granularita' del supporto) */
+	u64 st_discard_runs, st_discard_blocks, st_discard_fail, st_trim_blocks;
 	u64 dclock, st_dc_bytes, st_dc_evict, st_dc_load;	/* cache dizionari: orologio LRU, byte, espulsioni, caricamenti */
 
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */
@@ -192,6 +196,13 @@ int hfs_convert_inline(struct inode *inode);
 
 /* ---- packed.c ---- */
 int hfs_packed_read_folio(struct inode *inode, struct folio *folio);	/* folio bloccata; la sblocca */
+#define HFS_HDD_RA_PAGES 256			/* finestra di lettura anticipata su HDD: 1 MiB */
+#define HFS_HDD_RA_TAIL 32			/* blocchi letti oltre un chunk PACKED su HDD */
+#define HFS_SSD_RA_TAIL 8
+#define HFS_MEDIA_HDD 1
+#define HFS_MEDIA_SSD 2
+int hfs_trim_fs(struct super_block *sb, void __user *arg);	/* FITRIM */
+void hfs_breadahead_range(struct super_block *sb, u64 start, u32 n);	/* legge in anticipo n blocchi contigui (una sola richiesta) */
 void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac);
 int hfs_unpack_inode(struct inode *inode);		/* PACKED -> PLAIN; nessun lock tenuto dal chiamante tranne inode_lock */
 int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had);	/* tree_lock in scrittura */

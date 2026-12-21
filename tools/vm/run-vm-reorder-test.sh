@@ -15,7 +15,7 @@ cp "$W/base.img" "$W/vol.img"; truncate -s 1G "$W/log.img"
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$DMLW" "$W/initrd/dm-log-writes.ko"
 cp "$(command -v dmsetup)" "$W/initrd/sbin/dmsetup"; cp "$W/pat" "$W/initrd/pat"; cp "$HFS/hyperfs-ctl" "$W/initrd/hyperfs-ctl"
 for b in "$BB" "$(command -v dmsetup)" "$HFS/hyperfs-ctl"; do for l in $(ldd "$b" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; mkdir -p "$W/initrd/lib64"; cp -L "$l" "$W/initrd/lib64/"; done; done
-sed "s/\${ITER:-120}/${ITER:-120}/" "$HERE/guest-reorder-init.sh" > "$W/initrd/init"; chmod +x "$W/initrd/init"
+sed -e "s/\${ITER:-120}/${ITER:-120}/" -e "s/\${MODARGS}/${MODARGS:-}/" "$HERE/guest-reorder-init.sh" > "$W/initrd/init"; chmod +x "$W/initrd/init"
 ( cd "$W/initrd" && find . | cpio -o -H newc --quiet | gzip -1 > "$W/initrd.img" )
 timeout 900 qemu-system-x86_64 $KVMOPT -smp 2 -m 512M -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.img" \
   -append "console=ttyS0 panic=-1 loglevel=4 rdinit=/init" \

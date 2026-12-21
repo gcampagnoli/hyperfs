@@ -237,3 +237,17 @@ Il vecchio tetto (16 MiB, 16384 chunk per file) e' tolto. Il limite per CHIAMATA
 - User space: `pack_file()` (packer.hpp) legge una campata alla volta (predefinito 16 MiB, `--pack-span-mb`, ridotta dal tetto `--max-mem`); i confini dei chunk sono forzati ai bordi delle campate (piccola perdita di dedup); l'incomprimibilita' si stima su un campione, non sul file intero. `ctl pack-stage`/`pack-abort` per le prove.
 - Limiti noti: ripristino (unpack) ed eviction di un file enorme restano in una sola transazione, con lock tenuto per un tempo proporzionale alla dimensione e circa 12 byte di memoria per blocco; durante lo stage lo spazio dei chunk e' occupato oltre al file PLAIN (serve spazio per ~ la dimensione compressa).
 - Prove: `run-vm-bigpack-test.sh` (98 MB, 12 campate, stato intermedio, abort, scarto per scrittura/troncamento/cancellazione, rimontaggio, fsck; dist e kernel di debug PASS), `run-vm-daemon-big-test.sh` (il demone archivia 45 MB a 11 campate e lo ripristina).
+
+## F17 — ottimizzazioni per HDD e SSD
+
+Misurato prima di toccare: nella VM la lettura sequenziale PLAIN (167 richieste per 98 MB) e la scrittura sequenziale (86 richieste per 48 MB) erano GIA' fuse dal block layer; il vero spreco era la lettura PACKED: 4601 richieste per 17 MB memorizzati (un chunk alla volta, un blocco alla volta).
+
+- **Tipo di supporto**: al montaggio il modulo decide HDD/SSD (`bdev_nonrot`); il parametro `media` (0 automatico, 1 HDD, 2 SSD) lo forza. Una VM virtio si dichiara rotante.
+- **Lettura PACKED**: ogni chunk letto in anticipo con una richiesta unica sotto plug, piu' la coda del segmento (32 blocchi = 128 KiB su HDD, 8 su SSD): 4601 -> 785 richieste (HDD) / 1056 (SSD). Lo stesso per i dizionari.
+- **HDD**: finestra di readahead portata a 1 MiB per i file letti in sequenza (PLAIN e PACKED); plug attorno a readahead e writeback.
+- **Scrittura**: i bio di writeback usano `wbc_to_write_flags` (prima sempre REQ_SYNC): la scrittura di sfondo non compete piu' con le letture; plug in `writepages`.
+- **SSD, discard**: parametro `discard` (1 predefinito, solo SSD con discard): dopo ogni commit riuscito (superblocco durevole, vecchi nodi non piu' raggiungibili) i blocchi liberati nel commit vengono scartati, sotto il tree_lock e finche' risultano ancora usati, quindi non possono essere riassegnati; run piu' corte della granularita' del supporto escluse. Errore EOPNOTSUPP spegne il discard.
+- **FITRIM**: `fstrim` / `hyperfs-ctl <mnt> trim` scarta tutto lo spazio libero a blocchi da 16 MiB (il lock non resta tenuto a lungo); utile anche con `discard=0` o dopo un crash.
+- `ctl info` mostra media, run e blocchi scartati, errori, blocchi di fstrim.
+- Prova: `run-vm-media-test.sh` (MODARGS="media=1|2"): dopo `rm` di 48 MB 7 run / 12340 blocchi scartati, fstrim 96256 blocchi; l'immagine sull'host scende da 114 MB a 18 MB occupati; fsck pulito. Crash test (dm-log-writes, 52 punti) con `media=2` consistente.
+- Non verificato: tempi su HDD e SSD reali (la VM legge da cache dell'host: i tempi non dicono nulla, contano il numero di richieste); se `dm-log-writes` inoltri i discard al replay; effetto del discard sulla latenza di commit su SSD reali (e' sincrono nel commit); allocazione per localita' (HDD) resta next-fit.

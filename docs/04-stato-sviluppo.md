@@ -288,3 +288,6 @@ Un blocco prenotato per ogni pagina sporca: `write()`/mmap falliscono subito a v
 
 ## F16 — limite di 16 MiB rimosso
 Archiviazione a campate con stato STAGE (docs/06, sezione F16). Prove: bigpack e daemon-big (dist, debug), packed, ctl.
+
+## F17 — HDD/SSD
+Tipo di supporto, lettura PACKED a richieste fuse (4601->785), readahead 1 MiB su HDD, discard a ogni commit e FITRIM su SSD (docs/06, sezione F17).

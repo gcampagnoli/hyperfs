@@ -7,6 +7,8 @@
 #include <csetjmp>
 #include <csignal>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #include <random>
 #include <fcntl.h>
 #include <memory>
@@ -48,6 +50,8 @@ int main(int argc, char** argv) try {
         printf("telemetria %s  eventi emessi %llu  persi %llu\n", i.telemetry ? "attiva" : "spenta",
                (unsigned long long)i.ev_next, (unsigned long long)i.ev_dropped);
         printf("supporto: %s%s\n", i.profile_measured ? "misurato" : "non misurato", i.rotational ? ", rotante" : "");
+        printf("media: %s; discard %s: %llu run (%llu blocchi), %llu errori; fstrim %llu blocchi\n", i.media == 1 ? "HDD" : i.media == 2 ? "SSD" : "?", i.discard_on ? "attivo" : "spento",
+               (unsigned long long)i.discard_runs, (unsigned long long)i.discard_blocks, (unsigned long long)i.discard_fail, (unsigned long long)i.trim_blocks);
         printf("PACKED: %llu file, %llu chunk (%llu riferimenti), %llu byte decompressi, %llu memorizzati\n", (unsigned long long)i.packed_files,
                (unsigned long long)i.chunks, (unsigned long long)i.chunk_refs, (unsigned long long)i.chunk_raw_bytes, (unsigned long long)i.chunk_stored_bytes);
         printf("dizionari: %u (%llu byte)\n", i.dicts, (unsigned long long)i.dict_bytes);
@@ -92,6 +96,13 @@ int main(int argc, char** argv) try {
         auto r = pack_file(c, f, ino, ds.get(), span);
         printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati, %u campate\n", r.chunks,
                r.new_chunks, r.dedup_chunks, (unsigned long long)r.file_bytes, (unsigned long long)r.stored_bytes, r.spans);
+    } else if (cmd == "trim") {
+        int fd = ::open(argv[1], O_RDONLY | O_DIRECTORY);
+        if (fd < 0) { perror("open"); return 1; }
+        struct fstrim_range r{}; r.len = ~0ull;
+        if (ioctl(fd, FITRIM, &r) != 0) { perror("FITRIM"); return 1; }
+        printf("scartati %llu byte\n", (unsigned long long)r.len);
+        ::close(fd);
     } else if (cmd == "pack-stage") {
         // pack-stage <file> <campate> [campata_KiB]: archivia solo le prime campate (non finali) e si ferma: prova dello stato intermedio
         std::string f = path(3);

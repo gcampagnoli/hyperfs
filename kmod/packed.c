@@ -122,6 +122,7 @@ static int dict_read_bytes(struct super_block *sb, const struct hfs_dict_item *d
 	if (!size || size > HFS_MAX_DICT || nb != DIV_ROUND_UP(size, HFS_BLOCK_SIZE) || start < HFS_FIRST_DATA_BLOCK ||
 	    start + nb > HFS_SB(sb)->total_blocks)
 		return -EUCLEAN;
+	hfs_breadahead_range(sb, start, nb);
 	for (b = 0; b < nb; b++) {
 		struct buffer_head *bh = sb_bread(sb, start + b);
 		u32 n = min_t(u32, HFS_BLOCK_SIZE, size - done);
@@ -466,6 +467,15 @@ static int chunk_read_stored(struct super_block *sb, const struct hfs_chunk_item
 	    seg + (((u64)off + comp + HFS_BLOCK_SIZE - 1) >> HFS_BLOCK_SHIFT) > sbi->total_blocks ||
 	    off >= HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE)
 		return -EUCLEAN;
+	{	/* i chunk di un file stanno di seguito nei segmenti: oltre al chunk si legge anche la coda (di piu' su HDD, dove il seek costa) */
+		u64 first = seg + (off >> HFS_BLOCK_SHIFT);
+		u32 need = ((off & (HFS_BLOCK_SIZE - 1)) + comp + HFS_BLOCK_SIZE - 1) >> HFS_BLOCK_SHIFT;
+		u32 extra = sbi->media == HFS_MEDIA_HDD ? HFS_HDD_RA_TAIL : HFS_SSD_RA_TAIL;
+
+		if (first + need + extra > sbi->total_blocks)
+			extra = sbi->total_blocks - first - need;
+		hfs_breadahead_range(sb, first, need + extra);
+	}
 	while (done < comp) {
 		u32 pos = off + done, in = pos & (HFS_BLOCK_SIZE - 1), n = min_t(u32, HFS_BLOCK_SIZE - in, comp - done);
 		struct buffer_head *bh = sb_bread(sb, seg + (pos >> HFS_BLOCK_SHIFT));

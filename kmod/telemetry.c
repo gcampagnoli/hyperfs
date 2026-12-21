@@ -151,6 +151,12 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.decomp = atomic64_read(&sbi->st_decomp);
 	i.resv_blocks = atomic64_read(&sbi->resv_blocks);
 	i.resv_fail = READ_ONCE(sbi->st_resv_fail);
+	i.media = sbi->media;
+	i.discard_on = sbi->discard_on;
+	i.discard_runs = sbi->st_discard_runs;
+	i.discard_blocks = sbi->st_discard_blocks;
+	i.discard_fail = sbi->st_discard_fail;
+	i.trim_blocks = sbi->st_trim_blocks;
 	mutex_lock(&sbi->cclock);
 	i.cc_bytes = sbi->cc_bytes;
 	i.cc_hits = sbi->cc_hits;
@@ -462,6 +468,8 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	switch (cmd) {
+	case FITRIM:
+		return hfs_trim_fs(sb, uarg);
 	case HYPERFS_IOC_SET_TELEMETRY:
 		return do_set_tele(sb, uarg);
 	case HYPERFS_IOC_SET_CLASS:
