@@ -92,6 +92,7 @@ struct hfs_ioc_info {
 	__u32 media;		/* 1 = disco rotante, 2 = SSD (deciso al montaggio, parametro media) */
 	__u32 discard_on;	/* discard dei blocchi liberati attivo */
 	__u64 discard_runs, discard_blocks, discard_fail, trim_blocks;	/* discard emessi a ogni commit (runs, blocchi, errori) e blocchi da FITRIM */
+	__u64 seqs, seq_refs;	/* nodi di sequenza condivisi e loro riferimenti (dedup gerarchica) */
 	__u64 rd_chunks, rd_seeks, rd_seek_blocks;	/* letture di chunk dal disco, di cui salti (non di seguito all'ultima) e distanza totale in blocchi */
 };
 
@@ -230,6 +231,20 @@ struct hfs_ioc_chunk_move { __u64 ids; __u32 n; __u32 moved; __u64 bytes_moved; 
  */
 struct hfs_ioc_file_chunks { __u64 ino; __u64 skip; __u64 buf; __u32 max; __u32 nret; __u64 total; };
 
+/*
+ * Dedup gerarchica. FILE_REFS elenca i riferimenti di primo livello di un file PACKED (stessa struttura di FILE_CHUNKS in
+ * ingresso); SEQ_APPLY applica in sequenza operazioni di fattorizzazione sul vettore dei riferimenti di primo livello del
+ * file e riscrive gli elementi una volta sola. Ogni operazione sostituisce refs[start, start+count) con un solo
+ * riferimento a una sequenza: seq_id = 0 crea una sequenza nuova con quei riferimenti (id restituito in out_id); altrimenti
+ * il kernel verifica che la sequenza esistente abbia ESATTAMENTE la stessa successione di chunk e la riusa.
+ */
+struct hfs_ref_info { __u64 id; __u32 len; __u8 kind; __u8 depth; __u16 pad; __u32 refs; __u32 pad2; };
+#define HFS_REF_CHUNK	0
+#define HFS_REF_SEQ	1
+struct hfs_seq_op { __u32 start, count, seq_id, out_id; };
+struct hfs_ioc_seq_apply { __u64 ino; __u64 expect_gen; __u64 ops; __u32 nops; __u32 done; __u64 nrefs_after; };
+#define HFS_SEQ_OPS_MAX	4096u
+
 /* Snapshot: creazione (nome in, id/radice/generazione out), eliminazione per id, elenco. */
 struct hfs_ioc_snap { __u32 id, flags; __u64 root_blocknr, root_gen, created_ns; __u8 name[40]; };
 struct hfs_ioc_snap_list { __u64 buf; __u32 max, nret, total, pad; };
@@ -256,6 +271,8 @@ struct hfs_ioc_snap_list { __u64 buf; __u32 max, nret, total, pad; };
 #define HYPERFS_IOC_SNAP_CREATE		_IOWR(HFS_IOC_MAGIC, 21, struct hfs_ioc_snap)
 #define HYPERFS_IOC_SNAP_DELETE		_IOW(HFS_IOC_MAGIC, 22, __u32)
 #define HYPERFS_IOC_SNAP_LIST		_IOWR(HFS_IOC_MAGIC, 23, struct hfs_ioc_snap_list)
+#define HYPERFS_IOC_FILE_REFS		_IOWR(HFS_IOC_MAGIC, 24, struct hfs_ioc_file_chunks)
+#define HYPERFS_IOC_SEQ_APPLY		_IOWR(HFS_IOC_MAGIC, 25, struct hfs_ioc_seq_apply)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
 #endif

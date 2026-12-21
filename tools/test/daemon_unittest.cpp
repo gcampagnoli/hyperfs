@@ -11,6 +11,7 @@
 #include "policy.hpp"
 #include "resources.hpp"
 #include "dicttrain.hpp"
+#include "seqdedup.hpp"
 
 using namespace hfs;
 static int failures = 0;
@@ -287,8 +288,86 @@ static void test_train() {
     CHECK(!notes.empty(), "motivo registrato");
 }
 
+// Dedup gerarchica: il piano deve riprodurre le liste originali (appiattendo i nodi) e rispettare i limiti del formato.
+static hfs_ref_info mkref(uint64_t id, uint32_t len = 4096) { hfs_ref_info r{}; r.id = id; r.len = len; r.kind = HFS_REF_CHUNK; return r; }
+static void check_plan(const std::vector<std::vector<hfs_ref_info>>& files, const SeqPlan& P, const char* what) {
+    // 1. rigioca le operazioni come il kernel: vettori di simboli, ogni operazione sostituisce [start, start+count)
+    std::vector<std::vector<uint32_t>> v(files.size());
+    std::map<std::pair<uint8_t, uint64_t>, uint32_t> idx;
+    for (uint32_t i = 0; i < P.syms.size(); i++) if (P.syms[i].node < 0) idx[{P.syms[i].kind, P.syms[i].id}] = i;
+    for (size_t f = 0; f < files.size(); f++) for (auto& r : files[f]) v[f].push_back(idx.at({(uint8_t)r.kind, r.id}));
+    std::vector<uint32_t> nodesym(P.nodes.size());
+    for (uint32_t i = 0; i < P.syms.size(); i++) if (P.syms[i].node >= 0) nodesym[P.syms[i].node] = i;
+    for (auto& op : P.ops) {
+        auto& L = v[op.file];
+        CHECK(op.count >= 2 && op.start + op.count <= L.size(), "%s: operazione fuori dai limiti", what);
+        if (op.count < 2 || op.start + op.count > L.size()) return;
+        CHECK(std::vector<uint32_t>(L.begin() + op.start, L.begin() + op.start + op.count) == P.nodes[op.node].kids, "%s: la corsa non e' quella del nodo", what);
+        L.erase(L.begin() + op.start + 1, L.begin() + op.start + op.count);
+        L[op.start] = nodesym[op.node];
+    }
+    CHECK(v == P.final_lists, "%s: le liste finali non coincidono con il rigioco", what);
+    // 2. appiattisce e confronta con l'originale
+    std::function<void(uint32_t, std::vector<uint64_t>&)> flat = [&](uint32_t s, std::vector<uint64_t>& out) {
+        if (P.syms[s].node < 0) { if (P.syms[s].kind == HFS_REF_CHUNK) out.push_back(P.syms[s].id); else out.push_back(~P.syms[s].id); return; }
+        for (auto k : P.nodes[P.syms[s].node].kids) flat(k, out);
+    };
+    for (size_t f = 0; f < files.size(); f++) {
+        std::vector<uint64_t> got, want;
+        for (auto s : v[f]) flat(s, got);
+        for (auto& r : files[f]) want.push_back(r.kind == HFS_REF_CHUNK ? r.id : ~r.id);
+        CHECK(got == want, "%s: file %zu appiattito diverso dall'originale", what, f);
+    }
+    for (auto& n : P.nodes) {
+        CHECK(n.kids.size() >= 2 && n.kids.size() <= HFS_SEQ_MAX_REFS, "%s: figli %zu", what, n.kids.size());
+        CHECK(n.depth >= 1 && n.depth <= HFS_SEQ_MAX_DEPTH, "%s: profondita' %u", what, n.depth);
+        uint64_t l = 0; unsigned d = 0;
+        for (auto k : n.kids) { l += P.syms[k].len; d = std::max<unsigned>(d, P.syms[k].depth); }
+        CHECK(l == n.len && d + 1 == n.depth, "%s: lunghezza o profondita' del nodo incoerenti", what);
+    }
+}
+
+static void test_seqdedup() {
+    // tre copie di 300 chunk, un file che ne riusa una parte, uno diverso
+    std::vector<std::vector<hfs_ref_info>> files(5);
+    for (int c = 0; c < 3; c++) for (uint64_t i = 1; i <= 300; i++) files[c].push_back(mkref(i));
+    for (uint64_t i = 50; i < 200; i++) files[3].push_back(mkref(i));
+    for (uint64_t i = 1000; i < 1100; i++) files[3].push_back(mkref(i));
+    for (uint64_t i = 5000; i < 5100; i++) files[4].push_back(mkref(i));
+    auto P = seq_plan(files);
+    check_plan(files, P, "copie");
+    CHECK(!P.nodes.empty() && P.net() > 0, "attesi nodi con guadagno (nodi %zu, netto %lld)", P.nodes.size(), (long long)P.net());
+    CHECK(P.refs_after < P.refs_before / 2, "i riferimenti devono almeno dimezzarsi (%llu -> %llu)", (unsigned long long)P.refs_before, (unsigned long long)P.refs_after);
+    bool deep = false; for (auto& n : P.nodes) if (n.depth >= 2) deep = true;
+    CHECK(deep, "con 3 copie da 300 chunk deve nascere un secondo livello");
+    CHECK(P.final_lists[0] == P.final_lists[1] && P.final_lists[1] == P.final_lists[2], "le tre copie devono avere la stessa lista finale");
+    CHECK(P.final_lists[0].size() <= 2, "una copia di 300 chunk deve ridursi a pochissimi riferimenti (%zu)", P.final_lists[0].size());
+    // niente da fare: tutti diversi
+    std::vector<std::vector<hfs_ref_info>> uniq(4);
+    uint64_t n = 1; for (auto& f : uniq) for (int i = 0; i < 200; i++) f.push_back(mkref(n++));
+    auto Q = seq_plan(uniq);
+    CHECK(Q.nodes.empty() && Q.ops.empty(), "chunk tutti diversi: nessun nodo");
+    // sequenza esistente come simbolo opaco + un file che la ripete nel mezzo
+    std::vector<std::vector<hfs_ref_info>> mix(3);
+    for (int c = 0; c < 3; c++) {
+        for (uint64_t i = 0; i < 40; i++) mix[c].push_back(mkref(9000 + c * 100 + i));
+        hfs_ref_info s{}; s.id = 77; s.len = 400000; s.kind = HFS_REF_SEQ; s.depth = 2; mix[c].push_back(s);
+        for (uint64_t i = 1; i <= 60; i++) mix[c].push_back(mkref(i));
+    }
+    auto M = seq_plan(mix);
+    check_plan(mix, M, "misto");
+    CHECK(M.nodes.size() >= 1, "il blocco comune [seq 77, 60 chunk] va fattorizzato");
+    // profondita' massima: copie molto lunghe (3000 chunk) -> 89*89 > 3000 ma i nodi restano entro 4 livelli
+    std::vector<std::vector<hfs_ref_info>> big(4);
+    for (auto& f : big) for (uint64_t i = 1; i <= 24000; i++) f.push_back(mkref(i, 4096));
+    auto B = seq_plan(big);
+    check_plan(big, B, "grandi");
+    CHECK(B.final_lists[0].size() <= 40, "una copia da 24000 chunk deve ridursi a pochi riferimenti (%zu)", B.final_lists[0].size());
+    CHECK(B.final_lists[0] == B.final_lists[3], "copie uguali, liste uguali");
+}
+
 int main() {
-    test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

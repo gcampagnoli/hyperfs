@@ -76,7 +76,7 @@ struct hfs_sb_info {
 		u32 nblocks, used;
 		u8 *buf;			/* HFS_SEG_MAX_BLOCKS * 4096 */
 	} oseg;
-	u64 st_chunks, st_chunk_refs, st_chunk_raw, st_chunk_stored, st_packed_files;
+	u64 st_seqs, st_seq_refs, st_chunks, st_chunk_refs, st_chunk_raw, st_chunk_stored, st_packed_files;
 	struct mutex dlock;			/* cache dei dizionari di decompressione */
 	struct xarray ddicts;			/* dict_id -> struct hfs_ddict */
 	u32 st_dicts;

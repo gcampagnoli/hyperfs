@@ -131,6 +131,8 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.free_blocks = sbi->free_blocks;
 	i.pending_blocks = sbi->pending_count;
 	i.used_blocks = sbi->total_blocks - sbi->free_blocks - sbi->pending_count;
+	i.seqs = sbi->st_seqs;
+	i.seq_refs = sbi->st_seq_refs;
 	i.chunks = sbi->st_chunks;
 	i.chunk_refs = sbi->st_chunk_refs;
 	i.chunk_raw_bytes = sbi->st_chunk_raw;
@@ -498,6 +500,8 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case HYPERFS_IOC_CHUNK_READ:
 	case HYPERFS_IOC_SEG_LIST:
 	case HYPERFS_IOC_FILE_CHUNKS:
+	case HYPERFS_IOC_FILE_REFS:
+	case HYPERFS_IOC_SEQ_APPLY:
 	case HYPERFS_IOC_CHUNK_MOVE:
 	case HYPERFS_IOC_CHUNK_RECOMP:
 		return hfs_pack_ioctl(sb, cmd, uarg);

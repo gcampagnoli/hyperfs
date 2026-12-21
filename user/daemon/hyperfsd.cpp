@@ -21,6 +21,7 @@
 #include "groups.hpp"
 #include "compactor.hpp"
 #include "relayout.hpp"
+#include "seqdedup.hpp"
 #include "launch.hpp"
 #include "policy.hpp"
 #include "throttle.hpp"
@@ -48,6 +49,8 @@ struct Config {
     Mode dedup = Mode::Sim;                   // dedup dei contenuti incomprimibili (chunk RAW, senza compressione)
     double dedup_min_share = 25.0;            // percentuale minima di byte gia' presenti (o in altri candidati) perche' convenga
     uint64_t dedup_min_bytes = 16384;         // file piu' piccoli non si considerano
+    Mode seqdedup = Mode::Sim;                // dedup gerarchica: sequenze condivise di riferimenti (metadati)
+    uint64_t seq_min_gain = 256;              // byte netti minimi perche' un nodo si crei
     double relayout_min_jump = 10.0;          // percentuale di salti fisici oltre la quale un gruppo si riordina
     double compact_min_dead = 25.0; unsigned compact_max_seg = 64;   // soglia di spazio morto per segmento, segmenti per periodo
     double period_s = 3600;
@@ -225,7 +228,7 @@ private:
     std::map<uint64_t, std::string> dd_verdict_;      // ultimo verdetto registrato per file (per non ripetere il log)
     size_t last_groups_ = 0;
     std::map<uint64_t, int> mail_group_;       // ino -> gruppo dell'ipergrafo (posta), per il riordino fisico
-    uint64_t relayout_sig_ = 0;
+    uint64_t relayout_sig_ = 0, seq_sig_ = 0;
     std::chrono::steady_clock::time_point last_scan_{};
     std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
     std::map<uint64_t, uint64_t> launch_sig_;
@@ -510,6 +513,44 @@ private:
         if (cfg_.groups != Mode::Off) groups_report();
         if (cfg_.compact != Mode::Off) maybe_compact();
         if (cfg_.relayout != Mode::Off) maybe_relayout();
+        if (cfg_.seqdedup != Mode::Off) maybe_seqdedup();
+    }
+
+    // Dedup gerarchica: i riferimenti di primo livello dei file archiviati si raccolgono in sequenze condivise (nodi annidati)
+    // dove la stessa successione di chunk ricorre. Cambia solo i metadati: i dati non si toccano.
+    void maybe_seqdedup() {
+        try {
+            std::vector<uint64_t> inos, gens;
+            std::vector<std::vector<hfs_ref_info>> lists;
+            uint64_t sig = 1469598103934665603ULL;
+            for (auto& [ino, t] : files_) {
+                if (!t.st.archived) continue;
+                th_.checkpoint();
+                auto gen = ctl_.stats(ino).gen;
+                auto refs = ctl_.file_refs(ino);
+                if (refs.size() < 2) continue;
+                sig = (sig ^ ino) * 1099511628211ULL; sig = (sig ^ refs.size()) * 1099511628211ULL;
+                for (auto& r : refs) sig = (sig ^ r.id) * 1099511628211ULL;
+                inos.push_back(ino); gens.push_back(gen); lists.push_back(std::move(refs));
+            }
+            if (inos.size() < 2 || sig == seq_sig_) return;
+            SeqOpts so; so.min_gain = cfg_.seq_min_gain;
+            auto P = seq_plan(lists, so);
+            unsigned deepest = 0; for (auto& n : P.nodes) deepest = std::max<unsigned>(deepest, n.depth);
+            if (P.nodes.empty()) { seq_sig_ = sig; log("dedup gerarchica: nessuna successione ripetuta che convenga (%zu file, %llu riferimenti)", inos.size(), (unsigned long long)P.refs_before); return; }
+            if (cfg_.seqdedup == Mode::Sim) {
+                log("SIMULA dedup gerarchica: %zu file, riferimenti %llu -> %llu, %zu nodi (profondita' massima %u), metadati risparmiati ~%lld byte",
+                    inos.size(), (unsigned long long)P.refs_before, (unsigned long long)P.refs_after, P.nodes.size(), deepest, (long long)P.net());
+                seq_sig_ = sig;
+                return;
+            }
+            auto r = seq_apply_plan(ctl_, inos, gens, P, [&] { th_.checkpoint(); });
+            seq_sig_ = 0;                           // lo stato e' cambiato: al prossimo periodo si rivaluta (di norma non c'e' piu' nulla da fare)
+            log("DEDUP GERARCHICA: %llu file, %llu operazioni, %llu nodi creati (piano: %zu nodi, riferimenti %llu -> %llu, ~%lld byte); file saltati %llu%s%s",
+                (unsigned long long)r.files, (unsigned long long)r.ops, (unsigned long long)r.nodes, P.nodes.size(), (unsigned long long)P.refs_before,
+                (unsigned long long)P.refs_after, (long long)P.net(), (unsigned long long)r.failed_files, r.last_error.empty() ? "" : ": ", r.last_error.c_str());
+            if (r.failed_files) seq_sig_ = sig;      // niente nuovi tentativi finche' non cambia qualcosa
+        } catch (const std::exception& e) { log("dedup gerarchica non riuscita: %s", e.what()); }
     }
 
     // Riordino fisico: i file archiviati che si leggono insieme (gruppo dell'ipergrafo per la posta, altrimenti la cartella)
@@ -662,6 +703,7 @@ static int usage() {
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
         "  --dedup off|sim|apply  --dedup-min-share PERCENTO  --dedup-min-kb KB   (dedup dei contenuti incomprimibili: chunk RAW, solo se convengono)\n"
+        "  --seqdedup off|sim|apply  --seq-min-gain BYTE   (dedup gerarchica: sequenze condivise di riferimenti fra i file archiviati; predefinito sim)\n"
         "  --relayout off|sim|apply  --relayout-min-jump PERCENTO   (riordino fisico: i file letti insieme uno dopo l'altro sul disco; predefinito off)\n"
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
@@ -698,6 +740,8 @@ int main(int argc, char** argv) try {
         else if (o == "--dedup") c.dedup = parse_mode(need());
         else if (o == "--dedup-min-share") c.dedup_min_share = atof(need().c_str());
         else if (o == "--dedup-min-kb") c.dedup_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
+        else if (o == "--seqdedup") c.seqdedup = parse_mode(need());
+        else if (o == "--seq-min-gain") c.seq_min_gain = strtoull(need().c_str(), nullptr, 0);
         else if (o == "--relayout") c.relayout = parse_mode(need());
         else if (o == "--relayout-min-jump") c.relayout_min_jump = atof(need().c_str());
         else if (o == "--compact") c.compact = parse_mode(need());

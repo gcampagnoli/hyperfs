@@ -679,17 +679,181 @@ static int chunk_deref(struct super_block *sb, u64 id)
 	}
 }
 
+
+/* ------------------------------------------------------------------ sequenze condivise (dedup gerarchica) */
+#define SEQ_BUF (sizeof(struct hfs_seq_item) + HFS_PACKED_MAX_REFS * sizeof(struct hfs_packed_ref))
+
+static inline bool ref_seq(const struct hfs_packed_ref *r) { return le32_to_cpu(r->len) & HFS_SEQ_FLAG; }
+static inline u32 ref_len(const struct hfs_packed_ref *r) { return le32_to_cpu(r->len) & ~HFS_SEQ_FLAG; }
+static inline struct hfs_packed_ref *seq_refs(u8 *buf) { return (struct hfs_packed_ref *)(buf + sizeof(struct hfs_seq_item)); }
+
+/* Legge e valida una sequenza (buf: SEQ_BUF byte). *n = numero di riferimenti. */
+static int seq_get(struct super_block *sb, u64 id, u8 *buf, u32 *n)
+{
+	struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, id);
+	const struct hfs_seq_item *h = (const void *)buf;
+	const struct hfs_packed_ref *r;
+	u64 sum = 0;
+	u32 len, i;
+	int ret = hfs_item_get(sb, &k, buf, SEQ_BUF, &len);
+
+	if (ret == -ENOENT || ret == -EOVERFLOW)
+		return -EUCLEAN;
+	if (ret)
+		return ret;
+	*n = le32_to_cpu(h->nrefs);
+	if (len < sizeof(*h) || *n < 2 || *n > HFS_SEQ_MAX_REFS || len != sizeof(*h) + *n * sizeof(*r) ||
+	    !h->depth || h->depth > HFS_SEQ_MAX_DEPTH || !le32_to_cpu(h->refs))
+		return -EUCLEAN;
+	r = seq_refs(buf);
+	for (i = 0; i < *n; i++)
+		sum += ref_len(&r[i]);
+	if (sum != le64_to_cpu(h->len) || sum > HFS_SEQ_FLAG - 1)
+		return -EUCLEAN;
+	return 0;
+}
+
+static int ref_release(struct super_block *sb, const struct hfs_packed_ref *r, u32 maxdepth);
+
+/* Toglie un riferimento a una sequenza; a zero la elimina e rilascia i figli. maxdepth = profondita' ammessa. */
+static int seq_deref(struct super_block *sb, u64 id, u32 maxdepth)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_seq_item *h;
+	u8 *buf;
+	u32 n, i, refs;
+	int ret;
+
+	if (!maxdepth)
+		return -EUCLEAN;
+	buf = kmalloc(SEQ_BUF, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	h = (void *)buf;
+	ret = seq_get(sb, id, buf, &n);
+	if (ret)
+		goto out;
+	if (h->depth > maxdepth) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	refs = le32_to_cpu(h->refs);
+	sbi->st_seq_refs--;
+	if (--refs) {
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, id);
+
+		h->refs = cpu_to_le32(refs);
+		ret = hfs_item_replace(sb, &k, buf, sizeof(*h) + n * sizeof(struct hfs_packed_ref));
+	} else {
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, id);
+
+		ret = hfs_item_delete(sb, &k);
+		sbi->st_seqs--;
+		for (i = 0; i < n && !ret; i++)
+			ret = ref_release(sb, &seq_refs(buf)[i], h->depth - 1);
+	}
+out:
+	kfree(buf);
+	return ret;
+}
+
+/* Rilascia un riferimento (a chunk o a sequenza) di un file o di una sequenza. */
+static int ref_release(struct super_block *sb, const struct hfs_packed_ref *r, u32 maxdepth)
+{
+	if (!ref_seq(r))
+		return chunk_deref(sb, le64_to_cpu(r->id));
+	return seq_deref(sb, le64_to_cpu(r->id), maxdepth);
+}
+
+/* Aggiunge al vettore i chunk (appiattiti) di un riferimento. */
+struct flat {
+	struct hfs_packed_ref *refs;
+	u32 n, cap;
+};
+
+static int flat_ref(struct super_block *sb, const struct hfs_packed_ref *r, u32 maxdepth, struct flat *o);
+
+static int flat_add(struct flat *o, const struct hfs_packed_ref *r)
+{
+	if (o->n == o->cap) {
+		u32 ncap = o->cap ? o->cap * 2 : 1024;
+		void *nv = kvmalloc_array(ncap, sizeof(*o->refs), GFP_NOFS);
+
+		if (!nv)
+			return -ENOMEM;
+		if (o->refs)
+			memcpy(nv, o->refs, (size_t)o->n * sizeof(*o->refs));
+		kvfree(o->refs);
+		o->refs = nv;
+		o->cap = ncap;
+	}
+	o->refs[o->n++] = *r;
+	return 0;
+}
+
+static int flat_ref(struct super_block *sb, const struct hfs_packed_ref *r, u32 maxdepth, struct flat *o)
+{
+	struct hfs_seq_item *h;
+	u8 *buf;
+	u32 n, i;
+	int ret;
+
+	if (!ref_seq(r))
+		return flat_add(o, r);
+	if (!maxdepth)
+		return -EUCLEAN;
+	buf = kmalloc(SEQ_BUF, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	h = (void *)buf;
+	ret = seq_get(sb, le64_to_cpu(r->id), buf, &n);
+	if (!ret && (h->depth > maxdepth || le64_to_cpu(h->len) != ref_len(r)))
+		ret = -EUCLEAN;
+	for (i = 0; i < n && !ret; i++)
+		ret = flat_ref(sb, &seq_refs(buf)[i], h->depth - 1, o);
+	kfree(buf);
+	return ret;
+}
+
+/* Nuovo seq_id: l'ultimo piu' uno. */
+static int seq_new_id(struct super_block *sb, u64 *id)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, ~0ULL);
+	const void *data;
+	u32 len;
+	int ret;
+
+	*id = 1;
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_le(&c, &want);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+	if (!ret && le64_to_cpu(key.objectid) == HFS_CHUNK_OBJ && key.type == HFS_SEQ_ITEM)
+		*id = le64_to_cpu(key.offset) + 1;
+	if (ret == -ENOENT)
+		ret = 0;
+	hfs_cursor_release(&c);
+	return ret;
+}
+
 /* ------------------------------------------------------------------ elementi PACKED di un file */
 struct pfile {
 	struct hfs_packed_ref *refs;
 	u64 *offs;			/* offset di ogni elemento */
 	u32 *nrefs;			/* riferimenti di ogni elemento */
 	u32 nr, ni, cap_r, cap_i, cap_n;
+	u32 nseq;			/* riferimenti di primo livello che sono sequenze */
 	u64 total;
+	struct hfs_packed_ref *flat;	/* chunk in ordine, sequenze espanse (vedi pfile_flatten); == refs se nseq == 0 */
+	u32 nflat;
 };
 
 static void pfile_free(struct pfile *f)
 {
+	if (f->flat != f->refs)
+		kvfree(f->flat);
+	f->flat = NULL;
 	kvfree(f->refs);
 	kvfree(f->offs);
 	kvfree(f->nrefs);
@@ -761,9 +925,15 @@ static int pfile_collect(struct super_block *sb, u64 ino, u8 ktype, struct pfile
 			break;
 		for (i = 0; i < n; i++) {
 			const struct hfs_packed_ref *r = (const void *)((const u8 *)data + sizeof(*pe) + i * sizeof(*r));
-			u32 l = le32_to_cpu(r->len);
+			u32 l = ref_len(r);
 
-			if (!l || l > HFS_MAX_CHUNK) {
+			if (ref_seq(r)) {
+				if (ktype != HFS_FILE_EXTENT_ITEM || l < 2) {
+					ret = -EUCLEAN;
+					goto out;
+				}
+				f->nseq++;
+			} else if (!l || l > HFS_MAX_CHUNK) {
 				ret = -EUCLEAN;
 				goto out;
 			}
@@ -785,6 +955,29 @@ out:
 	if (ret)
 		pfile_free(f);
 	return ret;
+}
+
+/* Prepara f->flat/nflat: i chunk del file in ordine, con le sequenze espanse. */
+static int pfile_flatten(struct super_block *sb, struct pfile *f)
+{
+	struct flat o = {};
+	u32 i;
+	int ret = 0;
+
+	if (!f->nseq) {
+		f->flat = f->refs;
+		f->nflat = f->nr;
+		return 0;
+	}
+	for (i = 0; i < f->nr && !ret; i++)
+		ret = flat_ref(sb, &f->refs[i], HFS_SEQ_MAX_DEPTH, &o);
+	if (ret) {
+		kvfree(o.refs);
+		return ret;
+	}
+	f->flat = o.refs;
+	f->nflat = o.n;
+	return 0;
 }
 
 /* Il primo elemento di estensione dell'inode e' PACKED? (tutti gli elementi di un file hanno lo stesso tipo) */
@@ -827,7 +1020,7 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 		ret = hfs_item_delete(sb, &k);
 	}
 	for (i = 0; i < f.nr && !ret; i++)
-		ret = chunk_deref(sb, le64_to_cpu(f.refs[i].id));
+		ret = ref_release(sb, &f.refs[i], HFS_SEQ_MAX_DEPTH);
 	if (!ret && sbi->st_packed_files)
 		sbi->st_packed_files--;
 	pfile_free(&f);
@@ -853,7 +1046,7 @@ int hfs_stage_drop(struct super_block *sb, u64 ino)
 		ret = hfs_item_delete(sb, &k);
 	}
 	for (i = 0; i < f.nr && !ret; i++)
-		ret = chunk_deref(sb, le64_to_cpu(f.refs[i].id));
+		ret = ref_release(sb, &f.refs[i], HFS_SEQ_MAX_DEPTH);
 	pfile_free(&f);
 	return ret;
 }
@@ -1054,6 +1247,7 @@ static int packed_locate(struct super_block *sb, u64 ino, u64 pos, u64 *id, u64 
 	struct hfs_cursor c;
 	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, pos);
 	const struct hfs_packed_extent *pe;
+	struct hfs_packed_ref cur;
 	const void *data;
 	u32 len, n, i;
 	u64 acc;
@@ -1078,18 +1272,61 @@ static int packed_locate(struct super_block *sb, u64 ino, u64 pos, u64 *id, u64 
 	acc = le64_to_cpu(key.offset);
 	for (i = 0; i < n; i++) {
 		const struct hfs_packed_ref *r = (const void *)((const u8 *)data + sizeof(*pe) + i * sizeof(*r));
-		u32 l = le32_to_cpu(r->len);
+		u32 l = ref_len(r);
 
 		if (pos < acc + l) {
-			*id = le64_to_cpu(r->id);
-			*cstart = acc;
-			*clen = l;
+			cur = *r;
 			ret = 0;
-			goto out;
+			goto found;
 		}
 		acc += l;
 	}
 	ret = -ENOENT;
+	goto out;
+found:
+	hfs_cursor_release(&c);
+	/* discesa nelle sequenze (al massimo HFS_SEQ_MAX_DEPTH livelli) */
+	if (ref_seq(&cur)) {
+		u8 *buf = kmalloc(SEQ_BUF, GFP_NOFS);
+		u32 maxd = HFS_SEQ_MAX_DEPTH;
+
+		if (!buf)
+			return -ENOMEM;
+		while (ref_seq(&cur) && !ret) {
+			const struct hfs_seq_item *h = (const void *)buf;
+			u32 sn, j;
+			bool hit = false;
+
+			ret = seq_get(sb, le64_to_cpu(cur.id), buf, &sn);
+			if (ret)
+				break;
+			if (h->depth > maxd || le64_to_cpu(h->len) != ref_len(&cur)) {
+				ret = -EUCLEAN;
+				break;
+			}
+			maxd = h->depth - 1;
+			for (j = 0; j < sn; j++) {
+				const struct hfs_packed_ref *r = &seq_refs(buf)[j];
+				u32 l = ref_len(r);
+
+				if (pos < acc + l) {
+					cur = *r;
+					hit = true;
+					break;
+				}
+				acc += l;
+			}
+			if (!hit)
+				ret = -EUCLEAN;
+		}
+		kfree(buf);
+		if (ret)
+			return ret;
+	}
+	*id = le64_to_cpu(cur.id);
+	*cstart = acc;
+	*clen = ref_len(&cur);
+	return 0;
 out:
 	hfs_cursor_release(&c);
 	return ret;
@@ -1249,14 +1486,17 @@ int hfs_unpack_inode(struct inode *inode)
 		ret = -EUCLEAN;
 		goto out_end;
 	}
+	ret = pfile_flatten(sb, &f);
+	if (ret)
+		goto out_end;
 	/* fase 1: decomprime e scrive i blocchi nuovi (nessuna modifica all'albero) */
 	{
 		u32 fill = 0;
 
-		for (i = 0; i < f.nr && !ret; i++) {
-			u32 l = le32_to_cpu(f.refs[i].len), off = 0;
+		for (i = 0; i < f.nflat && !ret; i++) {
+			u32 l = le32_to_cpu(f.flat[i].len), off = 0;
 
-			ret = chunk_get(sb, le64_to_cpu(f.refs[i].id), &ci);
+			ret = chunk_get(sb, le64_to_cpu(f.flat[i].id), &ci);
 			if (ret == -ENOENT)
 				ret = -EUCLEAN;
 			if (!ret && le32_to_cpu(ci.raw_len) != l)
@@ -2526,16 +2766,19 @@ static int do_file_chunks(struct super_block *sb, void __user *arg)
 	}
 	if (ret)
 		goto done;
-	fc.total = f.nr;
-	for (i = fc.skip; i < f.nr && n < fc.max; i++, n++) {
+	ret = pfile_flatten(sb, &f);
+	if (ret)
+		goto done;
+	fc.total = f.nflat;
+	for (i = fc.skip; i < f.nflat && n < fc.max; i++, n++) {
 		struct hfs_chunk_item ci;
 
-		ret = chunk_get(sb, le64_to_cpu(f.refs[i].id), &ci);
+		ret = chunk_get(sb, le64_to_cpu(f.flat[i].id), &ci);
 		if (ret) {
 			ret = ret == -ENOENT ? -EUCLEAN : ret;
 			break;
 		}
-		out[n].id = le64_to_cpu(f.refs[i].id);
+		out[n].id = le64_to_cpu(f.flat[i].id);
 		out[n].raw_len = le32_to_cpu(ci.raw_len);
 		out[n].comp_len = le32_to_cpu(ci.comp_len);
 		out[n].refs = le32_to_cpu(ci.refs);
@@ -2554,11 +2797,469 @@ done:
 	return ret;
 }
 
+
+/* ------------------------------------------------------------------ dedup gerarchica: FILE_REFS e SEQ_APPLY */
+static int do_file_refs(struct super_block *sb, void __user *arg)
+{
+	struct hfs_ioc_file_chunks fc;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_ref_info *out;
+	struct pfile f = {};
+	u64 i;
+	u32 n = 0;
+	int ret;
+
+	if (copy_from_user(&fc, arg, sizeof(fc)))
+		return -EFAULT;
+	if (!fc.max || fc.max > 8192)
+		return -EINVAL;
+	out = kvcalloc(fc.max, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	fc.total = 0;
+	down_read(&sbi->tree_lock);
+	ret = pfile_collect(sb, fc.ino, HFS_FILE_EXTENT_ITEM, &f);
+	if (ret == -ENOENT) {
+		ret = 0;
+		goto done;
+	}
+	if (ret)
+		goto done;
+	fc.total = f.nr;
+	for (i = fc.skip; i < f.nr && n < fc.max; i++, n++) {
+		const struct hfs_packed_ref *r = &f.refs[i];
+
+		out[n].id = le64_to_cpu(r->id);
+		out[n].len = ref_len(r);
+		if (ref_seq(r)) {
+			u8 *buf = kmalloc(SEQ_BUF, GFP_NOFS);
+			u32 sn;
+
+			if (!buf) {
+				ret = -ENOMEM;
+				break;
+			}
+			ret = seq_get(sb, out[n].id, buf, &sn);
+			if (!ret) {
+				out[n].kind = HFS_REF_SEQ;
+				out[n].depth = ((struct hfs_seq_item *)buf)->depth;
+				out[n].refs = le32_to_cpu(((struct hfs_seq_item *)buf)->refs);
+			}
+			kfree(buf);
+		} else {
+			struct hfs_chunk_item ci;
+
+			ret = chunk_get(sb, out[n].id, &ci);
+			if (ret == -ENOENT)
+				ret = -EUCLEAN;
+			if (!ret)
+				out[n].refs = le32_to_cpu(ci.refs);
+		}
+		if (ret)
+			break;
+	}
+done:
+	up_read(&sbi->tree_lock);
+	pfile_free(&f);
+	fc.nret = n;
+	if (!ret && (copy_to_user(u64_to_user_ptr(fc.buf), out, n * sizeof(*out)) || copy_to_user(arg, &fc, sizeof(fc))))
+		ret = -EFAULT;
+	kvfree(out);
+	return ret;
+}
+
+/*
+ * Stessa successione di chunk (id e lunghezza)? Confronto a flussi, senza materializzare le liste: ogni flusso e' un elenco
+ * di riferimenti (livello 0, in memoria) con discesa nelle sequenze (livelli 1..HFS_SEQ_MAX_DEPTH, letti dall'albero).
+ */
+struct fcur {
+	const struct hfs_packed_ref *r0;
+	u32 n0;
+	u8 *buf[HFS_SEQ_MAX_DEPTH + 1];
+	u32 n[HFS_SEQ_MAX_DEPTH + 1], i[HFS_SEQ_MAX_DEPTH + 1], maxd[HFS_SEQ_MAX_DEPTH + 1];
+	int top;
+};
+
+static void fcur_free(struct fcur *c)
+{
+	int k;
+
+	for (k = 1; k < ARRAY_SIZE(c->buf); k++)
+		kfree(c->buf[k]);
+}
+
+static void fcur_start(struct fcur *c, const struct hfs_packed_ref *r, u32 n)
+{
+	memset(c, 0, sizeof(*c));
+	c->r0 = r;
+	c->n[0] = n;
+	c->maxd[0] = HFS_SEQ_MAX_DEPTH;
+}
+
+static int fcur_push(struct super_block *sb, struct fcur *c, const struct hfs_packed_ref *r, u32 maxd)
+{
+	struct hfs_seq_item *h;
+	int k = c->top + 1;
+	int ret;
+
+	if (k > HFS_SEQ_MAX_DEPTH || !maxd)
+		return -EUCLEAN;
+	if (!c->buf[k]) {
+		c->buf[k] = kmalloc(SEQ_BUF, GFP_NOFS);
+		if (!c->buf[k])
+			return -ENOMEM;
+	}
+	h = (void *)c->buf[k];
+	ret = seq_get(sb, le64_to_cpu(r->id), c->buf[k], &c->n[k]);
+	if (ret)
+		return ret;
+	if (h->depth > maxd || le64_to_cpu(h->len) != ref_len(r))
+		return -EUCLEAN;
+	c->top = k;
+	c->i[k] = 0;
+	c->maxd[k] = h->depth - 1;
+	return 0;
+}
+
+/* Prossimo chunk del flusso: 0 con *out valorizzato, 1 a fine flusso, <0 errore. */
+static int fcur_next(struct super_block *sb, struct fcur *c, struct hfs_packed_ref *out)
+{
+	for (;;) {
+		const struct hfs_packed_ref *r;
+		int k = c->top, ret;
+
+		if (c->i[k] >= c->n[k]) {
+			if (!k)
+				return 1;
+			c->top--;
+			continue;
+		}
+		r = (k ? seq_refs(c->buf[k]) : c->r0) + c->i[k]++;
+		if (!ref_seq(r)) {
+			*out = *r;
+			return 0;
+		}
+		ret = fcur_push(sb, c, r, c->maxd[k]);
+		if (ret)
+			return ret;
+	}
+}
+
+/* La sequenza seq_id e refs[0..n) del file danno la stessa successione di chunk? */
+static int seq_equal(struct super_block *sb, u64 seq_id, const struct hfs_packed_ref *refs, u32 n, bool *same)
+{
+	struct fcur a, b;
+	struct hfs_seq_item *h;
+	struct hfs_packed_ref ra, rb;
+	u8 *tmp = kmalloc(SEQ_BUF, GFP_NOFS);
+	u32 an;
+	int ea, eb, ret;
+
+	*same = false;
+	if (!tmp)
+		return -ENOMEM;
+	ret = seq_get(sb, seq_id, tmp, &an);
+	if (ret) {
+		kfree(tmp);
+		return ret;
+	}
+	h = (void *)tmp;
+	fcur_start(&a, seq_refs(tmp), an);
+	a.maxd[0] = h->depth - 1;
+	fcur_start(&b, refs, n);
+	for (;;) {
+		ea = fcur_next(sb, &a, &ra);
+		if (ea < 0) {
+			ret = ea;
+			break;
+		}
+		eb = fcur_next(sb, &b, &rb);
+		if (eb < 0) {
+			ret = eb;
+			break;
+		}
+		if (ea || eb) {
+			*same = ea && eb;
+			break;
+		}
+		if (ra.id != rb.id || ref_len(&ra) != ref_len(&rb))
+			break;
+	}
+	fcur_free(&a);
+	fcur_free(&b);
+	kfree(tmp);
+	return ret;
+}
+
+/* Profondita' e lunghezza di un elenco di riferimenti da raccogliere in una sequenza. */
+static int seq_measure(struct super_block *sb, const struct hfs_packed_ref *r, u32 n, u8 *depth, u64 *len)
+{
+	u32 i;
+	u8 d = 0;
+	u64 sum = 0;
+
+	for (i = 0; i < n; i++) {
+		sum += ref_len(&r[i]);
+		if (ref_seq(&r[i])) {
+			u8 *buf = kmalloc(SEQ_BUF, GFP_NOFS);
+			u32 sn;
+			int ret;
+
+			if (!buf)
+				return -ENOMEM;
+			ret = seq_get(sb, le64_to_cpu(r[i].id), buf, &sn);
+			if (!ret)
+				d = max_t(u8, d, ((struct hfs_seq_item *)buf)->depth);
+			kfree(buf);
+			if (ret)
+				return ret;
+		}
+	}
+	if (d >= HFS_SEQ_MAX_DEPTH || sum >= HFS_SEQ_FLAG)
+		return -E2BIG;
+	*depth = d + 1;
+	*len = sum;
+	return 0;
+}
+
+static int do_seq_apply(struct super_block *sb, void __user *arg)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_ioc_seq_apply sa;
+	struct hfs_seq_op *ops;
+	struct hfs_packed_ref *v = NULL;
+	struct pfile f = {};
+	struct inode *inode;
+	u32 nv, k, i, done = 0;
+	bool began = false, dirty = false, locked = false, mut = false;
+	int ret, soft = 0;
+
+	if (copy_from_user(&sa, arg, sizeof(sa)))
+		return -EFAULT;
+	if (!sa.nops || sa.nops > HFS_SEQ_OPS_MAX)
+		return -EINVAL;
+	if (sb_rdonly(sb))
+		return -EROFS;
+	ops = memdup_user(u64_to_user_ptr(sa.ops), sa.nops * sizeof(*ops));
+	if (IS_ERR(ops))
+		return PTR_ERR(ops);
+	inode = hfs_get_reg(sb, sa.ino);
+	if (IS_ERR(inode)) {
+		kvfree(ops);
+		return PTR_ERR(inode);
+	}
+	inode_lock(inode);
+	ret = -EINVAL;
+	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PACKED)
+		goto out;
+	ret = -ESTALE;
+	if (HFS_I(inode)->gen != sa.expect_gen)
+		goto out;
+	ret = -EBUSY;
+	if (atomic_read(&HFS_I(inode)->opens))
+		goto out;
+	mutex_lock(&HFS_I(inode)->pack_lock);
+	locked = true;
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	began = true;
+	ret = pfile_collect(sb, sa.ino, HFS_FILE_EXTENT_ITEM, &f);
+	if (ret == -ENOENT)
+		ret = -EUCLEAN;
+	if (ret)
+		goto out;
+	/* vettore di lavoro: i riferimenti di primo livello; ogni operazione lo accorcia */
+	nv = f.nr;
+	v = kvmalloc_array(max_t(u32, nv, 1), sizeof(*v), GFP_NOFS);
+	if (!v) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memcpy(v, f.refs, (size_t)nv * sizeof(*v));
+	for (k = 0; k < sa.nops; k++) {
+		struct hfs_seq_op *op = &ops[k];
+		struct hfs_packed_ref nr;
+		u64 sid;
+
+		mut = false;
+		if (op->count < 2 || (u64)op->start + op->count > nv) {
+			ret = -EINVAL;
+			goto fail;
+		}
+		if (!op->seq_id) {
+			u8 *buf, depth;
+			struct hfs_seq_item *h;
+			struct hfs_key key;
+			u64 len;
+
+			if (op->count > HFS_SEQ_MAX_REFS) {
+				ret = -E2BIG;
+				goto fail;
+			}
+			ret = seq_measure(sb, &v[op->start], op->count, &depth, &len);
+			if (ret)
+				goto fail;
+			buf = kzalloc(SEQ_BUF, GFP_NOFS);
+			if (!buf) {
+				ret = -ENOMEM;
+				goto fail;
+			}
+			h = (void *)buf;
+			h->refs = cpu_to_le32(1);
+			h->nrefs = cpu_to_le32(op->count);
+			h->len = cpu_to_le64(len);
+			h->depth = depth;
+			memcpy(seq_refs(buf), &v[op->start], op->count * sizeof(*v));
+			ret = seq_new_id(sb, &sid);
+			mut = true;
+			if (!ret) {
+				key = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, sid);
+				ret = hfs_item_insert(sb, &key, buf, sizeof(*h) + op->count * sizeof(*v));
+			}
+			kfree(buf);
+			if (ret)
+				goto fail;
+			sbi->st_seqs++;
+			sbi->st_seq_refs++;
+			op->out_id = (u32)sid;
+			if (sid > U32_MAX) {
+				ret = -EOVERFLOW;
+				goto fail;
+			}
+			nr.id = cpu_to_le64(sid);
+			nr.len = cpu_to_le32(HFS_SEQ_FLAG | (u32)len);
+			/* i figli passano dal file alla sequenza: i conteggi dei chunk non cambiano */
+		} else {
+			u8 *buf = kmalloc(SEQ_BUF, GFP_NOFS);
+			struct hfs_seq_item *h;
+			struct hfs_key key;
+			bool same;
+			u32 sn;
+
+			if (!buf) {
+				ret = -ENOMEM;
+				goto fail;
+			}
+			sid = op->seq_id;
+			ret = seq_get(sb, sid, buf, &sn);
+			if (!ret)
+				ret = seq_equal(sb, sid, &v[op->start], op->count, &same);
+			if (!ret && !same)
+				ret = -EINVAL;
+			if (ret) {
+				kfree(buf);
+				goto fail;
+			}
+			h = (void *)buf;
+			/* un riferimento in piu' alla sequenza prima di rilasciare quelli dei figli (non puo' arrivare a zero) */
+			h->refs = cpu_to_le32(le32_to_cpu(h->refs) + 1);
+			mut = true;
+			key = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, sid);
+			ret = hfs_item_replace(sb, &key, buf, sizeof(*h) + sn * sizeof(*v));
+			nr.id = cpu_to_le64(sid);
+			nr.len = cpu_to_le32(HFS_SEQ_FLAG | (u32)le64_to_cpu(h->len));
+			kfree(buf);
+			if (ret)
+				goto fail;
+			sbi->st_seq_refs++;
+			for (i = 0; i < op->count && !ret; i++)
+				ret = ref_release(sb, &v[op->start + i], HFS_SEQ_MAX_DEPTH);
+			if (ret)
+				goto fail;
+			op->out_id = (u32)sid;
+		}
+		dirty = true;
+		v[op->start] = nr;
+		memmove(&v[op->start + 1], &v[op->start + op->count], (size_t)(nv - op->start - op->count) * sizeof(*v));
+		nv -= op->count - 1;
+		done++;
+	}
+	goto rewrite;
+fail:
+	/*
+	 * Un'operazione rifiutata prima di toccare l'albero (indici, conteggi, successione diversa) non e' un guasto: si
+	 * tengono quelle gia' eseguite (ognuna lascia l'albero coerente) e si riporta l'errore. Dopo una modifica parziale
+	 * dell'albero invece il volume passa in sola lettura.
+	 */
+	if (mut || (ret != -EINVAL && ret != -E2BIG)) {
+		hfs_abort(sb, "SEQ_APPLY", ret);
+		goto out;
+	}
+	soft = ret;
+rewrite:
+	ret = 0;
+	if (!dirty)
+		goto out;
+	/* riscrive gli elementi PACKED del file, ricompattati a HFS_PACKED_MAX_REFS riferimenti ciascuno */
+	for (i = 0; i < f.ni && !ret; i++) {
+		struct hfs_key kk = hfs_mkkey(sa.ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
+
+		ret = hfs_item_delete(sb, &kk);
+	}
+	for (i = 0; i < nv && !ret;) {
+		u32 n = min_t(u32, HFS_PACKED_MAX_REFS, nv - i), j;
+		u64 len = 0, off = 0;
+		u8 *item = kmalloc(sizeof(struct hfs_packed_extent) + HFS_PACKED_MAX_REFS * sizeof(*v), GFP_NOFS);
+		struct hfs_packed_extent *pe = (void *)item;
+		struct hfs_key kk;
+
+		if (!item) {
+			ret = -ENOMEM;
+			break;
+		}
+		for (j = 0; j < i; j++)
+			off += ref_len(&v[j]);
+		for (j = 0; j < n; j++)
+			len += ref_len(&v[i + j]);
+		memset(pe, 0, sizeof(*pe));
+		pe->kind = HFS_EXT_PACKED;
+		pe->nrefs = cpu_to_le32(n);
+		pe->len = cpu_to_le64(len);
+		memcpy(item + sizeof(*pe), &v[i], n * sizeof(*v));
+		kk = hfs_mkkey(sa.ino, HFS_FILE_EXTENT_ITEM, off);
+		ret = hfs_item_insert(sb, &kk, item, sizeof(*pe) + n * sizeof(*v));
+		kfree(item);
+		i += n;
+	}
+	if (!ret) {
+		HFS_SB(sb)->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_SEQ);
+		sbi->txn_dirty = true;
+	}
+	if (ret)
+		hfs_abort(sb, "SEQ_APPLY riscrittura", ret);
+out:
+	if (began)
+		hfs_end(sb);
+	if (!ret)
+		ret = soft;
+	if (locked)
+		mutex_unlock(&HFS_I(inode)->pack_lock);
+	inode_unlock(inode);
+	iput(inode);
+	pfile_free(&f);
+	kvfree(v);
+	sa.done = done;
+	sa.nrefs_after = nv;
+	if (done && (!ret || ret == -EINVAL || ret == -E2BIG)) {
+		if (copy_to_user(u64_to_user_ptr(sa.ops), ops, sa.nops * sizeof(*ops)))
+			ret = -EFAULT;
+	}
+	if (copy_to_user(arg, &sa, sizeof(sa)) && !ret)
+		ret = -EFAULT;
+	kvfree(ops);
+	return ret;
+}
+
 long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg)
 {
 	switch (cmd) {
 	case HYPERFS_IOC_FILE_CHUNKS:
 		return do_file_chunks(sb, arg);
+	case HYPERFS_IOC_FILE_REFS:
+		return do_file_refs(sb, arg);
+	case HYPERFS_IOC_SEQ_APPLY:
+		return do_seq_apply(sb, arg);
 	case HYPERFS_IOC_PACK:
 		return do_pack(sb, arg);
 	case HYPERFS_IOC_UNPACK:

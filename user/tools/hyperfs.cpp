@@ -367,7 +367,10 @@ struct Fsck {
         std::map<u64, hfs_chunk_item> chunks;           // foglia PACKED
         std::map<u64, hfs_segment_item> segs;
         std::map<u64, hfs_dict_item> dicts;
-        std::map<u64, u64> chunk_refs;                  // riferimenti contati dagli elementi PACKED
+        std::map<u64, u64> chunk_refs;                  // riferimenti contati dagli elementi PACKED e dalle sequenze
+        std::map<u64, u64> seq_cnt;                     // riferimenti alle sequenze (da file e da altre sequenze)
+        struct Seq { hfs_seq_item h; std::vector<hfs_packed_ref> refs; };
+        std::map<u64, Seq> seqs;                        // dedup gerarchica
         std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> packed;   // ino -> (offset, riferimenti)
         std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> staged;   // archiviazione a campate in corso
         struct DE { u64 dir, ino; u8 ftype; };
@@ -397,9 +400,9 @@ struct Fsck {
                     if (!pe.nrefs || pe.nrefs > HFS_PACKED_MAX_REFS || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) { err("estensione PACKED di " + std::to_string(k.objectid) + ": lunghezza errata"); break; }
                     std::vector<hfs_packed_ref> v(pe.nrefs);
                     std::memcpy(v.data(), d.data() + sizeof pe, pe.nrefs * sizeof(hfs_packed_ref));
-                    u64 sum = 0; for (auto& r : v) sum += r.len;
+                    u64 sum = 0; for (auto& r : v) sum += r.len & ~HFS_SEQ_FLAG;
                     if (sum != pe.len) err("estensione PACKED di " + std::to_string(k.objectid) + ": len diversa dalla somma dei chunk");
-                    for (auto& r : v) chunk_refs[r.id]++;
+                    for (auto& r : v) { if (r.len & HFS_SEQ_FLAG) seq_cnt[r.id]++; else chunk_refs[r.id]++; }
                     packed[k.objectid].push_back({k.offset, std::move(v)});
                     break;
                 }
@@ -415,7 +418,7 @@ struct Fsck {
                 if (pe.kind != HFS_EXT_PACKED || !pe.nrefs || pe.nrefs > HFS_PACKED_MAX_REFS || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) { err("elemento STAGE di " + std::to_string(k.objectid) + ": lunghezza errata"); break; }
                 std::vector<hfs_packed_ref> v(pe.nrefs);
                 std::memcpy(v.data(), d.data() + sizeof pe, pe.nrefs * sizeof(hfs_packed_ref));
-                u64 sum = 0; for (auto& r : v) sum += r.len;
+                u64 sum = 0; for (auto& r : v) { sum += r.len; if (r.len & HFS_SEQ_FLAG) err("elemento STAGE di " + std::to_string(k.objectid) + ": contiene una sequenza"); }
                 if (sum != pe.len) err("elemento STAGE di " + std::to_string(k.objectid) + ": len diversa dalla somma dei chunk");
                 for (auto& r : v) chunk_refs[r.id]++;
                 staged[k.objectid].push_back({k.offset, std::move(v)});
@@ -427,6 +430,16 @@ struct Fsck {
                 hfs_chunk_item ci; std::memcpy(&ci, d.data(), sizeof ci);
                 if (chunk_id(ci.hash) != k.offset) err("chunk " + std::to_string(k.offset) + ": id diverso dall'impronta");
                 chunks[k.offset] = ci; break;
+            case HFS_SEQ_ITEM: {
+                if (k.objectid != HFS_CHUNK_OBJ || !k.offset || d.size() < sizeof(hfs_seq_item)) { err("elemento SEQ malformato"); break; }
+                Seq sq; std::memcpy(&sq.h, d.data(), sizeof sq.h);
+                if (sq.h.nrefs < 2 || sq.h.nrefs > HFS_SEQ_MAX_REFS || d.size() != sizeof sq.h + u64(sq.h.nrefs) * sizeof(hfs_packed_ref)) { err("sequenza " + std::to_string(k.offset) + ": lunghezza errata"); break; }
+                sq.refs.resize(sq.h.nrefs);
+                std::memcpy(sq.refs.data(), d.data() + sizeof sq.h, sq.h.nrefs * sizeof(hfs_packed_ref));
+                for (auto& r : sq.refs) { if (r.len & HFS_SEQ_FLAG) seq_cnt[r.id]++; else chunk_refs[r.id]++; }
+                seqs[k.offset] = std::move(sq);
+                break;
+            }
             case HFS_DICT_ITEM:
                 if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_dict_item) || !k.offset || k.offset > 0xffff) { err("elemento DICT malformato"); break; }
                 hfs_dict_item di; std::memcpy(&di, d.data(), sizeof di); dicts[k.offset] = di; break;
@@ -510,7 +523,13 @@ struct Fsck {
                 for (auto& [off, refs] : packed[ino]) {
                     if (off != pos) err(w + ": elementi PACKED non contigui (offset " + std::to_string(off) + " invece di " + std::to_string(pos) + ")");
                     for (auto& r : refs) {
-                        pos += r.len;
+                        pos += r.len & ~HFS_SEQ_FLAG;
+                        if (r.len & HFS_SEQ_FLAG) {
+                            auto s = seqs.find(r.id);
+                            if (s == seqs.end()) { err(w + ": riferimento a una sequenza inesistente " + std::to_string(r.id)); continue; }
+                            if (s->second.h.len != (r.len & ~HFS_SEQ_FLAG)) err(w + ": lunghezza del riferimento diversa da quella della sequenza " + std::to_string(r.id));
+                            continue;
+                        }
                         auto c = chunks.find(r.id);
                         if (c == chunks.end()) { err(w + ": riferimento a un chunk inesistente " + std::to_string(r.id)); continue; }
                         if (c->second.raw_len != r.len) err(w + ": lunghezza del riferimento diversa da quella del chunk " + std::to_string(r.id));
@@ -571,6 +590,29 @@ struct Fsck {
                     if (zid != di.zdict_id) err(w + ": DictID diverso dall'intestazione zstd");
                 } catch (Error& e) { err(w + ": " + e.what()); }
             }
+            if (!seqs.empty() && !(sb.feat_incompat & HFS_INCOMPAT_SEQ)) err("sequenze condivise ma il volume non dichiara la feature");
+            for (auto& [id, sq] : seqs) {
+                std::string w = "sequenza " + std::to_string(id);
+                u64 want = seq_cnt.count(id) ? seq_cnt[id] : 0, sum = 0; u32 depth = 0;
+                if (sq.h.refs != want) err(w + ": refs " + std::to_string(sq.h.refs) + " invece di " + std::to_string(want));
+                if (!want) err(w + ": nessun riferimento (dovrebbe essere stata eliminata)");
+                for (auto& r : sq.refs) {
+                    sum += r.len & ~HFS_SEQ_FLAG;
+                    if (r.len & HFS_SEQ_FLAG) {
+                        auto c = seqs.find(r.id);
+                        if (c == seqs.end()) { err(w + ": figlio sequenza inesistente " + std::to_string(r.id)); continue; }
+                        if (c->second.h.len != (r.len & ~HFS_SEQ_FLAG)) err(w + ": lunghezza del figlio " + std::to_string(r.id) + " diversa");
+                        if (c->second.h.depth >= sq.h.depth) err(w + ": profondita' non decrescente verso il figlio " + std::to_string(r.id));
+                        depth = std::max<u32>(depth, c->second.h.depth);
+                    } else {
+                        auto c = chunks.find(r.id);
+                        if (c == chunks.end()) { err(w + ": figlio chunk inesistente " + std::to_string(r.id)); continue; }
+                        if (c->second.raw_len != r.len) err(w + ": lunghezza del figlio chunk " + std::to_string(r.id) + " diversa");
+                    }
+                }
+                if (sum != sq.h.len) err(w + ": len " + std::to_string(sq.h.len) + " diversa dalla somma dei figli " + std::to_string(sum));
+                if (sq.h.depth != depth + 1 || sq.h.depth > HFS_SEQ_MAX_DEPTH) err(w + ": profondita' " + std::to_string(sq.h.depth) + " invece di " + std::to_string(depth + 1));
+            }
             for (auto& [id, ci] : chunks) {
                 std::string w = "chunk " + std::to_string(id);
                 u64 want = chunk_refs.count(id) ? chunk_refs[id] : 0;
@@ -598,6 +640,7 @@ struct Fsck {
             }
             u64 files = 0; for (auto& [ino, in] : inodes) if (in.leaf_type == HFS_LEAF_PACKED) files++;
             if (files || !chunks.empty()) printf("PACKED: %llu file, %zu chunk, %zu segmenti, %zu dizionari\n", (unsigned long long)files, chunks.size(), segs.size(), dicts.size());
+            if (!seqs.empty()) printf("sequenze condivise: %zu\n", seqs.size());
         }
         // raggiungibilita' delle directory
         for (auto& [ino, in] : inodes) {
@@ -722,6 +765,9 @@ static int cmd_dump(std::vector<std::string> a) {
         } else if (k.type == HFS_SEGMENT_ITEM && d.size() == sizeof(hfs_segment_item)) {
             hfs_segment_item g; std::memcpy(&g, d.data(), sizeof g);
             printf("  SEGMENT nblocks=%u live=%u used=%u", g.nblocks, g.live, g.used);
+        } else if (k.type == HFS_SEQ_ITEM && d.size() >= sizeof(hfs_seq_item)) {
+            hfs_seq_item h; std::memcpy(&h, d.data(), sizeof h);
+            printf("  SEQ refs=%u figli=%u len=%llu profondita'=%u", h.refs, h.nrefs, (unsigned long long)h.len, h.depth);
         } else if (k.type == HFS_STAGE_ITEM && d.size() >= 16) {
             hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
             printf("  STAGE (archiviazione a campate) len=%llu chunk=%u", (unsigned long long)pe.len, pe.nrefs);

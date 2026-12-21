@@ -52,6 +52,7 @@ enum hfs_item_type {
 	HFS_CHUNK_ITEM		= 7,	/* chunk di contenuto (foglia PACKED): (HFS_CHUNK_OBJ, CHUNK, id) */
 	HFS_SEGMENT_ITEM	= 8,	/* segmento di blocchi che ospita i chunk: (HFS_CHUNK_OBJ, SEGMENT, blocco iniziale) */
 	HFS_DICT_ITEM		= 9,	/* dizionario zstd: (HFS_CHUNK_OBJ, DICT, dict_id) */
+	HFS_SEQ_ITEM		= 11,	/* sequenza condivisa di riferimenti: (HFS_CHUNK_OBJ, SEQ, seq_id) */
 	HFS_STAGE_ITEM		= 10,	/* archiviazione a campate in corso: (ino, STAGE, offset del primo chunk), come un elemento PACKED */
 };
 
@@ -254,6 +255,27 @@ struct hfs_packed_ref {
 	hfs_le32 len;		/* lunghezza decompressa del chunk */
 } __attribute__((packed));			/* 12 byte */
 
+/*
+ * Dedup gerarchica: una sequenza condivisa di riferimenti. Un riferimento di un elemento PACKED (o di un'altra sequenza) con
+ * il bit HFS_SEQ_FLAG in `len` non indica un chunk ma una sequenza: `id` e' il seq_id, la lunghezza (senza il bit) e' la
+ * somma delle lunghezze decompresse dei suoi figli. Elemento (HFS_CHUNK_OBJ, HFS_SEQ_ITEM, seq_id): intestazione + nrefs
+ * riferimenti (2..HFS_PACKED_MAX_REFS). `refs` = riferimenti alla sequenza (da file e da altre sequenze); a zero la
+ * sequenza si elimina e rilascia i figli. Ogni chunk figlio conta un riferimento per ciascuna sequenza che lo contiene.
+ * `depth` = 1 + profondita' massima dei figli sequenza (un figlio chunk vale 0), al massimo HFS_SEQ_MAX_DEPTH: la
+ * discesa in lettura e la ricorsione del rilascio sono limitate. Gli elementi STAGE non contengono sequenze.
+ */
+#define HFS_SEQ_FLAG		0x80000000u
+#define HFS_SEQ_MAX_DEPTH	4u
+#define HFS_SEQ_MAX_REFS	89u	/* 24 + 89 x 12 <= HFS_MAX_ITEM_DATA */
+struct hfs_seq_item {
+	hfs_le32 refs;
+	hfs_le32 nrefs;
+	hfs_le64 len;		/* byte decompressi coperti (< 2 GiB) */
+	hfs_u8   depth;
+	hfs_u8   pad[7];
+	/* nrefs x hfs_packed_ref */
+} __attribute__((packed));			/* 24 byte */
+
 struct hfs_packed_extent {
 	hfs_u8   kind;		/* HFS_EXT_PACKED */
 	hfs_u8   pad[3];
@@ -305,7 +327,8 @@ struct hfs_super_block {
 /* Feature incompat: il kernel rifiuta bit sconosciuti. */
 #define HFS_INCOMPAT_PACKED	(1u << 0)	/* il volume contiene (o ha contenuto) foglie PACKED */
 #define HFS_INCOMPAT_SNAPSHOT	(1u << 1)	/* il volume ha (o ha avuto) snapshot: i blocchi raggiungibili da uno snapshot non si liberano */
-#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT)
+#define HFS_INCOMPAT_SEQ	(1u << 2)	/* il volume ha (o ha avuto) nodi di sequenza condivisi nei riferimenti PACKED */
+#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ)
 #define HFS_ROCOMPAT_SUPP	0u
 
 /*

@@ -30,6 +30,7 @@ static int usage() {
         "  info | telemetry on|off | events [da] | stats <file> | class <file> <n>\n"
         "  swap <file> <file-appoggio> | promote <file> | drop-cache <file>\n"
         "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
+        "  refs <file> [-v] | seq-factor <file> <inizio> <n> [seq]   riferimenti di primo livello / fattorizzazione in sequenza\n"
         "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
         "  dict-add <file-dizionario> [etichetta] | dict-list | dict-del <id> | dict-get <id> <file>\n"
         "  compact [--min-dead <percento>] [--max-seg <n>] [--dry-run]   compatta i segmenti con molto spazio morto\n"
@@ -57,6 +58,7 @@ int main(int argc, char** argv) try {
         printf("letture di chunk: %llu, salti %llu, distanza totale %llu blocchi\n", (unsigned long long)i.rd_chunks, (unsigned long long)i.rd_seeks, (unsigned long long)i.rd_seek_blocks);
         printf("PACKED: %llu file, %llu chunk (%llu riferimenti), %llu byte decompressi, %llu memorizzati\n", (unsigned long long)i.packed_files,
                (unsigned long long)i.chunks, (unsigned long long)i.chunk_refs, (unsigned long long)i.chunk_raw_bytes, (unsigned long long)i.chunk_stored_bytes);
+        printf("sequenze condivise: %llu (%llu riferimenti)\n", (unsigned long long)i.seqs, (unsigned long long)i.seq_refs);
         printf("dizionari: %u (%llu byte)\n", i.dicts, (unsigned long long)i.dict_bytes);
         printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
                (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
@@ -318,6 +320,22 @@ int main(int argc, char** argv) try {
         size_t n = ZSTD_compress(z.data(), z.size(), fake.data(), fake.size(), 3); z.resize(n);
         try { c.chunk_recomp(v[0].id, 0, HFS_CODEC_ZSTD, z); printf("ERRORE: il kernel ha accettato una ricompressione falsa\n"); return 3; }
         catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
+    } else if (cmd == "refs") {
+        // refs <file>: riferimenti di primo livello (chunk e sequenze condivise)
+        uint64_t ino = Control::ino_of(path(3));
+        uint64_t nseq = 0, nchunk = 0;
+        for (auto& r : c.file_refs(ino)) {
+            if (r.kind == HFS_REF_SEQ) { nseq++; printf("SEQ   %llu len=%u profondita'=%u refs=%u\n", (unsigned long long)r.id, r.len, r.depth, r.refs); }
+            else { nchunk++; if (argc > 4) printf("CHUNK %016llx len=%u refs=%u\n", (unsigned long long)r.id, r.len, r.refs); }
+        }
+        printf("%llu chunk, %llu sequenze (primo livello)\n", (unsigned long long)nchunk, (unsigned long long)nseq);
+    } else if (cmd == "seq-factor") {
+        // seq-factor <file> <inizio> <quanti> [seq_id]: raggruppa refs[inizio, inizio+quanti) in una sequenza (nuova o esistente)
+        uint64_t ino = Control::ino_of(path(3));
+        std::vector<hfs_seq_op> ops(1); ops[0].start = (uint32_t)strtoul(path(4).c_str(), nullptr, 0); ops[0].count = (uint32_t)strtoul(path(5).c_str(), nullptr, 0);
+        ops[0].seq_id = argc > 6 ? (uint32_t)strtoul(path(6).c_str(), nullptr, 0) : 0;
+        int err = 0; uint32_t done = c.seq_apply(ino, c.stats(ino).gen, ops, &err);
+        printf("eseguite %u operazioni%s, sequenza %u\n", done, err ? " (rifiutata la successiva)" : "", ops[0].out_id);
     } else if (cmd == "unpack") {
         auto ino = Control::ino_of(path(3));
         c.unpack(ino, c.stats(ino).gen);

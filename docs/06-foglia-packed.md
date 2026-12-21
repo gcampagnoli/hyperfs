@@ -298,3 +298,58 @@ solo dopo il commit: basta non liberare i blocchi raggiungibili da uno snapshot 
 - **Prove** (`run-vm-snap-test.sh`): contenuto identico di due snapshot dopo cancellazioni/pack/unpack/compattazione sul
   vivo, sola lettura, EBUSY, spazio liberato all'eliminazione, rimontaggio, montaggio dello snapshot prima del vivo, fsck,
   rollback con esportazione identica; kernel dist e debug (KASAN/lockdep).
+
+## F21 — Dedup gerarchica ricorsiva (sequenze condivise)
+
+**Misura preliminare** (2026-12-21, prova C di `hyperfs-f6`, Re-Pair profondità ≤ 4, 12 B per riferimento, 64 B per nodo):
+
+| corpus | riferimenti | dopo i nodi condivisi | nodi | metadati netti risparmiati | volume totale |
+|---|---|---|---|---|---|
+| rappresentativo | 23253 | 15500 | 1020 | 58,8 KB (0,3 %) | 18,3 MB |
+| ripetizioni | 4100 | 414 | 7 | 58,5 KB | 0,30 MB |
+
+Il guadagno è trascurabile sui dati tipici e apprezzabile solo con grandi successioni ripetute (copie di file interi, backup). La
+scelta di implementarla comunque, in forma completa e ricorsiva, è dell'utente; il costo sta nella complessità, non nello spazio.
+
+**Formato.** Un riferimento di un elemento PACKED con il bit `HFS_SEQ_FLAG` in `len` non indica un chunk ma una *sequenza*:
+`id` = seq_id, `len` (senza il bit) = byte decompressi coperti. Elemento `(HFS_CHUNK_OBJ, HFS_SEQ_ITEM=11, seq_id)`:
+`hfs_seq_item {refs, nrefs, len, depth}` + da 2 a 89 riferimenti (chunk o altre sequenze). Bit incompatibile `HFS_INCOMPAT_SEQ`.
+- `refs` della sequenza = riferimenti da file e da altre sequenze; a zero la sequenza si elimina e rilascia i figli (ricorsione
+  limitata dalla profondità). Ogni chunk figlio conta un riferimento per ciascuna sequenza che lo contiene: i conteggi dei chunk
+  non cambiano quando un file passa da riferimenti diretti a una sequenza che li possiede.
+- `depth` = 1 + massima profondità dei figli sequenza, al massimo 4: limita la discesa in lettura (una ricerca nell'albero per
+  livello, solo al cambio di chunk) e il rilascio. Gli elementi STAGE non contengono sequenze.
+
+**Kernel** (`packed.c`). `packed_locate` scende nelle sequenze; `hfs_packed_drop`/`stage_drop` rilasciano ricorsivamente;
+ripristino (`unpack`, scrittura, mmap) e `FILE_CHUNKS` lavorano sull'elenco appiattito. Nuovi ioctl (CAP_SYS_ADMIN):
+`FILE_REFS` (riferimenti di primo livello con tipo, profondità e conteggio) e `SEQ_APPLY`: un lotto di operazioni su un file
+(non aperto, con `expect_gen`), ciascuna sostituisce `refs[start, start+count)` con un riferimento a una sequenza — nuova
+(`seq_id = 0`, i figli passano dal file alla sequenza) oppure esistente: in tal caso **il kernel verifica con un confronto a
+flussi che la successione appiattita di chunk (id e lunghezza) sia identica**, mai fidandosi dello spazio utente. Alla fine gli
+elementi del file si riscrivono una volta sola, ricompattati a 90 riferimenti. Un'operazione rifiutata prima di toccare l'albero
+(indici, conteggi, successione diversa, profondità) non annulla le precedenti e non è un guasto; un errore dopo una modifica
+parziale mette il volume in sola lettura come per le altre transazioni.
+
+**Politica** (`user/daemon/seqdedup.hpp`, `--seqdedup off|sim|apply`, predefinito sim, `--seq-min-gain`). Re-Pair con
+estensione di corsa: a ogni giro si contano le coppie adiacenti, per le più frequenti si raccolgono le occorrenze valide, si
+estende la corsa a destra e a sinistra finché il guadagno cresce (tetto 89 figli e profondità 4), si scelgono occorrenze non
+sovrapposte e si crea il nodo se il guadagno netto basta (12 B per riferimento risparmiato, 64 + 12 per figlio il costo del nodo).
+I nodi creati diventano simboli dei giri successivi: da lì i livelli superiori. Il piano è una lista di operazioni con indici
+relativi allo stato di quel momento, rigiocabile; per ogni nodo la prima operazione (in ordine di file) lo crea, le altre lo riusano.
+Un file cambiato o aperto si salta; il primo file successivo che usa un nodo non creato lo crea.
+
+**Strumenti.** ctl `refs <file>`, `seq-factor <file> <inizio> <n> [seq]`, riga «sequenze condivise» in `info`; `fsck` controlla
+profondità, lunghezze, conteggi dei riferimenti (da file e da sequenze) e che i chunk figli esistano; `hyperfs-export`/libreria leggono
+file con sequenze; `dump` stampa gli elementi SEQ.
+
+**Misure.** `run-vm-seq-test.sh`: due livelli (5 sequenze da 80 chunk + una di secondo livello), riuso verificato in altri file,
+rifiuto di successioni diverse, riuso di 400 chunk grezzi contro un nodo di profondità 2, letture casuali, rilascio solo all'ultimo
+riferimento, ripristino, scrittura, rimontaggio, fsck e esportazione dell'host. `run-vm-daemon-seq-test.sh`: tre copie, un file
+parziale, uno diverso: riferimenti 2826 → 488 con 8 nodi, contenuto identico, nessuna sequenza rimasta dopo la cancellazione.
+Test unitario del piano (`hyperfd-unittest`): rigioco delle operazioni, appiattimento uguale all'originale, limiti del formato,
+24000 chunk × 4 copie ridotti a ≤ 40 riferimenti.
+
+**Limiti.** I nodi esistenti sono simboli opachi: una nuova copia di un file già fattorizzato resta con riferimenti diretti a chunk
+(i dati sono comunque condivisi; si perde solo il risparmio di metadati), a meno di non spacchettare e ripianificare. Una sequenza
+non si scioglie da sola quando il suo ultimo file cambia in parte (il file torna PLAIN e rilascia tutto). Il guadagno resta quello
+misurato sopra: da pochi centesimi a una frazione dei metadati, solo con ripetizioni lunghe.

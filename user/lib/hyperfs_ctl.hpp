@@ -123,6 +123,29 @@ public:
         }
         return all;
     }
+    // Dedup gerarchica: riferimenti di primo livello di un file PACKED (chunk o sequenze).
+    std::vector<hfs_ref_info> file_refs(uint64_t ino) const {
+        std::vector<hfs_ref_info> all; uint64_t skip = 0;
+        for (;;) {
+            std::vector<hfs_ref_info> v(4096); hfs_ioc_file_chunks f{}; f.ino = ino; f.skip = skip; f.buf = reinterpret_cast<uintptr_t>(v.data()); f.max = 4096;
+            call(HYPERFS_IOC_FILE_REFS, f, "FILE_REFS"); v.resize(f.nret);
+            all.insert(all.end(), v.begin(), v.end()); skip += f.nret;
+            if (!f.nret || skip >= f.total) break;
+        }
+        return all;
+    }
+    // Applica fino a HFS_SEQ_OPS_MAX operazioni; ritorna quante ne ha eseguite (ops[i].out_id = sequenza). Un'operazione
+    // rifiutata prima di toccare l'albero (EINVAL/E2BIG) non annulla le precedenti: *err = errno, ritorno = eseguite.
+    uint32_t seq_apply(uint64_t ino, uint64_t gen, std::vector<hfs_seq_op>& ops, int* err = nullptr) const {
+        hfs_ioc_seq_apply a{}; a.ino = ino; a.expect_gen = gen; a.ops = reinterpret_cast<uintptr_t>(ops.data()); a.nops = (uint32_t)ops.size();
+        if (err) *err = 0;
+        if (::ioctl(fd_, HYPERFS_IOC_SEQ_APPLY, &a) < 0) {
+            int e = errno;
+            if (a.done && (e == EINVAL || e == E2BIG) && err) { *err = e; return a.done; }
+            throw CtlError(e, "SEQ_APPLY");
+        }
+        return a.done;
+    }
     hfs_ioc_chunk_move chunk_move(const std::vector<uint64_t>& ids) const {
         hfs_ioc_chunk_move m{}; m.ids = reinterpret_cast<uintptr_t>(ids.data()); m.n = (uint32_t)ids.size();
         call(HYPERFS_IOC_CHUNK_MOVE, m, "CHUNK_MOVE"); return m;

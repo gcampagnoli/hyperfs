@@ -312,13 +312,31 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
             hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
             if (d.size() < sizeof pe || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) throw Error("estensione PACKED: lunghezza errata");
             u64 pos = k.offset;
+            std::function<void(const hfs_packed_ref&, unsigned)> put = [&](const hfs_packed_ref& r, unsigned depth) {
+                u32 len = r.len & ~HFS_SEQ_FLAG;
+                if (pos + len > in.size) throw Error("chunk oltre la fine del file");
+                if (r.len & HFS_SEQ_FLAG) {
+                    if (depth > HFS_SEQ_MAX_DEPTH) throw Error("sequenze annidate oltre il limite");
+                    auto sd = get(Key{HFS_CHUNK_OBJ, HFS_SEQ_ITEM, r.id});
+                    if (!sd || sd->size() < sizeof(hfs_seq_item)) throw Error("sequenza " + std::to_string(r.id) + " mancante");
+                    hfs_seq_item h; std::memcpy(&h, sd->data(), sizeof h);
+                    if (h.nrefs < 2 || sd->size() != sizeof h + u64(h.nrefs) * sizeof(hfs_packed_ref) || h.len != len) throw Error("sequenza " + std::to_string(r.id) + " incoerente");
+                    u64 start = pos;
+                    for (u32 j = 0; j < h.nrefs; j++) {
+                        hfs_packed_ref c; std::memcpy(&c, sd->data() + sizeof h + j * sizeof c, sizeof c);
+                        put(c, depth + 1);
+                    }
+                    if (pos != start + len) throw Error("sequenza " + std::to_string(r.id) + ": lunghezza dei figli errata");
+                    return;
+                }
+                Bytes raw = read_chunk(r.id);
+                if (raw.size() != len) throw Error("chunk: lunghezza diversa dal riferimento");
+                std::memcpy(out.data() + pos, raw.data(), len);
+                pos += len;
+            };
             for (u32 i = 0; i < pe.nrefs; i++) {
                 hfs_packed_ref r; std::memcpy(&r, d.data() + sizeof pe + i * sizeof r, sizeof r);
-                if (pos + r.len > in.size) throw Error("chunk oltre la fine del file");
-                Bytes raw = read_chunk(r.id);
-                if (raw.size() != r.len) throw Error("chunk: lunghezza diversa dal riferimento");
-                std::memcpy(out.data() + pos, raw.data(), r.len);
-                pos += r.len;
+                put(r, 1);
             }
         } else throw Error("tipo di estensione sconosciuto");
         return true;

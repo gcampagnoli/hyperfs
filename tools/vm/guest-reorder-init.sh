@@ -40,6 +40,17 @@ while [ $n -lt ${ITER:-120} ]; do
     if [ $((n % 20)) = 17 ]; then echo "x" >> /mnt/churn/big2; sync; echo "STAGEDISCARDED n$n"; fi
     # riordino fisico dei file durevoli gia' archiviati (spostamento di chunk sotto crash)
     if [ $((n % 15)) = 8 ]; then /hyperfs-ctl /mnt relayout --min-jump 0 $(ls /mnt/durable/* | head -40) >/dev/null 2>&1 && echo "RELAYOUTOK n$n"; sync; fi
+    # dedup gerarchica sotto crash: sequenze create, annidate e riusate fra due file; poi una scrittura le rilascia
+    if [ $((n % 25)) = 3 ]; then
+      rm -f /mnt/churn/sqa /mnt/churn/sqb; cat /bin/busybox > /mnt/churn/sqa; cat /bin/busybox > /mnt/churn/sqb; sync
+      /hyperfs-ctl /mnt pack /mnt/churn/sqa >/dev/null 2>&1; /hyperfs-ctl /mnt pack /mnt/churn/sqb >/dev/null 2>&1; sync
+      S1=$(/hyperfs-ctl /mnt seq-factor /mnt/churn/sqa 0 60 2>/dev/null | sed 's/.*sequenza //')
+      S2=$(/hyperfs-ctl /mnt seq-factor /mnt/churn/sqa 1 30 2>/dev/null | sed 's/.*sequenza //')
+      T=$(/hyperfs-ctl /mnt seq-factor /mnt/churn/sqa 0 2 2>/dev/null | sed 's/.*sequenza //')
+      [ -n "$T" ] && /hyperfs-ctl /mnt seq-factor /mnt/churn/sqb 0 60 $S1 >/dev/null 2>&1 && /hyperfs-ctl /mnt seq-factor /mnt/churn/sqb 1 30 $S2 >/dev/null 2>&1 && /hyperfs-ctl /mnt seq-factor /mnt/churn/sqb 0 2 $T >/dev/null 2>&1 && echo "SEQOK n$n"
+      sync
+    fi
+    if [ $((n % 25)) = 14 ]; then echo "x" >> /mnt/churn/sqa; sync; rm -f /mnt/churn/sqb; sync; echo "SEQDROPPED n$n"; fi
     # snapshot sotto crash: creazione, modifiche e eliminazione (ogni punto di crash deve avere tabella e blocchi coerenti)
     if [ $n = 10 ]; then /hyperfs-ctl /mnt snap-create sA >/dev/null 2>&1 && echo "SNAPOK sA"; sync; fi
     if [ $n = 30 ]; then /hyperfs-ctl /mnt snap-create sB >/dev/null 2>&1 && echo "SNAPOK sB"; sync; fi
