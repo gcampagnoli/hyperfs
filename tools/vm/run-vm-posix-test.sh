@@ -7,7 +7,7 @@ KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt,ref}
 gcc -O2 -static -o "$W/hfstest" "$TOP/tools/test/hfstest.c"
-"$HFS/mkfs.hyperfs" -L posix -s ${IMG_MB:-160} "$W/p.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L posix -s ${IMG_MB:-160} "$W/p.img" >/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$W/hfstest" "$W/initrd/hfstest"
 for l in $(ldd "$BB" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done
 sed "s/\${FSX_OPS:-20000}/${FSX_OPS:-20000}/; s/\${DIFF_OPS:-8000}/${DIFF_OPS:-8000}/" "$HERE/guest-posix-init.sh" > "$W/initrd/init"; chmod +x "$W/initrd/init"

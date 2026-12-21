@@ -170,6 +170,26 @@ u64 hfs_alloc_block(struct super_block *sb)
 	return b;
 }
 
+/* Come hfs_alloc_block ma cercando da 'from' (circolare) e senza spostare il punto di partenza: copie dei metadati. */
+u64 hfs_alloc_block_far(struct super_block *sb, u64 from)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 b;
+
+	if (!sbi->rw_ready || !sbi->free_blocks)
+		return 0;
+	from %= sbi->total_blocks;
+	b = find_next_zero_bit(sbi->used_map, sbi->total_blocks, max_t(u64, from, HFS_FIRST_DATA_BLOCK));
+	if (b >= sbi->total_blocks)
+		b = find_next_zero_bit(sbi->used_map, sbi->total_blocks, HFS_FIRST_DATA_BLOCK);
+	if (b >= sbi->total_blocks)
+		return 0;
+	__set_bit(b, sbi->used_map);
+	sbi->free_blocks--;
+	sbi->txn_dirty = true;
+	return b;
+}
+
 u64 hfs_alloc_run(struct super_block *sb, u32 min, u32 max, u32 *got)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
@@ -292,7 +312,9 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 
 	if (depth >= HFS_MAX_LEVEL)
 		return -EUCLEAN;
-	ret = mark(x, blocknr, 1);
+	ret = mark(x, HFS_BREF_BLK(blocknr), 1);
+	if (!ret && HFS_BREF_MIRROR(blocknr))
+		ret = mark(x, HFS_BREF_MIRROR(blocknr), 1);
 	if (ret)
 		return ret;
 	bh = hfs_read_node(x->sb, blocknr, level);
@@ -463,7 +485,7 @@ static int begin(struct super_block *sb, int mode)
 	bool raw = mode != BEGIN_NORMAL;		/* liberare e scrivere pagine prenotate possono usare i blocchi riservati */
 	/* liberare richiede il percorso COW + divisioni: dipende dall'altezza dell'albero (24 e' il minimo storico) */
 	u64 minf = max_t(u64, HFS_MIN_FREE_BLOCKS, 4 * (u64)READ_ONCE(sbi->tree_height) + 8);
-	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? minf : HFS_RESERVE_BLOCKS;
+	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? minf * (sbi->dup ? 2 : 1) : HFS_RESERVE_BLOCKS;
 	u64 avail;
 
 	down_write(&sbi->tree_lock);
@@ -477,7 +499,7 @@ static int begin(struct super_block *sb, int mode)
 		avail = raw ? sbi->free_blocks : hfs_avail_blocks(sbi);
 	}
 	if (mode == BEGIN_WRITEBACK)
-		min_free = minf;
+		min_free = minf * (sbi->dup ? 2 : 1);
 	if (sbi->aborted || avail < min_free) {
 		bool ab = sbi->aborted;
 
@@ -586,6 +608,11 @@ static int do_commit(struct super_block *sb)
 		hfs_abort(sb, "errore di scrittura dei dati", -EIO);
 		return -EIO;
 	}
+	ret = hfs_dup_flush(sb);		/* le copie dei nodi nuovi, prima di portare tutto su disco */
+	if (ret) {
+		hfs_abort(sb, "copie dei metadati", ret);
+		return ret;
+	}
 	ret = sync_blockdev(sb->s_bdev);		/* tutti i nodi sporchi */
 	if (!ret)
 		ret = blkdev_issue_flush(sb->s_bdev);	/* dati e nodi durevoli prima del superblocco */
@@ -603,7 +630,7 @@ static int do_commit(struct super_block *sb)
 					kept++;
 		sbi->commit_released = sbi->pending_count - kept;
 	}
-	d->snap_table = cpu_to_le64(sbi->snap_table);
+	d->snap_table = cpu_to_le64(HFS_BREF(sbi->snap_table, sbi->snap_table_m));
 	d->snap_count = cpu_to_le32(sbi->snap_count);
 	d->gen = cpu_to_le64(sbi->cur_gen);
 	d->root_blocknr = cpu_to_le64(sbi->root_blocknr);
@@ -634,6 +661,7 @@ static int do_commit(struct super_block *sb)
 
 	/* commit riuscito: i blocchi liberati diventano riusabili (prima si scartano, se il supporto lo vuole) */
 	discard_pending(sb);
+	xa_destroy(&sbi->dup_new);
 	for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
 		if (!sbi->snap_map || !test_bit(b, sbi->snap_map))
 			__clear_bit(b, sbi->used_map);

@@ -7,7 +7,7 @@ KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 rm -rf "$W"; mkdir -p "$W/src" "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
 head -c 12288 /dev/urandom > "$W/src/f"
-"$HFS/hyperfs-import" "$W/src" "$W/c.img" >/dev/null
+"$HFS/hyperfs-import" ${MKFSARGS:-} "$W/src" "$W/c.img" >/dev/null
 phys=$("$HFS/hyperfs-dump" --items "$W/c.img" | grep -m1 'plain' | sed 's/.*phys=\([0-9]*\).*/\1/')
 printf 'X' | dd of="$W/c.img" bs=1 seek=$(( (phys + 1) * 4096 + 77 )) conv=notrunc 2>/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"

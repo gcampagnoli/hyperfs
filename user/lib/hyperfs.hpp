@@ -80,8 +80,11 @@ public:
     void use_snapshot(const hfs_snap_entry& e) { sb_.root_blocknr = e.root_blocknr; sb_.root_gen = e.root_gen; }
     void set_used_blocks(u64 n) { sb_.used_blocks = n; }
 
-    // Legge e verifica un nodo (checksum, magic, blocknr). Lancia Error se invalido.
-    Bytes read_node(u64 blocknr) const;
+    // Legge e verifica un nodo (checksum, magic, blocknr) da un bref: se il primario e' rovinato usa la copia.
+    // Lancia Error se nessuna copia e' valida.
+    Bytes read_node(u64 bref) const;
+    // Una copia precisa (blocco fisico `at`) del nodo il cui primario e' `primary`.
+    Bytes read_node_copy(u64 at, u64 primary) const;
     std::optional<Bytes> get(const Key& k) const;
     // Visita gli elementi con chiave >= lo in ordine; si ferma se cb restituisce false.
     void scan(const Key& lo, const std::function<bool(const Key&, std::span<const u8>)>& cb) const;
@@ -118,6 +121,7 @@ private:
 struct VolumeOptions {
     std::string label;
     u64 slack_blocks = 4096;    // blocchi liberi lasciati in coda (16 MiB)
+    bool dup_meta = false;      // due copie di ogni nodo (bit DUPMETA)
     u64 gen = 1;
 };
 
@@ -135,7 +139,7 @@ public:
     void add_xattr(u64 ino, std::string_view name, std::string_view value);
     // Chiude il volume: scrive i nodi e i due superblocchi.
     void finish();
-    u64 used_blocks() const { return next_block_; }
+    u64 used_blocks() const { return next_block_ + mirrors_; }
 private:
     void put(const Key& k, Bytes data);
     u64 alloc_blocks(u64 n);
@@ -143,6 +147,7 @@ private:
     VolumeOptions opt_;
     std::map<Key, Bytes> items_;
     u64 next_block_ = HFS_FIRST_DATA_BLOCK;
+    u64 mirrors_ = 0;
     u64 next_ino_ = HFS_ROOT_INO + 1;
     u8 uuid_[16]{};
 };

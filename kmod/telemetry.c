@@ -134,6 +134,7 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.seqs = sbi->st_seqs;
 	i.seq_refs = sbi->st_seq_refs;
 	i.tree_nodes = sbi->tree_nodes;
+	i.repaired = atomic64_read(&sbi->st_repaired);
 	i.tree_height = sbi->tree_height;
 	i.meta_resv = hfs_meta_resv(sbi, atomic64_read(&sbi->resv_blocks));
 	i.meta_resv_peak = sbi->st_meta_peak;

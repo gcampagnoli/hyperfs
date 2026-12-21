@@ -47,7 +47,29 @@ static void hfs_seal(struct buffer_head *bh)
 	mark_buffer_dirty(bh);
 }
 
-/* Legge un nodo e ne verifica magic, posizione, checksum, livello e numero di elementi. */
+/* Il primario e' rovinato o illeggibile: se la copia e' buona la si riscrive sopra. */
+static int repair_node(struct super_block *sb, u64 blocknr, u64 mirror, int want_level)
+{
+	struct buffer_head *m = sb_bread(sb, mirror);
+	struct hfs_node_header *h;
+	int ret = -EUCLEAN;
+
+	if (!m)
+		return -EIO;
+	h = (struct hfs_node_header *)m->b_data;
+	if (le32_to_cpu(h->magic) == HFS_NODE_MAGIC && le64_to_cpu(h->blocknr) == blocknr &&
+	    le32_to_cpu(h->csum) == crc32c(~0u, m->b_data + 4, HFS_BLOCK_SIZE - 4) &&
+	    (want_level < 0 || h->level == want_level))
+		ret = hfs_dup_rewrite(sb, blocknr, m->b_data);
+	brelse(m);
+	if (!ret) {
+		atomic64_inc(&HFS_SB(sb)->st_repaired);
+		pr_warn("hyperfs: nodo %llu riparato dalla copia nel blocco %llu\n", blocknr, mirror);
+	}
+	return ret;
+}
+
+/* Legge un nodo (bref) e ne verifica magic, posizione, checksum, livello e numero di elementi. */
 struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_level)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
@@ -55,13 +77,26 @@ struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_
 	struct buffer_head *bh;
 	u32 n, csum;
 
-	if (blocknr < HFS_FIRST_DATA_BLOCK || blocknr >= sbi->total_blocks) {
+	u64 mirror = HFS_BREF_MIRROR(blocknr);
+	bool tried = false;
+
+	hfs_dup_note(sbi, blocknr);
+	blocknr = HFS_BREF_BLK(blocknr);
+	if (blocknr < HFS_FIRST_DATA_BLOCK || blocknr >= sbi->total_blocks || mirror >= sbi->total_blocks) {
 		pr_err_ratelimited("hyperfs: nodo %llu fuori dal volume\n", blocknr);
 		return ERR_PTR(-EUCLEAN);
 	}
+	if (!mirror && sbi->dup)
+		mirror = HFS_BREF_MIRROR(hfs_node_ref(sbi, blocknr));
+again:
 	bh = sb_bread(sb, blocknr);
-	if (!bh)
+	if (!bh) {
+		if (mirror && !tried && !repair_node(sb, blocknr, mirror, want_level)) {
+			tried = true;
+			goto again;
+		}
 		return ERR_PTR(-EIO);
+	}
 	h = (struct hfs_node_header *)bh->b_data;
 	n = le32_to_cpu(h->nritems);
 	csum = crc32c(~0u, bh->b_data + 4, HFS_BLOCK_SIZE - 4);
@@ -70,8 +105,12 @@ struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_
 	    (want_level >= 0 && h->level != want_level) ||
 	    HDR_SZ + (u64)n * (h->level ? sizeof(struct hfs_node_ptr) : sizeof(struct hfs_leaf_item)) > HFS_BLOCK_SIZE ||
 	    n == 0) {
-		pr_err_ratelimited("hyperfs: nodo %llu corrotto\n", blocknr);
 		brelse(bh);
+		if (mirror && !tried && !repair_node(sb, blocknr, mirror, want_level)) {
+			tried = true;
+			goto again;
+		}
+		pr_err_ratelimited("hyperfs: nodo %llu corrotto\n", blocknr);
 		return ERR_PTR(-EUCLEAN);
 	}
 	return bh;
@@ -319,7 +358,7 @@ static struct buffer_head *new_node(struct super_block *sb, u8 level)
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct buffer_head *bh;
 	struct hfs_node_header *h;
-	u64 b = hfs_alloc_block(sb);
+	u64 b = hfs_alloc_node(sb);
 
 	if (!b)
 		return ERR_PTR(-ENOSPC);
@@ -344,7 +383,7 @@ static void free_node(struct super_block *sb, struct buffer_head *bh)
 	if (HFS_SB(sb)->tree_nodes)
 		HFS_SB(sb)->tree_nodes--;
 	clear_buffer_dirty(bh);		/* mai scrivere un nodo ormai libero */
-	hfs_free_block(sb, bh->b_blocknr);
+	hfs_free_node_block(sb, bh->b_blocknr);
 }
 
 static void first_key(struct buffer_head *bh, struct hfs_key *k)
@@ -363,7 +402,7 @@ static int cow_level(struct hfs_cursor *c, int l)
 
 	if (le64_to_cpu(NH(old)->gen) == sbi->cur_gen)
 		return 0;
-	nb = hfs_alloc_block(sb);
+	nb = hfs_alloc_node(sb);
 	if (!nb)
 		return -ENOSPC;
 	nbh = sb_getblk(sb, nb);
@@ -377,15 +416,15 @@ static int cow_level(struct hfs_cursor *c, int l)
 	unlock_buffer(nbh);
 	hfs_seal(nbh);
 	if (l == c->nlevels - 1) {
-		sbi->root_blocknr = nb;
+		sbi->root_blocknr = hfs_node_ref(sbi, nb);
 	} else {
 		struct hfs_node_ptr *p = node_ptr(c->bh[l + 1], c->idx[l + 1]);
 
-		p->blocknr = cpu_to_le64(nb);
+		p->blocknr = cpu_to_le64(hfs_node_ref(sbi, nb));
 		p->gen = cpu_to_le64(sbi->cur_gen);
 		hfs_seal(c->bh[l + 1]);
 	}
-	hfs_free_block(sb, old_nr);
+	hfs_free_node_block(sb, old_nr);
 	brelse(old);
 	c->bh[l] = nbh;
 	return 0;
@@ -511,9 +550,9 @@ static int make_root(struct hfs_cursor *c)
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	first_key(c->bh[top], &k);
-	node_insert_ptr(r, 0, &k, c->bh[top]->b_blocknr, sbi->cur_gen);
+	node_insert_ptr(r, 0, &k, hfs_node_ref(sbi, c->bh[top]->b_blocknr), sbi->cur_gen);
 	hfs_seal(r);
-	sbi->root_blocknr = r->b_blocknr;
+	sbi->root_blocknr = hfs_node_ref(sbi, r->b_blocknr);
 	sbi->tree_height = c->nlevels + 1;
 	c->bh[top + 1] = r;
 	c->idx[top + 1] = 0;
@@ -543,7 +582,7 @@ static int split_internal(struct hfs_cursor *c, int level, const struct hfs_key 
 	set_nritems(n2, n - half);
 	set_nritems(n1, half);
 	first_key(n2, &k2);
-	node_insert_ptr(p, pi + 1, &k2, n2->b_blocknr, sbi->cur_gen);
+	node_insert_ptr(p, pi + 1, &k2, hfs_node_ref(sbi, n2->b_blocknr), sbi->cur_gen);
 	hfs_seal(n1);
 	hfs_seal(n2);
 	hfs_seal(p);
@@ -606,7 +645,7 @@ static int split_leaf(struct hfs_cursor *c, const struct hfs_key *key)
 	memset(l1->b_data + HDR_SZ + s * sizeof(struct hfs_leaf_item), 0,
 	       leaf_data_end(l1) - (HDR_SZ + s * sizeof(struct hfs_leaf_item)) + 0);	/* niente residui */
 	first_key(l2, &k2);
-	node_insert_ptr(p, pi + 1, &k2, l2->b_blocknr, sbi->cur_gen);
+	node_insert_ptr(p, pi + 1, &k2, hfs_node_ref(sbi, l2->b_blocknr), sbi->cur_gen);
 	hfs_seal(l1);
 	hfs_seal(l2);
 	hfs_seal(p);

@@ -121,16 +121,21 @@ Reader::Reader(Image& img) : img_(img) {
 std::vector<hfs_snap_entry> Reader::snapshots() const {
     std::vector<hfs_snap_entry> v;
     if (!sb_.snap_table) { if (sb_.snap_count) throw Error("snap_count senza tabella"); return v; }
-    if (sb_.snap_table < HFS_FIRST_DATA_BLOCK || sb_.snap_table >= sb_.total_blocks) throw Error("tabella degli snapshot fuori dal volume");
+    const u64 tb = HFS_BREF_BLK(sb_.snap_table), tm = HFS_BREF_MIRROR(sb_.snap_table);
+    if (tb < HFS_FIRST_DATA_BLOCK || tb >= sb_.total_blocks || tm >= sb_.total_blocks) throw Error("tabella degli snapshot fuori dal volume");
     Bytes b(HFS_BLOCK_SIZE);
-    img_.read_block(sb_.snap_table, b.data());
+    img_.read_block(tb, b.data());
+    if (tm) {                                   // primario rovinato: si legge la copia
+        hfs_snap_table p; std::memcpy(&p, b.data(), sizeof p);
+        if (p.magic != HFS_SNAP_MAGIC || p.csum != crc32c(~0u, {b.data() + 4, HFS_BLOCK_SIZE - 4})) img_.read_block(tm, b.data());
+    }
     hfs_snap_table t;
     std::memcpy(&t, b.data(), sizeof t);
     if (t.magic != HFS_SNAP_MAGIC) throw Error("tabella degli snapshot: magic errato");
     if (t.csum != crc32c(~0u, {b.data() + 4, HFS_BLOCK_SIZE - 4})) throw Error("tabella degli snapshot: checksum errato");
     if (t.count > HFS_SNAP_MAX || t.count != sb_.snap_count) throw Error("tabella degli snapshot: numero di voci errato");
     for (u32 i = 0; i < t.count; i++) {
-        if (t.e[i].root_blocknr < HFS_FIRST_DATA_BLOCK || t.e[i].root_blocknr >= sb_.total_blocks || t.e[i].name[HFS_SNAP_NAME - 1] || !t.e[i].id || t.e[i].id >= t.next_id)
+        if (HFS_BREF_BLK(t.e[i].root_blocknr) < HFS_FIRST_DATA_BLOCK || HFS_BREF_BLK(t.e[i].root_blocknr) >= sb_.total_blocks || t.e[i].name[HFS_SNAP_NAME - 1] || !t.e[i].id || t.e[i].id >= t.next_id)
             throw Error("tabella degli snapshot: voce " + std::to_string(i) + " non valida");
         for (u32 j = 0; j < i; j++) if (t.e[j].id == t.e[i].id) throw Error("tabella degli snapshot: id duplicato");
         v.push_back(t.e[i]);
@@ -138,7 +143,14 @@ std::vector<hfs_snap_entry> Reader::snapshots() const {
     return v;
 }
 
-Bytes Reader::read_node(u64 blocknr) const {
+Bytes Reader::read_node(u64 bref) const {
+    const u64 primary = HFS_BREF_BLK(bref), mirror = HFS_BREF_MIRROR(bref);
+    if (!mirror) return read_node_copy(primary, primary);
+    try { return read_node_copy(primary, primary); }
+    catch (const Error&) { return read_node_copy(mirror, primary); }
+}
+
+Bytes Reader::read_node_copy(u64 blocknr, u64 primary) const {
     if (blocknr < HFS_FIRST_DATA_BLOCK || blocknr >= sb_.total_blocks)
         throw Error("puntatore a nodo fuori dal volume: " + std::to_string(blocknr));
     Bytes b(HFS_BLOCK_SIZE);
@@ -148,7 +160,7 @@ Bytes Reader::read_node(u64 blocknr) const {
     if (h.magic != HFS_NODE_MAGIC) throw Error("nodo " + std::to_string(blocknr) + ": magic errato");
     if (h.csum != crc32c(~0u, {b.data() + 4, HFS_BLOCK_SIZE - 4}))
         throw Error("nodo " + std::to_string(blocknr) + ": checksum errato");
-    if (h.blocknr != blocknr) throw Error("nodo " + std::to_string(blocknr) + ": blocknr errato");
+    if (h.blocknr != primary) throw Error("nodo " + std::to_string(blocknr) + ": blocknr errato");
     return b;
 }
 
@@ -502,6 +514,29 @@ void Builder::finish() {
     const u64 gen = opt_.gen;
     std::vector<NodeOut> level;
 
+    // metadati doppi: le copie vanno in coda al volume, lontane dai primari. Serve sapere subito quanti nodi saranno.
+    u64 mirror_base = 0, mirror_next = 0, total_dup = 0;
+    if (opt_.dup_meta) {
+        u64 leaves = 0, used = 0, cnt = 0;
+        for (auto& [k, d] : items_) {
+            u64 need = d.size() + sizeof(hfs_leaf_item);
+            if (cnt && used + need > HFS_LEAF_MAX_PAYLOAD) { leaves++; used = 0; cnt = 0; }
+            used += need; cnt++;
+        }
+        if (cnt) leaves++;
+        u64 total_nodes = leaves, lv = leaves;
+        while (lv > 1) { lv = (lv + HFS_NODE_MAX_PTRS - 1) / HFS_NODE_MAX_PTRS; total_nodes += lv; }
+        total_dup = std::max<u64>(img_.size_blocks(), next_block_ + 2 * total_nodes + opt_.slack_blocks);
+        if (img_.size_blocks() < total_dup) img_.truncate_blocks(total_dup);
+        total_dup = img_.size_blocks();
+        if (total_dup > 0xffffffffull) throw Error("con i metadati doppi il volume ha al massimo 2^32 blocchi");
+        mirror_base = mirror_next = total_dup - total_nodes;
+    }
+    auto bref = [&](u64 blocknr) {
+        if (!opt_.dup_meta) return blocknr;
+        return HFS_BREF(blocknr, mirror_next - 1);       // la copia dell'ultimo nodo scritto
+    };
+
     auto write_node = [&](Bytes& blk, u64 blocknr, u32 n, u8 lvl) {
         hfs_node_header h{};
         h.magic = HFS_NODE_MAGIC; h.blocknr = blocknr; h.gen = gen; h.nritems = n; h.level = lvl;
@@ -509,6 +544,7 @@ void Builder::finish() {
         u32 c = crc32c(~0u, {blk.data() + 4, HFS_BLOCK_SIZE - 4});
         std::memcpy(blk.data(), &c, 4);
         img_.write_block(blocknr, blk.data());
+        if (opt_.dup_meta) { img_.write_block(mirror_next++, blk.data()); mirrors_++; }
     };
 
     // foglie
@@ -520,7 +556,7 @@ void Builder::finish() {
             if (!n) return;
             u64 bn = alloc_blocks(1);
             write_node(blk, bn, n, 0);
-            level.push_back({first, bn});
+            level.push_back({first, bref(bn)});
             std::fill(blk.begin(), blk.end(), u8(0));
             n = 0; tail = HFS_BLOCK_SIZE;
         };
@@ -552,20 +588,22 @@ void Builder::finish() {
             }
             u64 bn = alloc_blocks(1);
             write_node(blk, bn, u32(cnt), lvl);
-            up.push_back({level[i].first, bn});
+            up.push_back({level[i].first, bref(bn)});
         }
         level = std::move(up);
     }
 
     // dimensione del volume
-    u64 total = std::max<u64>(img_.size_blocks(), next_block_ + opt_.slack_blocks);
-    if (img_.size_blocks() < next_block_ + opt_.slack_blocks) img_.truncate_blocks(total);
+    u64 total = std::max<u64>(img_.size_blocks(), next_block_ + mirrors_ + opt_.slack_blocks);
+    if (!opt_.dup_meta && img_.size_blocks() < next_block_ + opt_.slack_blocks) img_.truncate_blocks(total);
+    if (opt_.dup_meta && next_block_ > mirror_base) throw Error("volume troppo piccolo per le copie dei metadati");
     if (total < next_block_) throw Error("volume troppo piccolo per i dati");
     total = img_.size_blocks();
 
     hfs_super_block sb{};
     sb.magic = HFS_SB_MAGIC; sb.version = HFS_FORMAT_VERSION; sb.block_size = HFS_BLOCK_SIZE;
-    sb.total_blocks = total; sb.used_blocks = next_block_; sb.gen = gen;
+    sb.total_blocks = total; sb.used_blocks = next_block_ + mirrors_; sb.gen = gen;
+    if (opt_.dup_meta) sb.feat_incompat |= HFS_INCOMPAT_DUPMETA;
     sb.root_blocknr = level[0].blocknr; sb.root_gen = gen; sb.next_ino = next_ino_; sb.ctime_ns = now_ns();
     std::memcpy(sb.uuid, uuid_, 16);
     std::memcpy(sb.label, opt_.label.data(), std::min<size_t>(opt_.label.size(), sizeof sb.label - 1));

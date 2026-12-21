@@ -7,7 +7,7 @@ W=${1:?uso}
 KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
-"$HFS/mkfs.hyperfs" -L qt -s ${VOL_MB:-24} "$W/c.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L qt -s ${VOL_MB:-24} "$W/c.img" >/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$HFS/hyperfs-ctl" "$HFS/hyperfs-dictstat" "$W/initrd/"
 for b in "$BB" "$HFS/hyperfs-ctl" "$HFS/hyperfs-dictstat"; do for l in $(ldd "$b" 2>/dev/null | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")" "$W/initrd/lib64"; cp -L "$l" "$W/initrd$l"; cp -L "$l" "$W/initrd/lib64/"; done; done
 install -m755 "$HERE/guest-quota-init.sh" "$W/initrd/init"

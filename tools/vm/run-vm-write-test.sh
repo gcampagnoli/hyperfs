@@ -12,7 +12,7 @@ mkdir -p "$W"; rm -rf "$W/src" "$W/exp" "$W/initrd" "$W/out" "$W/vmw.img"
 python3 "$TOP/tools/test/genera_prova.py" "$W/src" >/dev/null
 printf 'ciao\n' > "$W/src/nuovi/piccolo.txt"
 head -c 1048576 /dev/urandom > "$W/pat"
-"$HFS/hyperfs-import" -L vmw --slack-mb 48 "$W/src" "$W/vmw.img" >/dev/null
+"$HFS/hyperfs-import" ${MKFSARGS:-} -L vmw --slack-mb 48 "$W/src" "$W/vmw.img" >/dev/null
 "$HFS/fsck.hyperfs" "$W/vmw.img" | tail -1
 
 # albero atteso: stesse operazioni sull'host

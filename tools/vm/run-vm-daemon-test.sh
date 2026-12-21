@@ -6,7 +6,7 @@ W=${1:?uso: run-vm-daemon-test.sh <cartella-di-lavoro>}
 KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
-"$HFS/mkfs.hyperfs" -L daemon -s 128 "$W/d.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L daemon -s 128 "$W/d.img" >/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"
 cp "$HFS/hyperfs-ctltest" "$HFS/hyperfs-ctl" "$HFS/hyperfsd" "$W/initrd/"
 for b in "$BB" "$HFS/hyperfsd"; do for l in $(ldd "$b" 2>/dev/null | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; mkdir -p "$W/initrd/lib64"; cp -L "$l" "$W/initrd/lib64/"; done; done

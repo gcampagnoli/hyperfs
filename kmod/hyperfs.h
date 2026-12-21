@@ -87,6 +87,11 @@ struct hfs_sb_info {
 	u64 st_meta_peak;			/* massimo della riserva dinamica dei metadati */
 	struct xarray quotas;			/* (tipo<<32|id) -> struct hfs_qent */
 	struct mutex qlock;
+	bool dup;				/* metadati doppi (F29) */
+	struct xarray mirrors;			/* blocco primario -> copia */
+	struct xarray dup_new;			/* nodi nuovi della transazione: copie da scrivere al commit */
+	u64 snap_table_m;			/* copia della tabella snapshot (0 = nessuna) */
+	atomic64_t st_repaired;			/* nodi riparati dalla copia */
 	u64 st_scrub_errors;			/* errori trovati dallo scrub dal montaggio */
 	u64 st_quota_fail;			/* operazioni rifiutate per quota */
 	u64 st_resv_fail;			/* prenotazioni rifiutate (ENOSPC al write) */
@@ -160,6 +165,14 @@ struct hfs_cursor {
 int hfs_leaf_at(struct hfs_cursor *c, const struct hfs_key *from, u64 *blk, struct hfs_key *last, bool *cur);
 int hfs_leaf_touch(struct hfs_cursor *c, const struct hfs_key *key);
 long hfs_tree_ioctl(struct super_block *sb, void __user *arg);
+/* dup.c */
+u64 hfs_node_ref(struct hfs_sb_info *sbi, u64 blk);
+void hfs_dup_note(struct hfs_sb_info *sbi, u64 bref);
+u64 hfs_alloc_node(struct super_block *sb);
+void hfs_free_node_block(struct super_block *sb, u64 blk);
+int hfs_dup_flush(struct super_block *sb);
+int hfs_dup_rewrite(struct super_block *sb, u64 blk, const void *data);
+u64 hfs_alloc_block_far(struct super_block *sb, u64 from);
 long hfs_scrub_ioctl(struct super_block *sb, void __user *arg);
 /* quota.c */
 u64 hfs_quota_blocks(struct inode *inode);
@@ -211,7 +224,12 @@ static inline u64 hfs_meta_resv(struct hfs_sb_info *sbi, u64 r)
 {
 	u64 h = READ_ONCE(sbi->tree_height) ?: 4, nodes = READ_ONCE(sbi->tree_nodes);
 
-	return min(r * h, nodes) + r * 64 / 1000 + 2 * h;
+	{
+		u64 m = min(r * h, nodes) + r * 64 / 1000 + 2 * h;
+
+		/* con i metadati doppi ogni nodo costa due blocchi, anche quelli dell'operazione in corso */
+		return sbi->dup ? 2 * m + HFS_RESERVE_BLOCKS : m;
+	}
 }
 /* Blocchi liberi non prenotati dalle pagine sporche ne' dai loro metadati. */
 static inline u64 hfs_avail_blocks(struct hfs_sb_info *sbi)

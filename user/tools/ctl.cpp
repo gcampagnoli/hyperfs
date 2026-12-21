@@ -64,6 +64,7 @@ int main(int argc, char** argv) try {
         printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
                (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
         printf("decompressione: %u spazi di lavoro su %u, %llu attese\n", i.zws_alloc, i.zws_max, (unsigned long long)i.zws_waits);
+        if (i.repaired) printf("nodi riparati dalla copia dal montaggio: %llu\n", (unsigned long long)i.repaired);
         printf("B-tree: %llu nodi, %u livelli; riserva dinamica dei metadati: %llu blocchi (massimo %llu)\n", (unsigned long long)i.tree_nodes, i.tree_height, (unsigned long long)i.meta_resv, (unsigned long long)i.meta_resv_peak);
         printf("prenotati per pagine sporche: %llu blocchi; scritture rifiutate per spazio: %llu\n", (unsigned long long)i.resv_blocks, (unsigned long long)i.resv_fail);
         printf("chunk decompressi: %llu decompressioni; cache %llu byte, %llu successi, %llu mancati, %llu espulsi\n", (unsigned long long)i.decomp,
@@ -234,17 +235,17 @@ int main(int argc, char** argv) try {
         // scrub [--snapshot <id>] [--step <blocchi>]: rilegge dal disco tutto cio' che ha un checksum; codice 1 se trova errori
         hfs_ioc_scrub io{}; io.max_blocks = 4096;
         for (int a = 3; a < argc; a++) { std::string s = argv[a]; if (s == "--snapshot" && a + 1 < argc) io.snap_id = (uint32_t)atoi(argv[++a]); else if (s == "--step" && a + 1 < argc) io.max_blocks = (uint32_t)atoi(argv[++a]); }
-        std::vector<hfs_scrub_err> errs; uint64_t blocks = 0, nodes = 0, data = 0, chunks = 0, dicts = 0, errors = 0, skipped = 0, steps = 0;
+        std::vector<hfs_scrub_err> errs; uint64_t blocks = 0, nodes = 0, data = 0, chunks = 0, dicts = 0, errors = 0, skipped = 0, steps = 0, repaired = 0;
         for (;;) {
             io = c.scrub_step(io, errs); steps++;
-            blocks += io.blocks; nodes += io.nodes; data += io.data_blocks; chunks += io.chunks; dicts += io.dicts; errors += io.errors; skipped += io.skipped;
+            blocks += io.blocks; nodes += io.nodes; data += io.data_blocks; chunks += io.chunks; dicts += io.dicts; errors += io.errors; skipped += io.skipped; repaired += io.repaired;
             if (io.done) break;
             io.from_obj = io.next_obj; io.from_off = io.next_off; io.from_type = io.next_type;
         }
         static const char* names[] = {"?", "nodo", "dati", "chunk", "dizionario", "superblocco", "tabella-snapshot", "lettura"};
         for (auto& e : errs) printf("ERRORE %s blocco %llu oggetto %llu offset %llu\n", names[e.type < 8 ? e.type : 0], (unsigned long long)e.block, (unsigned long long)e.obj, (unsigned long long)e.off);
-        printf("scrub: %llu passi, %llu blocchi letti, %llu nodi, %llu blocchi dati, %llu chunk, %llu dizionari, %llu saltati, %llu errori\n", (unsigned long long)steps, (unsigned long long)blocks, (unsigned long long)nodes,
-               (unsigned long long)data, (unsigned long long)chunks, (unsigned long long)dicts, (unsigned long long)skipped, (unsigned long long)errors);
+        printf("scrub: %llu passi, %llu blocchi letti, %llu nodi, %llu blocchi dati, %llu chunk, %llu dizionari, %llu saltati, %llu errori, %llu riparati\n", (unsigned long long)steps, (unsigned long long)blocks, (unsigned long long)nodes,
+               (unsigned long long)data, (unsigned long long)chunks, (unsigned long long)dicts, (unsigned long long)skipped, (unsigned long long)errors, (unsigned long long)repaired);
         if (errors) return 1;
     } else if (cmd == "quota-set") {
         // quota-set user|group <id> <blocchi-soft> <blocchi-hard> <inode-soft> <inode-hard>; blocchi con suffisso K/M/G = byte

@@ -222,27 +222,56 @@ static void walk(struct scrub *s, u64 blocknr, int level, int depth)
 	struct hfs_sb_info *sbi = HFS_SB(s->sb);
 	const struct hfs_node_header *h;
 	struct buffer_head *bh;
-	bool fresh;
+	u64 blk = HFS_BREF_BLK(blocknr), mirror = HFS_BREF_MIRROR(blocknr);
+	bool fresh, ok[2] = { false, false };
 	u32 n, i;
+	int io_err = 0;
 
 	if (depth >= HFS_MAX_LEVEL || s->stop)
 		return;
-	bh = hfs_read_node(s->sb, blocknr, level);
-	if (IS_ERR(bh)) {
-		report(s, HFS_SCRUB_NODE, blocknr, 0, 0);
-		return;
+	/* prima il disco (due copie), poi la vista in cache: cosi' un primario rovinato e' visto e riparato qui */
+	if (raw_read(s, blk, 1))
+		io_err = 1;
+	else
+		ok[0] = node_ok(s, page_data(s, 0), blk, level);
+	if (mirror) {
+		struct page *tmp = s->pg[0];
+
+		s->pg[0] = s->pg[1];		/* la seconda copia nella seconda pagina */
+		s->pg[1] = tmp;
+		ok[1] = !raw_read(s, mirror, 1) && node_ok(s, page_data(s, 0), blk, level);
+		tmp = s->pg[0];
+		s->pg[0] = s->pg[1];
+		s->pg[1] = tmp;
 	}
-	h = (const void *)bh->b_data;
-	fresh = s->live && le64_to_cpu(h->gen) >= sbi->cur_gen;
+	{
+		struct buffer_head *c = sb_find_get_block(s->sb, blk);
+
+		fresh = s->live && c && buffer_uptodate(c) &&
+			le64_to_cpu(((const struct hfs_node_header *)c->b_data)->gen) >= sbi->cur_gen;
+		brelse(c);
+	}
 	if (fresh) {
 		s->io.skipped++;
 	} else {
-		if (raw_read(s, blocknr, 1))
-			report(s, HFS_SCRUB_IO, blocknr, 0, 0);
-		else if (!node_ok(s, page_data(s, 0), blocknr, h->level))
-			report(s, HFS_SCRUB_NODE, blocknr, 0, 0);
+		if (io_err)
+			report(s, HFS_SCRUB_IO, blk, 0, 0);
+		else if (!ok[0])
+			report(s, HFS_SCRUB_NODE, blk, 0, 0);
+		if (mirror && !ok[1])
+			report(s, HFS_SCRUB_NODE, mirror, 1, 0);		/* obj = 1: e' la copia */
+		if (mirror && (ok[0] != ok[1]) && !sb_rdonly(s->sb)) {
+			const u8 *good = ok[0] ? page_data(s, 0) : page_data(s, 1);
+
+			if (!hfs_dup_rewrite(s->sb, ok[0] ? mirror : blk, good))
+				s->io.repaired++;
+		}
 		s->io.nodes++;
 	}
+	bh = hfs_read_node(s->sb, blocknr, level);
+	if (IS_ERR(bh))
+		return;
+	h = (const void *)bh->b_data;
 	n = le32_to_cpu(h->nritems);
 	if (h->level) {
 		const struct hfs_node_ptr *p = (const void *)(bh->b_data + sizeof(*h));
@@ -300,11 +329,23 @@ static void check_fixed(struct scrub *s)
 			report(s, HFS_SCRUB_SUPER, slot, 0, 0);
 	}
 	if (sbi->snap_table) {
-		if (raw_read(s, sbi->snap_table, 1))
-			report(s, HFS_SCRUB_IO, sbi->snap_table, 0, 0);
-		else if (le32_to_cpu(*(const __le32 *)page_data(s, 0)) !=
-			 crc32c(~0u, page_data(s, 0) + 4, HFS_BLOCK_SIZE - 4))
-			report(s, HFS_SCRUB_SNAPTABLE, sbi->snap_table, 0, 0);
+		u64 where[2] = { sbi->snap_table, sbi->snap_table_m };
+		bool ok[2] = { false, false };
+		u32 c;
+
+		for (c = 0; c < 2 && where[c]; c++) {
+			if (raw_read(s, where[c], 1)) {
+				report(s, HFS_SCRUB_IO, where[c], c, 0);
+				continue;
+			}
+			ok[c] = le32_to_cpu(*(const __le32 *)page_data(s, 0)) ==
+				crc32c(~0u, page_data(s, 0) + 4, HFS_BLOCK_SIZE - 4);
+			if (!ok[c])
+				report(s, HFS_SCRUB_SNAPTABLE, where[c], c, 0);
+		}
+		if (where[1] && ok[0] != ok[1] && !sb_rdonly(s->sb) && !raw_read(s, where[ok[0] ? 0 : 1], 1) &&
+		    !hfs_dup_rewrite(s->sb, where[ok[0] ? 1 : 0], page_data(s, 0)))
+			s->io.repaired++;
 	}
 }
 
@@ -340,7 +381,7 @@ long hfs_scrub_ioctl(struct super_block *sb, void __user *arg)
 	s->from.objectid = cpu_to_le64(s->io.from_obj);
 	s->from.offset = cpu_to_le64(s->io.from_off);
 	s->from.type = s->io.from_type;
-	s->io.blocks = s->io.nodes = s->io.data_blocks = s->io.chunks = s->io.dicts = s->io.errors = s->io.skipped = s->io.items = 0;
+	s->io.blocks = s->io.nodes = s->io.data_blocks = s->io.chunks = s->io.dicts = s->io.errors = s->io.skipped = s->io.items = s->io.repaired = 0;
 	s->io.nerr = 0;
 	s->io.done = 0;
 	s->live = !s->io.snap_id;

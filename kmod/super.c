@@ -92,6 +92,8 @@ static void hfs_free_sbi(struct super_block *sb)
 	hfs_free_ring(sbi);
 	hfs_packed_free(sbi);
 	hfs_quota_free(sbi);
+	xa_destroy(&sbi->mirrors);
+	xa_destroy(&sbi->dup_new);
 	if (sbi->io)
 		hfs_io_put(sbi->io);
 	kfree(sbi);
@@ -177,6 +179,8 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	init_waitqueue_head(&sbi->zp_wq);
 	mutex_init(&sbi->dlock);
 	xa_init(&sbi->ddicts);
+	xa_init(&sbi->mirrors);
+	xa_init(&sbi->dup_new);
 	mutex_init(&sbi->qlock);
 	xa_init(&sbi->quotas);
 	init_rwsem(&sbi->tree_lock);
@@ -240,6 +244,11 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->gen = le64_to_cpu(disk.gen);
 	sbi->cur_gen = sbi->gen + 1;
 	sbi->next_ino = le64_to_cpu(disk.next_ino);
+	sbi->dup = le32_to_cpu(disk.feat_incompat) & HFS_INCOMPAT_DUPMETA;
+	if (sbi->dup && sbi->total_blocks > 0xffffffffULL) {
+		errorf(fc, "hyperfs: con i metadati doppi il volume ha al massimo 2^32 blocchi");
+		return -EINVAL;
+	}
 	dev_blocks = bdev_nr_bytes(sb->s_bdev) >> HFS_BLOCK_SHIFT;
 	if (sbi->total_blocks > dev_blocks || le64_to_cpu(disk.used_blocks) > sbi->total_blocks ||
 	    sbi->total_blocks < HFS_FIRST_DATA_BLOCK) {

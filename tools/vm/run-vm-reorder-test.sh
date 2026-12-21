@@ -10,7 +10,7 @@ DMLW=${DMLW:-/lib/modules/$KVER/kernel/drivers/md/dm-log-writes.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,usr/bin,proc,sys,dev,tmp,mnt}
 head -c 1048576 /dev/urandom > "$W/pat"
-"$HFS/mkfs.hyperfs" -L reorder -s 96 "$W/base.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L reorder -s 96 "$W/base.img" >/dev/null
 cp "$W/base.img" "$W/vol.img"; truncate -s 1G "$W/log.img"
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$DMLW" "$W/initrd/dm-log-writes.ko"
 cp "$(command -v dmsetup)" "$W/initrd/sbin/dmsetup"; cp "$W/pat" "$W/initrd/pat"; cp "$HFS/hyperfs-ctl" "$W/initrd/hyperfs-ctl"

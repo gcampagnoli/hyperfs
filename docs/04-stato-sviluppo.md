@@ -305,3 +305,4 @@ hyperfsd --dedup: chunk RAW per file incomprimibili con duplicati (docs/06, sezi
 - F26 disposizione fisica del B-tree: ioctl TREE_LAYOUT (misura/riordino a passi, idempotente), demone --treelayout (solo HDD), corretto used_blocks stale dopo snap-delete.
 - F27 quote utenti/gruppi: uso ricostruito al montaggio, limiti in item QUOTA (bit incompatibile), EDQUOT, soft con grazia, ioctl 28-30, hyperfs-ctl quota-*.
 - F28 scrubbing: ioctl SCRUB (rilettura dal disco di nodi, dati, chunk, dizionari, superblocchi), hyperfs-ctl scrub, demone --scrub; rileva, non ripara.
+- F29 metadati doppi (un solo disco): `--dup-meta` in mkfs/import; due copie di ogni nodo e della tabella snapshot, riparazione in lettura e con lo scrub. I dati si rilevano soltanto; il guasto del disco non è coperto.

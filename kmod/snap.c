@@ -56,17 +56,20 @@ int hfs_snap_load(struct super_block *sb)
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct buffer_head *bh;
 	struct hfs_snap_table *t;
-	u64 blk = le64_to_cpu(sbi->disk.snap_table);
+	u64 ref = le64_to_cpu(sbi->disk.snap_table), blk = HFS_BREF_BLK(ref), mirror = HFS_BREF_MIRROR(ref);
+	bool tried = false;
 	u32 i, j, n;
 
 	sbi->snap_table = 0;
+	sbi->snap_table_m = 0;
 	sbi->snap_count = 0;
 	sbi->snap_next_id = 1;
 	if (!blk) {
 		return le32_to_cpu(sbi->disk.snap_count) ? -EUCLEAN : 0;
 	}
-	if (blk < HFS_FIRST_DATA_BLOCK || blk >= sbi->total_blocks)
+	if (blk < HFS_FIRST_DATA_BLOCK || blk >= sbi->total_blocks || mirror >= sbi->total_blocks)
 		return -EUCLEAN;
+again:
 	bh = sb_bread(sb, blk);
 	if (!bh)
 		return -EIO;
@@ -75,6 +78,21 @@ int hfs_snap_load(struct super_block *sb)
 	if (le32_to_cpu(t->magic) != HFS_SNAP_MAGIC || n > HFS_SNAP_MAX || n != le32_to_cpu(sbi->disk.snap_count) ||
 	    le32_to_cpu(t->csum) != crc32c(~0u, bh->b_data + 4, HFS_BLOCK_SIZE - 4)) {
 		brelse(bh);
+		if (mirror && !tried) {		/* la copia: se e' buona la si riscrive sul primario */
+			struct buffer_head *m = sb_bread(sb, mirror);
+			const struct hfs_snap_table *mt = m ? (const void *)m->b_data : NULL;
+
+			tried = true;
+			if (mt && le32_to_cpu(mt->magic) == HFS_SNAP_MAGIC &&
+			    le32_to_cpu(mt->csum) == crc32c(~0u, m->b_data + 4, HFS_BLOCK_SIZE - 4) &&
+			    !hfs_dup_rewrite(sb, blk, m->b_data)) {
+				brelse(m);
+				atomic64_inc(&sbi->st_repaired);
+				pr_warn("hyperfs: tabella degli snapshot riparata dalla copia\n");
+				goto again;
+			}
+			brelse(m);
+		}
 		pr_err("hyperfs: tabella degli snapshot non valida (blocco %llu)\n", blk);
 		return -EUCLEAN;
 	}
@@ -82,7 +100,7 @@ int hfs_snap_load(struct super_block *sb)
 		struct hfs_snap_entry *e = &t->e[i];
 		u64 root = le64_to_cpu(e->root_blocknr);
 
-		if (root < HFS_FIRST_DATA_BLOCK || root >= sbi->total_blocks || e->name[HFS_SNAP_NAME - 1] ||
+		if (HFS_BREF_BLK(root) < HFS_FIRST_DATA_BLOCK || HFS_BREF_BLK(root) >= sbi->total_blocks || e->name[HFS_SNAP_NAME - 1] ||
 		    le32_to_cpu(e->id) >= le32_to_cpu(t->next_id) || !le32_to_cpu(e->id)) {
 			brelse(bh);
 			return -EUCLEAN;
@@ -95,13 +113,14 @@ int hfs_snap_load(struct super_block *sb)
 		sbi->snaps[i] = *e;
 	}
 	sbi->snap_table = blk;
+	sbi->snap_table_m = mirror;
 	sbi->snap_count = n;
 	sbi->snap_next_id = le32_to_cpu(t->next_id);
 	brelse(bh);
 	return 0;
 }
 
-static void snap_put_table(struct super_block *sb, u64 blk)
+static void snap_put_table(struct super_block *sb, u64 blk, u64 mirror)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct buffer_head *bh = sb_getblk(sb, blk);
@@ -120,7 +139,19 @@ static void snap_put_table(struct super_block *sb, u64 blk)
 	t->csum = cpu_to_le32(crc32c(~0u, bh->b_data + 4, HFS_BLOCK_SIZE - 4));
 	set_buffer_uptodate(bh);
 	unlock_buffer(bh);
-	mark_buffer_dirty(bh);		/* il commit scrive tutti i buffer sporchi prima del superblocco */
+	mark_buffer_dirty(bh);
+	if (mirror) {
+		struct buffer_head *m = sb_getblk(sb, mirror);
+
+		if (m) {
+			lock_buffer(m);
+			memcpy(m->b_data, bh->b_data, HFS_BLOCK_SIZE);
+			set_buffer_uptodate(m);
+			unlock_buffer(m);
+			mark_buffer_dirty(m);
+			brelse(m);
+		}
+	}		/* il commit scrive tutti i buffer sporchi prima del superblocco */
 	brelse(bh);
 }
 
@@ -161,10 +192,13 @@ static int scan_snap_node(struct super_block *sb, unsigned long *map, u64 blockn
 	u32 n, i;
 	int ret = 0;
 
-	if (depth >= HFS_MAX_LEVEL || blocknr < HFS_FIRST_DATA_BLOCK || blocknr >= HFS_SB(sb)->total_blocks)
+	if (depth >= HFS_MAX_LEVEL || HFS_BREF_BLK(blocknr) < HFS_FIRST_DATA_BLOCK || HFS_BREF_BLK(blocknr) >= HFS_SB(sb)->total_blocks ||
+	    HFS_BREF_MIRROR(blocknr) >= HFS_SB(sb)->total_blocks)
 		return -EUCLEAN;
-	if (__test_and_set_bit(blocknr, map))
+	if (__test_and_set_bit(HFS_BREF_BLK(blocknr), map))
 		return 0;
+	if (HFS_BREF_MIRROR(blocknr))
+		__set_bit(HFS_BREF_MIRROR(blocknr), map);
 	bh = hfs_read_node(sb, blocknr, level);
 	if (IS_ERR(bh))
 		return PTR_ERR(bh);
@@ -234,7 +268,8 @@ int hfs_snap_prepare(struct super_block *sb)
 		goto fail;
 	}
 	if (sbi->snap_table) {
-		if (test_and_set_bit(sbi->snap_table, sbi->used_map) || test_bit(sbi->snap_table, sbi->snap_map)) {
+		if (test_and_set_bit(sbi->snap_table, sbi->used_map) || test_bit(sbi->snap_table, sbi->snap_map) ||
+		    (sbi->snap_table_m && test_and_set_bit(sbi->snap_table_m, sbi->used_map))) {
 			ret = -EUCLEAN;
 			goto fail;
 		}
@@ -273,7 +308,7 @@ static int do_snap_create(struct super_block *sb, void __user *arg)
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct hfs_ioc_snap s;
 	struct hfs_snap_entry *e;
-	u64 newb, oldb;
+	u64 newb, oldb, newm, oldm;
 	u32 i;
 	int ret;
 
@@ -305,15 +340,28 @@ static int do_snap_create(struct super_block *sb, void __user *arg)
 			goto out;
 	}
 	oldb = sbi->snap_table;
+	oldm = sbi->snap_table_m;
 	newb = hfs_alloc_block(sb);
 	ret = -ENOSPC;
 	if (!newb)
 		goto out;
+	newm = 0;
+	if (sbi->dup) {
+		newm = hfs_alloc_block_far(sb, newb + sbi->total_blocks / 2);
+		if (!newm) {
+			hfs_unalloc_run(sb, newb, 1);
+			goto out;
+		}
+	}
 	/* tutto cio' che l'albero raggiunge ora: e' used_map, meno i blocchi della tabella (nuova e vecchia), che non sono nell'albero */
 	bitmap_or(sbi->snap_map, sbi->snap_map, sbi->used_map, sbi->total_blocks);
 	__clear_bit(newb, sbi->snap_map);
 	if (oldb)
 		__clear_bit(oldb, sbi->snap_map);
+	if (newm)
+		__clear_bit(newm, sbi->snap_map);
+	if (oldm)
+		__clear_bit(oldm, sbi->snap_map);
 	e = &sbi->snaps[sbi->snap_count];
 	memset(e, 0, sizeof(*e));
 	e->id = cpu_to_le32(sbi->snap_next_id);
@@ -325,14 +373,17 @@ static int do_snap_create(struct super_block *sb, void __user *arg)
 	sbi->snap_next_id++;
 	if (oldb)
 		hfs_free_block(sb, oldb);
+	if (oldm)
+		hfs_free_block(sb, oldm);
 	sbi->snap_table = newb;
+	sbi->snap_table_m = newm;
 	sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_SNAPSHOT);
-	snap_put_table(sb, newb);
+	snap_put_table(sb, newb, newm);
 	ret = hfs_commit_locked(sb);		/* la scrittura del superblocco rende lo snapshot reale */
 	if (ret)
 		goto out;
 	s.id = le32_to_cpu(e->id);
-	s.root_blocknr = le64_to_cpu(e->root_blocknr);
+	s.root_blocknr = HFS_BREF_BLK(le64_to_cpu(e->root_blocknr));
 	s.root_gen = le64_to_cpu(e->root_gen);
 	s.created_ns = le64_to_cpu(e->created_ns);
 out:
@@ -346,7 +397,7 @@ static int do_snap_delete(struct super_block *sb, void __user *arg)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	unsigned long *new_snap = NULL, *new_used = NULL;
-	u64 newb = 0, oldb;
+	u64 newb = 0, oldb, newm, oldm;
 	u32 id, i, idx = ~0u;
 	int ret;
 
@@ -399,20 +450,34 @@ static int do_snap_delete(struct super_block *sb, void __user *arg)
 		}
 	}
 	oldb = sbi->snap_table;
+	oldm = sbi->snap_table_m;
+	newm = 0;
 	if (sbi->snap_count) {
 		newb = hfs_alloc_block(sb);
+		if (newb && sbi->dup) {
+			newm = hfs_alloc_block_far(sb, newb + sbi->total_blocks / 2);
+			if (!newm) {
+				hfs_unalloc_run(sb, newb, 1);
+				newb = 0;
+			}
+		}
 		if (!newb) {
 			ret = -ENOSPC;
 			if (hfs_snap_load(sb))
 				hfs_abort(sb, "tabella snapshot", ret);
 			goto out;
 		}
-		snap_put_table(sb, newb);
+		snap_put_table(sb, newb, newm);
 		__set_bit(newb, new_used);
+		if (newm)
+			__set_bit(newm, new_used);
 	}
 	if (oldb)
 		hfs_free_block(sb, oldb);
+	if (oldm)
+		hfs_free_block(sb, oldm);
 	sbi->snap_table = newb;
+	sbi->snap_table_m = newm;
 	sbi->txn_dirty = true;
 	ret = hfs_commit_locked(sb);		/* da qui lo snapshot non esiste piu' su disco */
 	if (ret)
@@ -457,7 +522,7 @@ static int do_snap_list(struct super_block *sb, void __user *arg)
 		struct hfs_snap_entry *e = &sbi->snaps[i];
 
 		out[i].id = le32_to_cpu(e->id);
-		out[i].root_blocknr = le64_to_cpu(e->root_blocknr);
+		out[i].root_blocknr = HFS_BREF_BLK(le64_to_cpu(e->root_blocknr));
 		out[i].root_gen = le64_to_cpu(e->root_gen);
 		out[i].created_ns = le64_to_cpu(e->created_ns);
 		memcpy(out[i].name, e->name, HFS_SNAP_NAME);

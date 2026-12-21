@@ -13,7 +13,7 @@ HFS=$TOP/user/build
 BB=$(command -v busybox)
 mkdir -p "$W"; rm -rf "$W/initrd" "$W/crash.img" "$W/log"; mkdir -p "$W/log"
 head -c 1048576 /dev/urandom > "$W/pat"
-"$HFS/mkfs.hyperfs" -L crash -s 96 "$W/crash.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L crash -s 96 "$W/crash.img" >/dev/null
 mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"
 for l in $(ldd "$BB" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done

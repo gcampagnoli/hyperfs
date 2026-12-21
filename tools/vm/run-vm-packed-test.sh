@@ -34,7 +34,7 @@ files["twin1"] = t; files["twin2"] = t
 assert len(files["x1"]) == len(files["x2"]) and files["x1"] != files["x2"]
 for n, b in files.items(): open(os.path.join(d, n), "wb").write(b)
 PY
-"$HFS/hyperfs-import" --slack-mb 64 "$W/src" "$W/p.img" >/dev/null
+"$HFS/hyperfs-import" ${MKFSARGS:-} --slack-mb 64 "$W/src" "$W/p.img" >/dev/null
 gcc -O2 -static -o "$W/packtest" "$TOP/tools/test/packtest.c"
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$W/packtest" "$W/initrd/"
 for b in "$BB" "$HFS/hyperfs-ctl"; do for l in $(ldd "$b" 2>/dev/null | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; mkdir -p "$W/initrd/lib64"; cp -L "$l" "$W/initrd/lib64/"; done; done

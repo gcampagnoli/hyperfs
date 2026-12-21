@@ -530,3 +530,29 @@ superblocco tutte trovate; il demone le registra; il file system continua a risp
 **Limiti.** Si rileva e si riferisce, **non si ripara** (serve una seconda copia: F29). Non si ricalcola l'impronta BLAKE3 dei chunk
 decompressi (lo fa `fsck`): il crc copre i byte sul disco. Il verificato nella cache dei dati (pagine pulite) non è un problema di
 integrità su disco e non si tocca. L'intervallo non è persistito: dopo il riavvio del demone parte subito una passata.
+
+## F29 — Replicazione dei metadati e autoriparazione
+
+**Scelta dell'utente:** due copie dei nodi del B-tree **sullo stesso disco**. Ripara i metadati; i dati si rilevano soltanto
+(F28); il guasto del disco non è coperto. È un'eccezione voluta al principio "una sola istanza canonica".
+
+**Formato.** Bit incompatibile `DUPMETA` (1<<4), scelto alla creazione (`mkfs.hyperfs --dup-meta`, `hyperfs-import --dup-meta`);
+non si attiva su un volume esistente. Nessuna struttura cambia: ogni riferimento a un nodo (`ptr.blocknr`, radice nel
+superblocco e negli snapshot, `snap_table`) diventa un *bref* = primario (32 bit bassi) | copia (32 bit alti). Quindi al massimo
+2^32 blocchi (16 TiB). Le copie sono identiche byte per byte (l'header porta il blocco primario). La copia si alloca lontano
+(circa mezzo volume).
+
+**Kernel** (`kmod/dup.c`). Mappa primario→copia in memoria, riempita leggendo e allocando i nodi; al commit le copie dei nodi
+nuovi sono scritte prima di `sync_blockdev`, quindi prima del superblocco. Lettura: primario non leggibile o non valido → copia,
+che viene riscritta sul primario (in sola lettura si corregge solo in memoria). Lo scrub rilegge entrambe e ripara quella rovinata;
+`hyperfs-ctl info` conta i nodi riparati dal montaggio. La riserva dinamica dei metadati raddoppia.
+**User space.** La libreria usa la copia se il primario è rovinato; `fsck` esige due copie valide e identiche.
+
+**Prova** (`run-vm-dup-test.sh`): tutti i primari rovinati → il volume si monta, contenuto identico, snapshot compreso; tutte le
+copie rovinate → lo scrub le trova e le riscrive, seconda passata pulita; scritture, tree-layout e snap-delete successivi restano
+doppi; entrambe le copie di un nodo rovinate → montaggio rifiutato senza crash; `fsck` pulito sul volume finale.
+
+**Costi.** Spazio: un blocco in più per nodo (sul corpus importato 342 blocchi su 26 103, circa 1,3%). Scritture dei metadati
+raddoppiate (tempi non misurati). Il superblocco era già doppio.
+**Limiti.** Una sola copia in più sullo stesso disco: non copre il guasto del disco né i blocchi dati. Un nodo mai riletto resta
+rovinato su disco finché non passa lo scrub. Non si converte un volume esistente (si reimporta).

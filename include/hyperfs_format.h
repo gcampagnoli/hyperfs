@@ -330,7 +330,13 @@ struct hfs_super_block {
 #define HFS_INCOMPAT_SNAPSHOT	(1u << 1)	/* il volume ha (o ha avuto) snapshot: i blocchi raggiungibili da uno snapshot non si liberano */
 #define HFS_INCOMPAT_SEQ	(1u << 2)	/* il volume ha (o ha avuto) nodi di sequenza condivisi nei riferimenti PACKED */
 #define HFS_INCOMPAT_QUOTA	(1u << 3)	/* il volume ha (o ha avuto) limiti di quota */
-#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA)
+#define HFS_INCOMPAT_DUPMETA	(1u << 4)	/* ogni nodo del B-tree (e la tabella snapshot) ha una copia: puntatori "bref" */
+#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA | HFS_INCOMPAT_DUPMETA)
+
+/* bref: blocco del nodo (bit 0-31) e della sua copia (bit 32-63, 0 = nessuna). Senza DUPMETA e' il blocco e basta. */
+#define HFS_BREF(blk, mirror)	((uint64_t)(blk) | ((uint64_t)(mirror) << 32))
+#define HFS_BREF_BLK(r)		((uint64_t)(r) & 0xffffffffu)
+#define HFS_BREF_MIRROR(r)	((uint64_t)(r) >> 32)
 
 /* Limiti di un utente o gruppo (0 = illimitato); i blocchi sono logici (4 KiB). L'uso non si salva: si ricalcola al montaggio. */
 struct hfs_quota_item {

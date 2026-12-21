@@ -12,3 +12,4 @@
 ./treelay.o
 ./quota.o
 ./scrub.o
+./dup.o

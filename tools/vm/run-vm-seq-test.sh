@@ -17,7 +17,7 @@ for n in ("B1","B2","B3","B4","B5"): open(os.path.join(d, n), "wb").write(base)
 open(os.path.join(d, "U1"), "wb").write(text(60000))
 PY
 cp "$W/src/B1" "$W/initrd/orig/B1"
-"$HFS/hyperfs-import" --slack-mb 64 "$W/src" "$W/s.img" | tail -1
+"$HFS/hyperfs-import" ${MKFSARGS:-} --slack-mb 64 "$W/src" "$W/s.img" | tail -1
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$HFS/hyperfs-ctl" "$W/initrd/"
 for b in "$BB" "$HFS/hyperfs-ctl"; do for l in $(ldd "$b" 2>/dev/null | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")" "$W/initrd/lib64"; cp -L "$l" "$W/initrd$l"; cp -L "$l" "$W/initrd/lib64/"; done; done
 install -m755 "$HERE/guest-seq-init.sh" "$W/initrd/init"; sed -i "s|\${MODARGS}|${MODARGS:-}|" "$W/initrd/init"

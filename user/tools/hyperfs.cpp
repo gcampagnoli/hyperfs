@@ -47,18 +47,19 @@ static hfs_inode_item new_inode(u32 mode, u32 uid, u32 gid, u32 nlink) {
 }
 
 static int cmd_mkfs(std::vector<std::string> a) {
-    std::string label; u64 size_mb = 64;
+    std::string label; u64 size_mb = 64; bool dup = false;
     std::vector<std::string> pos;
     for (size_t i = 0; i < a.size(); i++) {
-        if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
+        if (a[i] == "--dup-meta") dup = true;
+        else if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
         else if (a[i] == "-s" && i + 1 < a.size()) size_mb = std::stoull(a[++i]);
         else pos.push_back(a[i]);
     }
-    if (pos.size() != 1) { fprintf(stderr, "uso: mkfs.hyperfs [-L etichetta] [-s MiB] <immagine|dispositivo>\n"); return 2; }
+    if (pos.size() != 1) { fprintf(stderr, "uso: mkfs.hyperfs [--dup-meta] [-L etichetta] [-s MiB] <immagine|dispositivo>\n"); return 2; }
     // sicurezza: su un dispositivo a blocchi l'utente deve passarlo esplicitamente e non deve essere montato
     create_image(pos[0], size_mb << 20);
     Image img(pos[0], true);
-    VolumeOptions o; o.label = label; o.slack_blocks = 0;
+    VolumeOptions o; o.label = label; o.slack_blocks = 0; o.dup_meta = dup;
     Builder b(img, o);
     b.put_inode(HFS_ROOT_INO, new_inode(S_IFDIR | 0755, 0, 0, 2));
     b.finish();
@@ -174,14 +175,15 @@ struct Importer {
 };
 
 static int cmd_import(std::vector<std::string> a) {
-    std::string label; u64 slack_mb = 16;
+    std::string label; u64 slack_mb = 16; bool dup = false;
     std::vector<std::string> pos;
     for (size_t i = 0; i < a.size(); i++) {
-        if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
+        if (a[i] == "--dup-meta") dup = true;
+        else if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
         else if (a[i] == "--slack-mb" && i + 1 < a.size()) slack_mb = std::stoull(a[++i]);
         else pos.push_back(a[i]);
     }
-    if (pos.size() != 2) { fprintf(stderr, "uso: hyperfs-import [-L etichetta] [--slack-mb N] <cartella> <immagine>\n"
+    if (pos.size() != 2) { fprintf(stderr, "uso: hyperfs-import [--dup-meta] [-L etichetta] [--slack-mb N] <cartella> <immagine>\n"
                                            "  l'immagine viene creata (o sovrascritta se e' un file regolare)\n"); return 2; }
     struct stat st{};
     if (lstat(pos[0].c_str(), &st) < 0 || !S_ISDIR(st.st_mode)) throw Error(pos[0] + " non e' una cartella");
@@ -190,7 +192,7 @@ static int cmd_import(std::vector<std::string> a) {
         throw Error("import offline su dispositivo a blocchi non consentito dallo strumento (usare un file immagine)");
     { int fd = ::open(pos[1].c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644); if (fd < 0) throw Error("creazione immagine"); ::close(fd); }
     Image img(pos[1], true);
-    VolumeOptions o; o.label = label; o.slack_blocks = slack_mb * 256;
+    VolumeOptions o; o.label = label; o.slack_blocks = slack_mb * 256; o.dup_meta = dup;
     Builder b(img, o);
     Importer imp{b, {}, {}, 0, 0, 0};
     imp.import_dir(pos[0], HFS_ROOT_INO, st);
@@ -312,10 +314,21 @@ struct Fsck {
         if (!blockuse.emplace(b, kind).second) err(who + ": blocco " + std::to_string(b) + " usato due volte");
     }
 
-    void walk(u64 bn, int level, const Key* parent_first, Key& last, bool& have_last) {
+    void walk(u64 ref, int level, const Key* parent_first, Key& last, bool& have_last) {
+        const u64 bn = HFS_BREF_BLK(ref), mirror = HFS_BREF_MIRROR(ref);
         Bytes b;
-        try { b = r.read_node(bn); } catch (Error& e) { err(e.what()); return; }
+        try { b = r.read_node(ref); } catch (Error& e) { err(e.what()); return; }
         claim(bn, 1, "nodo");
+        if (r.sb().feat_incompat & HFS_INCOMPAT_DUPMETA) {
+            if (!mirror) err("nodo " + std::to_string(bn) + ": senza copia");
+            else {
+                claim(mirror, 1, "copia del nodo");
+                for (u64 at : {bn, mirror}) {
+                    try { if (r.read_node_copy(at, bn) != b) err("nodo " + std::to_string(bn) + ": le due copie sono diverse"); }
+                    catch (Error& e) { err(std::string(e.what()) + (at == bn ? " (primario; la copia e' buona)" : " (copia)")); }
+                }
+            }
+        } else if (mirror) err("nodo " + std::to_string(bn) + ": bref con copia senza il bit di funzionalita'");
         nodes++;
         hfs_node_header h; std::memcpy(&h, b.data(), sizeof h);
         if (h.level != level) { err("nodo " + std::to_string(bn) + ": livello " + std::to_string(h.level) + " invece di " + std::to_string(level)); return; }
@@ -681,8 +694,16 @@ struct Fsck {
         r.use_snapshot(back);
         ctx.clear();
         if (live.snap_table) {
-            if (all_blocks.count(live.snap_table)) err("la tabella degli snapshot occupa un blocco dell'albero");
-            all_blocks.insert(live.snap_table);
+            for (u64 tb : {HFS_BREF_BLK(live.snap_table), HFS_BREF_MIRROR(live.snap_table)}) {
+                if (!tb) continue;
+                if (all_blocks.count(tb)) err("la tabella degli snapshot occupa un blocco dell'albero");
+                all_blocks.insert(tb);
+            }
+            if (HFS_BREF_MIRROR(live.snap_table)) {
+                Bytes x(HFS_BLOCK_SIZE), y(HFS_BLOCK_SIZE);
+                r.image().read_block(HFS_BREF_BLK(live.snap_table), x.data()); r.image().read_block(HFS_BREF_MIRROR(live.snap_table), y.data());
+                if (x != y) err("le due copie della tabella degli snapshot sono diverse");
+            }
         }
         referenced = all_blocks.size() + HFS_FIRST_DATA_BLOCK;
         if (referenced != live.used_blocks) err("blocchi referenziati " + std::to_string(referenced) + " diversi da used_blocks " + std::to_string(live.used_blocks));
@@ -729,7 +750,7 @@ static int cmd_rollback(std::vector<std::string> a) {
     img.write_block(cur.gen & 1, blk);
     img.sync();
     printf("volume riportato allo snapshot %u '%s' (radice %llu); nuova generazione %llu\n", pick.id, (const char*)pick.name,
-           (unsigned long long)pick.root_blocknr, (unsigned long long)cur.gen);
+           (unsigned long long)HFS_BREF_BLK(pick.root_blocknr), (unsigned long long)cur.gen);
     return 0;
 }
 
@@ -747,11 +768,12 @@ static int cmd_dump(std::vector<std::string> a) {
              s.uuid[8], s.uuid[9], s.uuid[10], s.uuid[11], s.uuid[12], s.uuid[13], s.uuid[14], s.uuid[15]);
     printf("HyperFS versione %u, blocco %u, uuid %s, etichetta '%.32s'\n", s.version, s.block_size, uuid, (const char*)s.label);
     printf("generazione %llu, radice blocco %llu, blocchi totali %llu, usati %llu, prossimo ino %llu\n",
-           (unsigned long long)s.gen, (unsigned long long)s.root_blocknr, (unsigned long long)s.total_blocks,
+           (unsigned long long)s.gen, (unsigned long long)HFS_BREF_BLK(s.root_blocknr), (unsigned long long)s.total_blocks,
            (unsigned long long)s.used_blocks, (unsigned long long)s.next_ino);
+    if (s.feat_incompat & HFS_INCOMPAT_DUPMETA) printf("metadati doppi: ogni nodo del B-tree ha una copia (radice: copia nel blocco %llu)\n", (unsigned long long)HFS_BREF_MIRROR(s.root_blocknr));
     try {
         for (auto& e : r.snapshots())
-            printf("snapshot %u '%s': radice %llu, generazione %llu\n", e.id, (const char*)e.name, (unsigned long long)e.root_blocknr, (unsigned long long)e.root_gen);
+            printf("snapshot %u '%s': radice %llu, generazione %llu\n", e.id, (const char*)e.name, (unsigned long long)HFS_BREF_BLK(e.root_blocknr), (unsigned long long)e.root_gen);
     } catch (Error& e) { printf("tabella degli snapshot non valida: %s\n", e.what()); }
     if (!items) return 0;
     r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {

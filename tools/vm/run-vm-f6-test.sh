@@ -8,7 +8,7 @@ KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v bu
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt} "$W/src"
 cp -r "$CORPUS" "$W/src/corpus"
 gcc -O2 -static -o "$W/mailload" "$TOP/tools/test/mailload.c"
-"$HFS/hyperfs-import" --slack-mb ${SLACK_MB:-400} "$W/src" "$W/f.img" >/dev/null
+"$HFS/hyperfs-import" ${MKFSARGS:-} --slack-mb ${SLACK_MB:-400} "$W/src" "$W/f.img" >/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$W/mailload" "$HFS/hyperfs-ctl" "$HFS/hyperfsd" "$W/initrd/"
 for b in "$BB" "$HFS/hyperfsd"; do for l in $(ldd "$b" 2>/dev/null | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; mkdir -p "$W/initrd/lib64"; cp -L "$l" "$W/initrd/lib64/"; done; done
 sed "s/\${F6_SECS:-12}/${F6_SECS:-12}/" "$HERE/guest-f6-init.sh" > "$W/initrd/init"; chmod +x "$W/initrd/init"

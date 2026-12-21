@@ -6,7 +6,7 @@ KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 mkdir -p "$W"; rm -rf "$W/initrd" "$W/s.img"
 head -c 1048576 /dev/urandom > "$W/pat"
-"$HFS/mkfs.hyperfs" -L stress -s 24 "$W/s.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L stress -s 24 "$W/s.img" >/dev/null
 mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"
 for l in $(ldd "$BB" | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")"; cp -L "$l" "$W/initrd$l"; done
