@@ -45,6 +45,9 @@ static Mode parse_mode(const std::string& s) {
 struct Config {
     std::string mnt;
     Mode archive = Mode::Sim, restore = Mode::Sim, groups = Mode::Sim, launch = Mode::Sim, compact = Mode::Sim, relayout = Mode::Off;
+    Mode dedup = Mode::Sim;                   // dedup dei contenuti incomprimibili (chunk RAW, senza compressione)
+    double dedup_min_share = 25.0;            // percentuale minima di byte gia' presenti (o in altri candidati) perche' convenga
+    uint64_t dedup_min_bytes = 16384;         // file piu' piccoli non si considerano
     double relayout_min_jump = 10.0;          // percentuale di salti fisici oltre la quale un gruppo si riordina
     double compact_min_dead = 25.0; unsigned compact_max_seg = 64;   // soglia di spazio morto per segmento, segmenti per periodo
     double period_s = 3600;
@@ -146,6 +149,7 @@ struct Tracked {
     bool has_recipe = false;
     uint64_t layout_sig = 0;       // firma dell'ultimo piano di lancio applicato
     uint64_t incompressible_size = 0;   // dimensione alla quale il campione e' risultato incomprimibile
+    uint64_t dd_size = 0; int64_t dd_mtime = 0;   // il digest in cache e' valido finche' dimensione e mtime non cambiano
     bool no_pack = false;          // il kernel ha rifiutato per sempre l'archiviazione (dimensione, tipo)
 };
 
@@ -154,6 +158,7 @@ public:
     explicit Daemon(Config c) : cfg_(std::move(c)), ctl_(cfg_.mnt), th_(cfg_.mnt, cfg_.throttle) {}
 
     int run() {
+        cfg_.pol.dedup_compressed = cfg_.dedup != Mode::Off;
         if (cfg_.idle_hours > 0)
             cfg_.pol.idle_periods = std::max(1u, (unsigned)std::ceil(cfg_.idle_hours * 3600.0 / std::max(cfg_.period_s, 1e-3)));
         if (cfg_.numa != "off") {
@@ -210,6 +215,14 @@ private:
     ChunkStore store_;
     LaunchTracer tracer_;
     uint64_t dropped_ = 0;
+    // dedup degli incomprimibili: impronte dei candidati e chunk gia' nel volume
+    struct DD { ChunkDigest d; uint64_t size = 0; int64_t mtime = 0; };
+    std::map<uint64_t, DD> dd_;
+    std::unordered_set<uint64_t> known_ids_;
+    uint64_t known_period_ = ~0ull, period_no_ = 0;
+    std::unordered_map<uint64_t, uint32_t> dd_cnt_;   // in quanti candidati compare ogni chunk (ricalcolato quando cambia dd_)
+    uint64_t dd_ver_ = 1, dd_cnt_ver_ = 0;
+    std::map<uint64_t, std::string> dd_verdict_;      // ultimo verdetto registrato per file (per non ripetere il log)
     size_t last_groups_ = 0;
     std::map<uint64_t, int> mail_group_;       // ino -> gruppo dell'ipergrafo (posta), per il riordino fisico
     uint64_t relayout_sig_ = 0;
@@ -295,6 +308,63 @@ private:
         return dicts_.get();
     }
 
+    // Chunk gia' memorizzati nel volume (si rileggono al massimo una volta per periodo).
+    void refresh_known() {
+        if (known_period_ == period_no_) return;
+        known_ids_.clear();
+        uint64_t since = 0;
+        do { for (auto& ch : ctl_.chunk_list(since)) known_ids_.insert(ch.id); } while (since);
+        known_period_ = period_no_;
+    }
+
+    // Dedup di un file incomprimibile: si archivia (chunk RAW) solo se abbastanza dei suoi chunk esistono gia' nel volume
+    // o in altri file candidati; altrimenti non c'e' niente da guadagnare e resta com'e'. true = archiviato.
+    bool dedup_incompressible(uint64_t ino, Tracked& t, uint64_t span, bool apply) {
+        struct stat sb;
+        if (::stat(t.path.c_str(), &sb) != 0) return false;
+        int64_t mt = (int64_t)sb.st_mtim.tv_sec * 1000000000ll + sb.st_mtim.tv_nsec;
+        auto it = dd_.find(ino);
+        if (it == dd_.end() || it->second.size != (uint64_t)sb.st_size || it->second.mtime != mt) {
+            DD x; x.d = chunk_digest(t.path, span, [&] { th_.checkpoint(); }); x.size = sb.st_size; x.mtime = mt;
+            it = dd_.insert_or_assign(ino, std::move(x)).first;
+            dd_ver_++;
+        }
+        refresh_known();
+        if (dd_cnt_ver_ != dd_ver_) {
+            dd_cnt_.clear();
+            for (auto& [i, x] : dd_) {
+                std::unordered_set<uint64_t> own;
+                for (uint64_t id : x.d.ids) if (own.insert(id).second) dd_cnt_[id]++;
+            }
+            dd_cnt_ver_ = dd_ver_;
+        }
+        auto& cnt = dd_cnt_;
+        auto& d = it->second.d;
+        uint64_t shared = 0, total = 0;
+        for (size_t k = 0; k < d.ids.size(); k++) {
+            total += d.lens[k];
+            if (known_ids_.count(d.ids[k]) || cnt.at(d.ids[k]) >= 2) shared += d.lens[k];
+        }
+        double pct = total ? 100.0 * shared / total : 0.0;
+        if (pct < cfg_.dedup_min_share) {
+            std::string v = "no";
+            if (dd_verdict_[ino] != v) { dd_verdict_[ino] = v; log("%s resta com'e': incomprimibile e solo %.0f%% dei chunk esiste altrove (soglia %.0f%%)", t.path.c_str(), pct, cfg_.dedup_min_share); }
+            return false;
+        }
+        if (!apply) {
+            if (dd_verdict_[ino] == "sim") return false;
+            dd_verdict_[ino] = "sim";
+            log("SIMULA dedup di %s: incomprimibile, %.0f%% dei %llu byte esiste gia' o in altri file: si archivierebbe a chunk RAW", t.path.c_str(), pct, (unsigned long long)total);
+            return false;
+        }
+        auto r = pack_file(ctl_, t.path, ino, nullptr, span, 3, 0.05, [&] { th_.checkpoint(); }, true);
+        for (uint64_t id : d.ids) known_ids_.insert(id);
+        dd_.erase(ino); dd_ver_++;
+        log("DEDUP %s [incomprimibile]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati (chunk RAW)", t.path.c_str(),
+            (unsigned long long)r.file_bytes, r.chunks, r.new_chunks, r.dedup_chunks, (unsigned long long)r.stored_bytes);
+        return true;
+    }
+
     bool apply_archive(uint64_t ino, Tracked& t) {
         try {
             auto st = ctl_.stats(ino);
@@ -310,11 +380,18 @@ private:
                 }
             }
             if (!fsize) { t.no_pack = true; return false; }
-            auto sample = sample_content(t.path, fsize);
-            if (!sample.empty() && looks_incompressible(sample)) {
-                t.st.kind = Kind::Compressed; t.incompressible_size = fsize;
-                log("%s resta com'e': contenuto incomprimibile (campione)", t.path.c_str());
-                return false;
+            bool incomp = t.st.kind == Kind::Compressed;
+            if (!incomp) {
+                auto sample = sample_content(t.path, fsize);
+                incomp = !sample.empty() && looks_incompressible(sample);
+                if (incomp) { t.st.kind = Kind::Compressed; t.incompressible_size = fsize; }
+            }
+            if (incomp) {
+                if (cfg_.dedup == Mode::Off || fsize < cfg_.dedup_min_bytes) {
+                    if (dd_verdict_[ino] != "skip") { dd_verdict_[ino] = "skip"; log("%s resta com'e': contenuto incomprimibile", t.path.c_str()); }
+                    return false;
+                }
+                return dedup_incompressible(ino, t, span, cfg_.dedup == Mode::Apply);
             }
             st = ctl_.stats(ino);
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
@@ -384,6 +461,7 @@ private:
     }
 
     void end_of_period() {
+        period_no_++;
         maybe_train();
         for (auto& [ino, t] : files_) {
             th_.checkpoint();       // cortesia: aspetta se le applicazioni stanno usando il volume
@@ -583,6 +661,7 @@ static int usage() {
         "uso: hyperfsd analyze <cartella> [gruppi] [--throttle <cartella-di-prova>] [--loop]   simulazione offline (nessuna modifica)\n"
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
+        "  --dedup off|sim|apply  --dedup-min-share PERCENTO  --dedup-min-kb KB   (dedup dei contenuti incomprimibili: chunk RAW, solo se convengono)\n"
         "  --relayout off|sim|apply  --relayout-min-jump PERCENTO   (riordino fisico: i file letti insieme uno dopo l'altro sul disco; predefinito off)\n"
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
@@ -616,6 +695,9 @@ int main(int argc, char** argv) try {
         else if (o == "--restore") c.restore = parse_mode(need());
         else if (o == "--groups") c.groups = parse_mode(need());
         else if (o == "--launch") c.launch = parse_mode(need());
+        else if (o == "--dedup") c.dedup = parse_mode(need());
+        else if (o == "--dedup-min-share") c.dedup_min_share = atof(need().c_str());
+        else if (o == "--dedup-min-kb") c.dedup_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
         else if (o == "--relayout") c.relayout = parse_mode(need());
         else if (o == "--relayout-min-jump") c.relayout_min_jump = atof(need().c_str());
         else if (o == "--compact") c.compact = parse_mode(need());

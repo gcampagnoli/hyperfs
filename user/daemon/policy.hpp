@@ -56,6 +56,7 @@ struct PolicyCfg {
     uint32_t window = 24;              // ampiezza della finestra di ripristino (periodi)
     uint32_t cooldown_factor = 2;      // dopo un ripristino: nessuna archiviazione per factor * idle_periods
     uint64_t min_size = 1024;          // file piu' piccoli non si archiviano (il kernel tiene inline quelli fino a 1021 byte)
+    bool dedup_compressed = false;     // i contenuti incomprimibili sono candidati (la dedup decide se conviene)
     uint32_t hot_restores = 2;         // dopo tanti ripristini il file e' considerato attivo (come un database): non si archivia piu'
 };
 
@@ -94,7 +95,7 @@ inline Decision end_period(FileState& s, const PolicyCfg& c) {
         return Decision::None;
     }
     if (s.cooldown) s.cooldown--;
-    bool eligible = (s.kind == Kind::Mail || s.kind == Kind::Other || s.kind == Kind::Elf) && s.size >= c.min_size;
+    bool eligible = (s.kind == Kind::Mail || s.kind == Kind::Other || s.kind == Kind::Elf || (c.dedup_compressed && s.kind == Kind::Compressed)) && s.size >= c.min_size;
     if (eligible && !s.cooldown && s.idle >= c.idle_periods) {
         s.archived = true;
         return Decision::Archive;

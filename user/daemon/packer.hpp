@@ -109,7 +109,7 @@ inline double dict_gain_pct(const std::vector<uint8_t>& dict, const std::vector<
     return plain ? 100.0 * (1.0 - (double)with / (double)plain) : 0.0;
 }
 
-inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, double min_gain = 0.05, const DictSet* ds = nullptr) {
+inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, double min_gain = 0.05, const DictSet* ds = nullptr, bool raw_only = false) {
     PackPlan p;
     p.file_bytes = content.size();
     std::unordered_set<uint64_t> seen;
@@ -123,7 +123,7 @@ inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, 
         uint64_t id; std::memcpy(&id, pc.hash, 8);
         if (seen.insert(id).second) {
             uint16_t used = 0;
-            auto z = zstd_best(piece, level, ds, &used);
+            auto z = raw_only ? std::vector<uint8_t>() : zstd_best(piece, level, ds, &used);     // incomprimibile: si salta il tentativo
             size_t n = z.size();
             if (n && n <= (size_t)(c.len * (1.0 - min_gain))) {
                 pc.codec = HFS_CODEC_ZSTD; pc.comp_len = (uint32_t)n; pc.dict_id = used;
@@ -187,13 +187,40 @@ inline std::vector<uint8_t> sample_content(const std::string& path, uint64_t siz
     return out;
 }
 
+// Impronta di un file a chunk, senza comprimere: id (primi 8 byte di BLAKE3) e lunghezza di ogni chunk, con gli stessi
+// confini che avrebbe pack_file con la stessa campata (confini forzati ai bordi delle campate): due file uguali danno
+// gli stessi id, e gli id coincidono con quelli che il kernel memorizza.
+struct ChunkDigest { std::vector<uint64_t> ids; std::vector<uint32_t> lens; uint64_t size = 0; };
+
+inline ChunkDigest chunk_digest(const std::string& path, uint64_t span, const std::function<void()>& tick = {}) {
+    ChunkDigest d;
+    uint64_t size = file_size(path);
+    span = std::clamp<uint64_t>(span, 1u << 20, 64u << 20);
+    for (uint64_t off = 0; off < size;) {
+        if (tick) tick();
+        auto content = read_range(path, off, std::min(span, size - off));
+        if (content.empty()) break;
+        for (auto c : cdc::split(content)) {
+            auto piece = std::span<const uint8_t>(content).subspan(c.off, c.len);
+            uint8_t h[32];
+            blake3_hasher hh; blake3_hasher_init(&hh);
+            blake3_hasher_update(&hh, piece.data(), piece.size());
+            blake3_hasher_finalize(&hh, h, 32);
+            uint64_t id; std::memcpy(&id, h, 8);
+            d.ids.push_back(id); d.lens.push_back((uint32_t)c.len);
+        }
+        d.size += content.size(); off += content.size();
+    }
+    return d;
+}
+
 struct PackFileResult { uint64_t file_bytes = 0, stored_bytes = 0; size_t chunks = 0; uint32_t new_chunks = 0, dedup_chunks = 0; unsigned spans = 0; };
 
 // Archivia un file di qualsiasi dimensione, a campate di `span` byte (al piu' 64 MiB, il limite del kernel per chiamata): in
 // memoria c'e' una campata alla volta. Il file non deve essere aperto. Se una campata fallisce la parte gia' archiviata
 // viene scartata. `first_gen` e' la generazione da controllare (0 = leggila dopo la prima lettura, che aggiorna l'atime).
 inline PackFileResult pack_file(const Control& c, const std::string& path, uint64_t ino, const DictSet* ds, uint64_t span = 16u << 20,
-                                int level = 3, double min_gain = 0.05, const std::function<void()>& tick = {}) {
+                                int level = 3, double min_gain = 0.05, const std::function<void()>& tick = {}, bool raw_only = false) {
     PackFileResult R;
     uint64_t size = file_size(path);
     span = std::clamp<uint64_t>(span, 1u << 20, 64u << 20);
@@ -205,7 +232,7 @@ inline PackFileResult pack_file(const Control& c, const std::string& path, uint6
             uint64_t len = std::min(span, size - off);
             auto content = read_range(path, off, len);
             if (content.size() != len) throw CtlError(EAGAIN, "il file e' cambiato durante la lettura");
-            auto plan = make_pack_plan(content, level, min_gain, ds);
+            auto plan = make_pack_plan(content, level, min_gain, ds, raw_only);
             bool last = off + len == size;
             uint64_t gen = off == 0 ? c.stats(ino).gen : 0;       // la lettura aggiorna l'atime: la generazione si legge dopo
             auto r = off == 0 && last ? c.pack(ino, gen, plan.chunks, plan.data) : c.pack_span(ino, gen, off, !last, plan.chunks, plan.data);

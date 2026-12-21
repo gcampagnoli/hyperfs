@@ -294,3 +294,6 @@ Tipo di supporto, lettura PACKED a richieste fuse (4601->785), readahead 1 MiB s
 
 ## F18 — riordino fisico per localita'
 FILE_CHUNKS, riordino per gruppo nel demone (--relayout) e ctl layout/relayout; salti di lettura -77%, distanza -72% in VM (docs/06, sezione F18).
+
+## F19 — dedup incomprimibili
+hyperfsd --dedup: chunk RAW per file incomprimibili con duplicati (docs/06, sezione F19). Prova daemon-dedup su dist e debug.
