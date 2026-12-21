@@ -11,3 +11,4 @@
 ./snap.o
 ./treelay.o
 ./quota.o
+./scrub.o

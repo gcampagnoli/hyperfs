@@ -49,6 +49,9 @@ struct Config {
     Mode dedup = Mode::Sim;                   // dedup dei contenuti incomprimibili (chunk RAW, senza compressione)
     double dedup_min_share = 25.0;            // percentuale minima di byte gia' presenti (o in altri candidati) perche' convenga
     uint64_t dedup_min_bytes = 16384;         // file piu' piccoli non si considerano
+    bool scrub = false;                       // verifica periodica dell'integrita' (sola lettura)
+    double scrub_hours = 168.0;               // intervallo fra due passate complete
+    double scrub_mbps = 20.0;                 // tetto di lettura
     Mode treelayout = Mode::Sim;              // disposizione fisica delle foglie del B-tree (riordino in ordine di chiave)
     double tree_frag = 30.0;                  // % di foglie che spezzano una sequenza contigua oltre la quale si riordina
     unsigned tree_batch = 5000;               // foglie per passo
@@ -234,6 +237,7 @@ private:
     std::map<uint64_t, std::string> dd_verdict_;      // ultimo verdetto registrato per file (per non ripetere il log)
     size_t last_groups_ = 0;
     std::map<uint64_t, int> mail_group_;       // ino -> gruppo dell'ipergrafo (posta), per il riordino fisico
+    bool scrubbing_ = false; time_t scrub_last_ = 0; hfs_ioc_scrub scrub_io_{}; uint64_t scrub_errors_ = 0, scrub_blocks_ = 0;
     uint64_t relayout_sig_ = 0, seq_sig_ = 0, tree_logged_ = 0;
     std::chrono::steady_clock::time_point last_scan_{};
     std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
@@ -523,6 +527,7 @@ private:
         if (cfg_.relayout != Mode::Off) maybe_relayout();
         if (cfg_.seqdedup != Mode::Off) maybe_seqdedup();
         if (cfg_.treelayout != Mode::Off) maybe_treelayout();
+        if (cfg_.scrub) maybe_scrub();
     }
 
     // Dedup gerarchica: i riferimenti di primo livello dei file archiviati si raccolgono in sequenze condivise (nodi annidati)
@@ -531,6 +536,33 @@ private:
     // B-tree COW: con il tempo l'ordine delle chiavi non segue piu' quello dei blocchi. Si misura (tutto l'albero, a cache calda)
     // e, sopra soglia e solo su supporto rotante, si riordina a passi limitati. Su SSD il costo di un salto e' trascurabile:
     // si misura e si riferisce soltanto.
+    // Scrub: se e' passato l'intervallo si fa una passata a passi, con un tetto di byte per periodo (mbps * periodo) e le
+    // pause di cortesia. Gli errori si registrano con il punto preciso; non si ripara (manca una seconda copia).
+    void maybe_scrub() {
+        try {
+            time_t now = time(nullptr);
+            if (!scrubbing_) {
+                if (scrub_last_ && difftime(now, scrub_last_) < cfg_.scrub_hours * 3600.0) return;
+                scrubbing_ = true; scrub_io_ = {}; scrub_errors_ = scrub_blocks_ = 0;
+            }
+            uint64_t budget = (uint64_t)std::max(16.0, cfg_.scrub_mbps * 1048576.0 * cfg_.period_s / 4096.0);
+            uint64_t used = 0;
+            while (used < budget) {
+                th_.checkpoint();
+                scrub_io_.max_blocks = (uint32_t)std::min<uint64_t>(1024, budget - used);
+                std::vector<hfs_scrub_err> errs;
+                scrub_io_ = ctl_.scrub_step(scrub_io_, errs);
+                used += std::max<uint64_t>(1, scrub_io_.blocks); scrub_blocks_ += scrub_io_.blocks; scrub_errors_ += scrub_io_.errors;
+                for (auto& e : errs) log("SCRUB ERRORE tipo %u blocco %llu oggetto %llu offset %llu", e.type, (unsigned long long)e.block, (unsigned long long)e.obj, (unsigned long long)e.off);
+                if (scrub_io_.done) {
+                    log("SCRUB completato: %llu blocchi letti, %llu errori", (unsigned long long)scrub_blocks_, (unsigned long long)scrub_errors_);
+                    scrubbing_ = false; scrub_last_ = now; return;
+                }
+                scrub_io_.from_obj = scrub_io_.next_obj; scrub_io_.from_off = scrub_io_.next_off; scrub_io_.from_type = scrub_io_.next_type;
+            }
+        } catch (const std::exception& e) { log("scrub non riuscito: %s", e.what()); scrubbing_ = false; scrub_last_ = time(nullptr); }
+    }
+
     void maybe_treelayout() {
         try {
             auto m = ctl_.tree_measure();
@@ -730,6 +762,7 @@ static int usage() {
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
         "  --dedup off|sim|apply  --dedup-min-share PERCENTO  --dedup-min-kb KB   (dedup dei contenuti incomprimibili: chunk RAW, solo se convengono)\n"
+        "  --scrub on|off  --scrub-hours H  --scrub-mbps MB/s   (verifica periodica dal disco, sola lettura; predefinito off)\n"
         "  --treelayout off|sim|apply  --tree-frag PCT  --tree-batch N   (riordino fisico delle foglie del B-tree, solo HDD; predefinito sim)\n"
         "  --seqdedup off|sim|apply  --seq-min-gain BYTE  --seq-mem-mb MB   (dedup gerarchica: sequenze condivise di riferimenti fra i file archiviati; predefinito sim)\n"
         "  --relayout off|sim|apply  --relayout-min-jump PERCENTO   (riordino fisico: i file letti insieme uno dopo l'altro sul disco; predefinito off)\n"
@@ -768,6 +801,9 @@ int main(int argc, char** argv) try {
         else if (o == "--dedup") c.dedup = parse_mode(need());
         else if (o == "--dedup-min-share") c.dedup_min_share = atof(need().c_str());
         else if (o == "--dedup-min-kb") c.dedup_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
+        else if (o == "--scrub") c.scrub = need() == "on";
+        else if (o == "--scrub-hours") c.scrub_hours = atof(need().c_str());
+        else if (o == "--scrub-mbps") c.scrub_mbps = atof(need().c_str());
         else if (o == "--treelayout") c.treelayout = parse_mode(need());
         else if (o == "--tree-frag") c.tree_frag = atof(need().c_str());
         else if (o == "--tree-batch") c.tree_batch = (unsigned)std::max(1, atoi(need().c_str()));

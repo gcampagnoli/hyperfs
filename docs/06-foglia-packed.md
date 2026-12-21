@@ -508,3 +508,25 @@ anche come byte con K/M/G), `quota-get`, `quota-report`.
 scaduta, privilegi, rimontaggio (report identico), file aperto e cancellato; fsck pulito.
 **Limiti.** Non è l'interfaccia `quotactl`/`repquota` di Linux (strumenti propri); il periodo di grazia riparte al rimontaggio
 (non è persistito); i montaggi di snapshot (sola lettura) non applicano quote; l'uso si calcola solo su montaggio rw.
+
+## F28 — Scrubbing periodico e verifica integrità
+
+**Cosa verifica.** Rilegge **dal disco, non dalla cache** (bio proprie, `kmod/scrub.c`) tutto ciò che ha un checksum: i due slot del
+superblocco, la tabella snapshot, ogni nodo del B-tree (magic, posizione, crc, livello), i blocchi delle estensioni PLAIN contro i
+loro item CSUM, i chunk PACKED (crc dei byte memorizzati), i dizionari; con `snap_id` l'albero di uno snapshot (i blocchi
+trattenuti solo dagli snapshot non si vedono dall'albero vivo). Le estensioni INLINE stanno nei nodi. Non si verificano i nodi
+creati dopo l'ultimo commit (contati come saltati, al giro dopo); prima di ogni passo si fa un commit.
+
+**Meccanismo.** ioctl `SCRUB` (#31, `CAP_SYS_ADMIN`): passo con budget di blocchi e ripresa per chiave, sotto `tree_lock` in
+lettura (i blocchi verificati non possono essere liberati e riusati durante il passo). Restituisce contatori ed errori precisi (tipo,
+blocco, inode o id, offset logico). `hyperfs-ctl scrub [--snapshot id] [--step N]` fa una passata intera ed esce con 1 se trova
+errori.
+**Demone (politica).** `--scrub on` (predefinito off), `--scrub-hours H` (168), `--scrub-mbps` (20): quando è scaduto
+l'intervallo avanza a passi, al più `mbps × periodo` byte per periodo, con le pause di cortesia; registra ogni errore.
+
+**Prova** (`run-vm-scrub-test.sh`): volume sano 0 errori (anche a passi piccoli, stessi blocchi dati); 60 scrub mentre si scrive,
+cancella e archivia senza falsi positivi; corruzioni iniettate su dati PLAIN (inode e offset giusti), chunk, nodo dell'albero e
+superblocco tutte trovate; il demone le registra; il file system continua a rispondere.
+**Limiti.** Si rileva e si riferisce, **non si ripara** (serve una seconda copia: F29). Non si ricalcola l'impronta BLAKE3 dei chunk
+decompressi (lo fa `fsck`): il crc copre i byte sul disco. Il verificato nella cache dei dati (pagine pulite) non è un problema di
+integrità su disco e non si tocca. L'intervallo non è persistito: dopo il riavvio del demone parte subito una passata.

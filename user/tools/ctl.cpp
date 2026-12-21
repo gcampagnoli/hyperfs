@@ -33,7 +33,7 @@ static int usage() {
         "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
         "  refs <file> [-v] | seq-factor <file> <inizio> <n> [seq]   riferimenti di primo livello / fattorizzazione in sequenza\n"
         "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
-        "  quota-set user|group <id> <blk-soft> <blk-hard> <ino-soft> <ino-hard> | quota-get user|group <id> | quota-report\n        tree-layout [--apply [--batch N]]   frammentazione delle foglie del B-tree / riordino fisico\n        dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
+        "  scrub [--snapshot <id>] [--step <blocchi>]\n        quota-set user|group <id> <blk-soft> <blk-hard> <ino-soft> <ino-hard> | quota-get user|group <id> | quota-report\n        tree-layout [--apply [--batch N]]   frammentazione delle foglie del B-tree / riordino fisico\n        dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
         "  compact [--min-dead <percento>] [--max-seg <n>] [--dry-run]   compatta i segmenti con molto spazio morto\n"
         "  recompress [--dict <id>] [--max <n>] [--min-gain <percento>] [--force]   ricomprime i chunk con i dizionari (stesso contenuto)\n");
     return 2;
@@ -230,6 +230,22 @@ int main(int argc, char** argv) try {
                 printf("partizione %zu (%zu file) saltata: %s\n", g + 1, sub.size(), e.what());
             }
         }
+    } else if (cmd == "scrub") {
+        // scrub [--snapshot <id>] [--step <blocchi>]: rilegge dal disco tutto cio' che ha un checksum; codice 1 se trova errori
+        hfs_ioc_scrub io{}; io.max_blocks = 4096;
+        for (int a = 3; a < argc; a++) { std::string s = argv[a]; if (s == "--snapshot" && a + 1 < argc) io.snap_id = (uint32_t)atoi(argv[++a]); else if (s == "--step" && a + 1 < argc) io.max_blocks = (uint32_t)atoi(argv[++a]); }
+        std::vector<hfs_scrub_err> errs; uint64_t blocks = 0, nodes = 0, data = 0, chunks = 0, dicts = 0, errors = 0, skipped = 0, steps = 0;
+        for (;;) {
+            io = c.scrub_step(io, errs); steps++;
+            blocks += io.blocks; nodes += io.nodes; data += io.data_blocks; chunks += io.chunks; dicts += io.dicts; errors += io.errors; skipped += io.skipped;
+            if (io.done) break;
+            io.from_obj = io.next_obj; io.from_off = io.next_off; io.from_type = io.next_type;
+        }
+        static const char* names[] = {"?", "nodo", "dati", "chunk", "dizionario", "superblocco", "tabella-snapshot", "lettura"};
+        for (auto& e : errs) printf("ERRORE %s blocco %llu oggetto %llu offset %llu\n", names[e.type < 8 ? e.type : 0], (unsigned long long)e.block, (unsigned long long)e.obj, (unsigned long long)e.off);
+        printf("scrub: %llu passi, %llu blocchi letti, %llu nodi, %llu blocchi dati, %llu chunk, %llu dizionari, %llu saltati, %llu errori\n", (unsigned long long)steps, (unsigned long long)blocks, (unsigned long long)nodes,
+               (unsigned long long)data, (unsigned long long)chunks, (unsigned long long)dicts, (unsigned long long)skipped, (unsigned long long)errors);
+        if (errors) return 1;
     } else if (cmd == "quota-set") {
         // quota-set user|group <id> <blocchi-soft> <blocchi-hard> <inode-soft> <inode-hard>; blocchi con suffisso K/M/G = byte
         auto size = [](const std::string& v) { char* e; uint64_t n = strtoull(v.c_str(), &e, 0); uint64_t mul = *e == 'K' ? 1024 : *e == 'M' ? 1048576 : *e == 'G' ? 1073741824 : 0; return mul ? (n * mul + 4095) / 4096 : n; };

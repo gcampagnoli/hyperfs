@@ -82,6 +82,11 @@ public:
         std::vector<hfs_ioc_quota> v(4096); hfs_ioc_quota_list l{}; l.buf = reinterpret_cast<uintptr_t>(v.data()); l.max = 4096;
         call(HYPERFS_IOC_QUOTA_LIST, l, "QUOTA_LIST"); v.resize(l.nret); return v;
     }
+    // Scrub: un passo da `io` (vedi hfs_ioc_scrub); `errs` riceve gli errori del passo.
+    hfs_ioc_scrub scrub_step(hfs_ioc_scrub io, std::vector<hfs_scrub_err>& errs) const {
+        std::vector<hfs_scrub_err> v(256); io.errbuf = reinterpret_cast<uintptr_t>(v.data()); io.nerr_max = 256;
+        call(HYPERFS_IOC_SCRUB, io, "SCRUB"); v.resize(io.nerr); errs.insert(errs.end(), v.begin(), v.end()); return io;
+    }
     // Disposizione fisica del B-tree: misura (tutto l'albero) o un passo di riordino da `io` (vedi hfs_ioc_tree_layout).
     hfs_ioc_tree_layout tree_layout(hfs_ioc_tree_layout io) const { call(HYPERFS_IOC_TREE_LAYOUT, io, "TREE_LAYOUT"); return io; }
     hfs_ioc_tree_layout tree_measure() const { hfs_ioc_tree_layout io{}; io.flags = HFS_TREE_MEASURE; return tree_layout(io); }

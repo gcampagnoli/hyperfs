@@ -490,6 +490,8 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return hfs_snap_ioctl(sb, cmd, uarg);
 	case HYPERFS_IOC_TREE_LAYOUT:
 		return hfs_tree_ioctl(sb, uarg);
+	case HYPERFS_IOC_SCRUB:
+		return hfs_scrub_ioctl(sb, uarg);
 	case HYPERFS_IOC_SET_TELEMETRY:
 		return do_set_tele(sb, uarg);
 	case HYPERFS_IOC_SET_CLASS:

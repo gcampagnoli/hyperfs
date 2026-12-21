@@ -87,6 +87,7 @@ struct hfs_sb_info {
 	u64 st_meta_peak;			/* massimo della riserva dinamica dei metadati */
 	struct xarray quotas;			/* (tipo<<32|id) -> struct hfs_qent */
 	struct mutex qlock;
+	u64 st_scrub_errors;			/* errori trovati dallo scrub dal montaggio */
 	u64 st_quota_fail;			/* operazioni rifiutate per quota */
 	u64 st_resv_fail;			/* prenotazioni rifiutate (ENOSPC al write) */
 	u32 media;				/* HFS_MEDIA_HDD / HFS_MEDIA_SSD (deciso al montaggio) */
@@ -159,6 +160,7 @@ struct hfs_cursor {
 int hfs_leaf_at(struct hfs_cursor *c, const struct hfs_key *from, u64 *blk, struct hfs_key *last, bool *cur);
 int hfs_leaf_touch(struct hfs_cursor *c, const struct hfs_key *key);
 long hfs_tree_ioctl(struct super_block *sb, void __user *arg);
+long hfs_scrub_ioctl(struct super_block *sb, void __user *arg);
 /* quota.c */
 u64 hfs_quota_blocks(struct inode *inode);
 void hfs_quota_account(struct super_block *sb, u32 uid, u32 gid, s64 dblk, s64 dino);

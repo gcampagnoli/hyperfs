@@ -284,6 +284,26 @@ struct hfs_ioc_quota {
 };
 struct hfs_ioc_quota_list { __u64 buf; __u32 max, nret, total, pad; };
 
+/*
+ * SCRUB: un passo di verifica (vedi kmod/scrub.c). Si parte con la chiave a zero e si ripete con from = next finche' done.
+ * snap_id != 0 verifica l'albero di uno snapshot. max_blocks = budget di letture per il passo (almeno un elemento avanza).
+ */
+#define HFS_SCRUB_NODE		1
+#define HFS_SCRUB_DATA		2
+#define HFS_SCRUB_CHUNK		3
+#define HFS_SCRUB_DICT		4
+#define HFS_SCRUB_SUPER		5
+#define HFS_SCRUB_SNAPTABLE	6
+#define HFS_SCRUB_IO		7
+struct hfs_scrub_err { __u32 type, pad; __u64 block, obj, off; };	/* obj = inode, id del chunk/dizionario */
+struct hfs_ioc_scrub {
+	__u64 from_obj, from_off; __u8 from_type, pad[7];
+	__u32 max_blocks, snap_id, nerr_max, nerr;
+	__u64 errbuf;						/* struct hfs_scrub_err[nerr_max] */
+	__u64 next_obj, next_off; __u8 next_type, done, pad2[6];
+	__u64 blocks, nodes, data_blocks, chunks, dicts, items, errors, skipped;
+};
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -312,6 +332,7 @@ struct hfs_ioc_quota_list { __u64 buf; __u32 max, nret, total, pad; };
 #define HYPERFS_IOC_QUOTA_SET		_IOW(HFS_IOC_MAGIC, 28, struct hfs_ioc_quota)
 #define HYPERFS_IOC_QUOTA_GET		_IOWR(HFS_IOC_MAGIC, 29, struct hfs_ioc_quota)
 #define HYPERFS_IOC_QUOTA_LIST		_IOWR(HFS_IOC_MAGIC, 30, struct hfs_ioc_quota_list)
+#define HYPERFS_IOC_SCRUB		_IOWR(HFS_IOC_MAGIC, 31, struct hfs_ioc_scrub)
 #define HYPERFS_IOC_SEQ_READ		_IOWR(HFS_IOC_MAGIC, 26, struct hfs_ioc_seq_read)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
