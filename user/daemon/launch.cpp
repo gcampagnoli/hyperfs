@@ -110,6 +110,12 @@ static bool write_all(int fd, const uint8_t* d, size_t n, off_t off) {
 
 LayoutResult apply_layout(const Control& c, const std::string& mnt, const std::string& path, uint64_t ino,
                           const std::vector<uint64_t>& order) {
+    return apply_layout([&](const std::string& stg) { c.swap_leaf(ino, c.stats(ino).gen, Control::ino_of(stg)); },
+                        mnt, path, ino, order);
+}
+
+LayoutResult apply_layout(const std::function<void(const std::string&)>& swap, const std::string& mnt,
+                          const std::string& path, uint64_t ino, const std::vector<uint64_t>& order) {
     LayoutResult res;
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { res.why = "apertura: " + std::string(strerror(errno)); return res; }
@@ -149,9 +155,10 @@ LayoutResult apply_layout(const Control& c, const std::string& mnt, const std::s
     ::close(sfd);
     if (!ok) { res.why = "scrittura dell'appoggio fallita"; ::unlink(stg.c_str()); return res; }
     try {
-        c.swap_leaf(ino, c.stats(ino).gen, Control::ino_of(stg));
+        swap(stg);
         res.applied = true;
     } catch (const CtlError& e) {
+        res.deferred = e.code().value() == EBUSY || e.code().value() == ESTALE;
         res.why = std::string("SWAP_LEAF: ") + e.code().message();
     }
     ::unlink(stg.c_str());

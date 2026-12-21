@@ -7,6 +7,8 @@
 #include <set>
 #include <chrono>
 #include <sys/resource.h>
+#include <fstream>
+#include <unistd.h>
 #include "chunkstore.hpp"
 #include "groups.hpp"
 #include "launch.hpp"
@@ -555,6 +557,26 @@ static void test_seqrun_dryrun() {
     }
 }
 
+// Ridisposizione: un file in uso al momento dello scambio e' un rinvio, gli altri errori restano errori.
+static void test_layout_deferred() {
+    char tmpl[] = "/tmp/hfs-layout-XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr, "cartella temporanea");
+    const std::string dir = tmpl, path = dir + "/prog", stg = dir + "/.hyperfs-staging/9.tmp";
+    { std::ofstream f(path, std::ios::binary); for (int i = 0; i < 3 * 4096 + 10; i++) f.put(char(i * 7)); }
+    for (int err : {EBUSY, ESTALE, EIO, 0}) {
+        bool copied = false;
+        auto r = apply_layout([&](const std::string& s) {
+            std::ifstream a(path, std::ios::binary), b(s, std::ios::binary);
+            copied = std::string(std::istreambuf_iterator<char>(a), {}) == std::string(std::istreambuf_iterator<char>(b), {});
+            if (err) throw CtlError(err, "SWAP_LEAF");
+        }, dir, path, 9, {2, 0});
+        CHECK(copied, "l'appoggio deve essere una copia fedele (errore %d: %s)", err, r.why.c_str());
+        CHECK(r.applied == (err == 0) && r.deferred == (err == EBUSY || err == ESTALE), "errore %d: applicato %d, rinviato %d", err, r.applied, r.deferred);
+        CHECK(::access(stg.c_str(), F_OK) != 0, "appoggio non rimosso (errore %d)", err);
+    }
+    ::unlink(path.c_str()); ::rmdir((dir + "/.hyperfs-staging").c_str()); ::rmdir(dir.c_str());
+}
+
 static void test_numa_assign() {
     std::vector<Trained> t(5);
     uint64_t b[5] = {900, 100, 500, 400, 300};
@@ -567,7 +589,7 @@ static void test_numa_assign() {
     CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
 }
 int main() {
-    test_seqdedup(); test_seqrun_dryrun(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

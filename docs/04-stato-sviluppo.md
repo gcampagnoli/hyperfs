@@ -330,3 +330,10 @@ Prove: `hyperfd-unittest` (`test_seqrun_dryrun`, con un volume finto: il caso de
 esistenti, file troppo grande, fallimento parziale, lotti da un file, stato oltre il tetto) e `run-vm-daemon-seq-test.sh`
 (simulazione e applicazione a lotti di 1300 riferimenti: 2826→538, 26 operazioni, 19.532 byte in entrambe).
 **Limite:** con un file per lotto la dedup fra file nuovi non nasce (vale anche in applicazione, ed è invariato).
+
+### Riordino di lancio: SWAP_LEAF occupato
+`run-vm-daemon-launch-test.sh` falliva a caso (2 volte su 5) con `SWAP_LEAF: Device or resource busy`: il programma veniva
+rilanciato mentre il demone preparava la copia d'appoggio, e il kernel giustamente rifiutava lo scambio. Il difetto era nel
+demone, che lo registrava come fallimento. Ora `EBUSY` ed `ESTALE` sono un rinvio («rinviata, file in uso o cambiato») e si
+riprova al periodo successivo. Prove: `test_layout_deferred` in `hyperfd-unittest`; 20 prove in VM consecutive superate, con il
+rinvio scattato in 9.

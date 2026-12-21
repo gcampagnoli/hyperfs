@@ -35,12 +35,17 @@ private:
 
 struct LayoutResult {
     bool applied = false;
+    bool deferred = false;   // file in uso o cambiato mentre si preparava la copia: non e' un errore, si riprova
     std::string why;
 };
 
 // Ridispone `path` (inode `ino`) con le pagine di `order` per prime, in quell'ordine, e le altre dopo, in ordine.
 LayoutResult apply_layout(const Control& c, const std::string& mnt, const std::string& path, uint64_t ino,
                           const std::vector<uint64_t>& order);
+
+// Come sopra, con lo scambio passato a parte (`swap` riceve la copia d'appoggio e lancia CtlError se il kernel rifiuta).
+LayoutResult apply_layout(const std::function<void(const std::string& staging)>& swap, const std::string& mnt,
+                          const std::string& path, uint64_t ino, const std::vector<uint64_t>& order);
 
 // Blocchi fisici del file (FIBMAP), 0 = buco.
 std::vector<uint64_t> physical_map(const std::string& path);

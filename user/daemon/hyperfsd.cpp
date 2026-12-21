@@ -728,7 +728,11 @@ private:
                     if (layout_matches(pit->second, order)) log("ordine fisico verificato (FIBMAP) per %s", pit->second.c_str());
                     else { log("ATTENZIONE: ordine fisico NON rispettato per %s", pit->second.c_str()); all_done = false; }
                 }
-                else { log("ridisposizione di %s non riuscita: %s", pit->second.c_str(), r.why.c_str()); all_done = false; }
+                else {
+                    // il file puo' essere rilanciato fra il controllo qui sopra e lo scambio: il kernel rifiuta, si riprova al prossimo periodo
+                    log(r.deferred ? "ridisposizione di %s rinviata, file in uso o cambiato (%s)" : "ridisposizione di %s non riuscita: %s", pit->second.c_str(), r.why.c_str());
+                    all_done = false;
+                }
             }
             if (all_done) { launch_sig_[exe] = sig; launch_applied_at_[exe] = tracer_.launches(exe); }
         }
