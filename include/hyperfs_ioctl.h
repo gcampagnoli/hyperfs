@@ -230,6 +230,10 @@ struct hfs_ioc_chunk_move { __u64 ids; __u32 n; __u32 moved; __u64 bytes_moved; 
  */
 struct hfs_ioc_file_chunks { __u64 ino; __u64 skip; __u64 buf; __u32 max; __u32 nret; __u64 total; };
 
+/* Snapshot: creazione (nome in, id/radice/generazione out), eliminazione per id, elenco. */
+struct hfs_ioc_snap { __u32 id, flags; __u64 root_blocknr, root_gen, created_ns; __u8 name[40]; };
+struct hfs_ioc_snap_list { __u64 buf; __u32 max, nret, total, pad; };
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -249,6 +253,9 @@ struct hfs_ioc_file_chunks { __u64 ino; __u64 skip; __u64 buf; __u32 max; __u32 
 #define HYPERFS_IOC_SEG_LIST		_IOWR(HFS_IOC_MAGIC, 18, struct hfs_ioc_seg_list)
 #define HYPERFS_IOC_CHUNK_MOVE		_IOWR(HFS_IOC_MAGIC, 19, struct hfs_ioc_chunk_move)
 #define HYPERFS_IOC_FILE_CHUNKS	_IOWR(HFS_IOC_MAGIC, 20, struct hfs_ioc_file_chunks)
+#define HYPERFS_IOC_SNAP_CREATE		_IOWR(HFS_IOC_MAGIC, 21, struct hfs_ioc_snap)
+#define HYPERFS_IOC_SNAP_DELETE		_IOW(HFS_IOC_MAGIC, 22, __u32)
+#define HYPERFS_IOC_SNAP_LIST		_IOWR(HFS_IOC_MAGIC, 23, struct hfs_ioc_snap_list)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
 #endif

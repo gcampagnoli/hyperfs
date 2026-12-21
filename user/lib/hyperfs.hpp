@@ -75,6 +75,11 @@ public:
     const hfs_super_block& sb() const { return sb_; }
     Image& image() { return img_; }
 
+    // Snapshot: tabella (vuota se non ce ne sono; Error se invalida) e scelta di uno di essi come radice (solo in memoria).
+    std::vector<hfs_snap_entry> snapshots() const;
+    void use_snapshot(const hfs_snap_entry& e) { sb_.root_blocknr = e.root_blocknr; sb_.root_gen = e.root_gen; }
+    void set_used_blocks(u64 n) { sb_.used_blocks = n; }
+
     // Legge e verifica un nodo (checksum, magic, blocknr). Lancia Error se invalido.
     Bytes read_node(u64 blocknr) const;
     std::optional<Bytes> get(const Key& k) const;

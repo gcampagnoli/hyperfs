@@ -8,3 +8,4 @@
 ./xattr.o
 ./telemetry.o
 ./packed.o
+./snap.o

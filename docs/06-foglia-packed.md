@@ -270,3 +270,31 @@ Prima i contenuti gia' compressi (JPEG, MP4, archivi...) non si archiviavano mai
 - **Ripristino**: invariato (scrittura o letture ripetute riportano il file PLAIN; le altre copie restano archiviate, i chunk condivisi si contano per riferimento).
 - **Prova** (`run-vm-daemon-dedup-test.sh`, dati sintetici casuali): foto da 600 KB + copia -> la copia costa 0 byte nuovi (129 chunk gia' presenti); video da 1,5 MB e versione con 120 KB di testa diversa -> 305 chunk su 332 gia' presenti, 125 KB nuovi; file unico (800 KB) e duplicati sotto soglia (8 KB) restano PLAIN; simulazione senza effetti; contenuto identico dopo il rimontaggio; scrittura su una copia la riporta PLAIN senza toccare l'originale; fsck pulito; dist e kernel di debug. Blocchi liberati >= 366.
 - **Limiti**: serve rileggere ogni candidato per intero una volta (I/O e CPU di BLAKE3/FastCDC, con la cortesia del throttle); un file quasi uguale ma con contenuto spostato oltre i bordi di campata (16 MiB) puo' perdere dedup fino alla risincronizzazione dei chunk; i chunk RAW dei media grandi frammentano la lettura (il riordino fisico F18 aiuta); non c'e' dedup di file incomprimibili aperti da qualcuno; il database `known_ids_` e' in memoria (8 byte per chunk del volume).
+
+## F20 — Snapshot
+
+Uno snapshot è la radice del B-tree di un commit, tenuta in vita. Il B-tree è COW e i blocchi liberati tornano disponibili
+solo dopo il commit: basta non liberare i blocchi raggiungibili da uno snapshot perché il suo stato resti intatto.
+
+- **Tabella**: un blocco proprio fuori dall'albero (`hfs_snap_table`, crc32c, fino a 48 voci: id, nome, radice, generazione,
+  data), puntato dal superblocco (`snap_table`, `snap_count`); bit incompat `HFS_INCOMPAT_SNAPSHOT`. Riscritta COW a ogni
+  modifica; l'atto atomico è la scrittura del superblocco.
+- **snap_map** (solo in memoria): blocchi raggiungibili da qualunque snapshot (nodi, segmenti, dizionari, dati PLAIN). Il
+  commit libera un blocco pendente solo se non è in snap_map (anche lo scarto/discard li salta); `used_blocks` conta i
+  blocchi davvero rilasciati. Al montaggio rw, dopo la scansione stretta dell'albero vivo, una scansione tollerante
+  (sottoalberi condivisi già marcati saltati) ricostruisce snap_map.
+- **ioctl**: `SNAP_CREATE` (commit, poi nuova tabella, poi commit), `SNAP_DELETE` (rifiutata con EBUSY se montato; ricalcola le
+  mappe prima di cambiare stato), `SNAP_LIST`. Create/delete richiedono CAP_SYS_ADMIN.
+- **Accesso**: `mount -o snapshot=<id|nome> /dev/X /punto`: secondo super_block in sola lettura sullo stesso dispositivo
+  (s_dev anonimo, dispositivo aperto senza reclamarlo), concorrente col volume vivo. I blocchi di uno snapshot non vengono
+  mai riscritti dal volume vivo.
+- **Rollback**: offline, `hyperfs rollback <immagine> <id|nome>` (controlla in memoria, poi riscrive il superblocco con la
+  radice dello snapshot e generazione+1; gli snapshot restano).
+- **Strumenti**: ctl `snap-create/snap-delete/snap-list`; `fsck` controlla l'albero vivo e ogni snapshot e verifica
+  l'unione dei blocchi contro `used_blocks`; `hyperfs-export --snapshot`; `dump` elenca gli snapshot.
+- **Costi/limiti**: lo spazio dei dati modificati resta occupato finché vive lo snapshot (anche compattazione, relayout,
+  unpack lo raddoppiano temporaneamente); l'eliminazione rilegge gli alberi sotto tree_lock; massimo 48 snapshot; rollback
+  solo offline.
+- **Prove** (`run-vm-snap-test.sh`): contenuto identico di due snapshot dopo cancellazioni/pack/unpack/compattazione sul
+  vivo, sola lettura, EBUSY, spazio liberato all'eliminazione, rimontaggio, montaggio dello snapshot prima del vivo, fsck,
+  rollback con esportazione identica; kernel dist e debug (KASAN/lockdep).

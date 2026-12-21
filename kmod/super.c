@@ -9,6 +9,8 @@
 #include <linux/uuid.h>
 #include <linux/blkdev.h>
 #include <linux/vmalloc.h>
+#include <linux/fs_parser.h>
+#include <linux/backing-dev.h>
 #include "hyperfs.h"
 
 static struct kmem_cache *hfs_inode_cachep;
@@ -82,6 +84,9 @@ static void hfs_free_sbi(struct super_block *sb)
 	cancel_delayed_work_sync(&sbi->commit_work);
 	kvfree(sbi->used_map);
 	kvfree(sbi->pending_map);
+	kvfree(sbi->snap_map);
+	kfree(sbi->snap_arg);
+	hfs_snap_mount_del(sbi);
 	kfree(sbi->orphans);
 	hfs_free_ring(sbi);
 	hfs_packed_free(sbi);
@@ -98,7 +103,20 @@ static void hfs_put_super(struct super_block *sb)
 
 static void hfs_kill_sb(struct super_block *sb)
 {
-	kill_block_super(sb);
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+
+	if (sbi && sbi->is_snap) {		/* dispositivo aperto senza reclamarlo e s_dev anonimo: vedi hfs_get_snap_tree */
+		dev_t dev = sb->s_dev;
+
+		generic_shutdown_super(sb);
+		if (sb->s_bdev) {
+			sync_blockdev(sb->s_bdev);
+			bdev_fput(sb->s_bdev_file);
+		}
+		free_anon_bdev(dev);
+	} else {
+		kill_block_super(sb);
+	}
 	hfs_free_sbi(sb);	/* montaggio fallito: put_super non e' stato chiamato */
 }
 
@@ -138,17 +156,17 @@ static int hfs_read_super(struct super_block *sb, struct hfs_super_block *out)
 	return found ? 0 : -EINVAL;
 }
 
-static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
+static struct hfs_sb_info *hfs_new_sbi(void)
 {
-	struct hfs_super_block disk;
-	struct hfs_sb_info *sbi;
-	struct inode *root;
-	u64 dev_blocks;
-	int ret;
+	struct hfs_sb_info *sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
 
-	sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
 	if (!sbi)
-		return -ENOMEM;
+		return NULL;
+	sbi->io = kzalloc(sizeof(*sbi->io), GFP_KERNEL);
+	if (!sbi->io) {
+		kfree(sbi);
+		return NULL;
+	}
 	mutex_init(&sbi->cclock);
 	xa_init(&sbi->cchunks);
 	INIT_LIST_HEAD(&sbi->cc_lru);
@@ -157,17 +175,32 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&sbi->zp_wq);
 	mutex_init(&sbi->dlock);
 	xa_init(&sbi->ddicts);
-	sbi->sb = sb;
 	init_rwsem(&sbi->tree_lock);
 	spin_lock_init(&sbi->ev_lock);
-	sbi->io = kzalloc(sizeof(*sbi->io), GFP_KERNEL);
-	if (!sbi->io)
-		return -ENOMEM;
 	init_waitqueue_head(&sbi->io->wq);
 	refcount_set(&sbi->io->ref, 1);
 	atomic_set(&sbi->io_error, 0);
 	INIT_DELAYED_WORK(&sbi->commit_work, hfs_commit_work);
-	sb->s_fs_info = sbi;
+	INIT_LIST_HEAD(&sbi->snap_node);
+	return sbi;
+}
+
+static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct hfs_super_block disk;
+	struct hfs_sb_info *sbi;
+	struct inode *root;
+	u64 dev_blocks;
+	int ret;
+
+	sbi = sb->s_fs_info;			/* gia' presente per i montaggi di snapshot (serve alla chiave di condivisione) */
+	if (!sbi) {
+		sbi = hfs_new_sbi();
+		if (!sbi)
+			return -ENOMEM;
+		sb->s_fs_info = sbi;
+	}
+	sbi->sb = sb;
 	sb->s_flags |= SB_NODIRATIME;
 	sb->s_magic = HFS_MAGIC;
 	sb->s_op = &hfs_sops;
@@ -177,7 +210,11 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_min = 0;
 	sb->s_time_max = U32_MAX * 4ULL;
 
-	if (!sb_set_blocksize(sb, HFS_BLOCK_SIZE)) {
+	if (sbi->is_snap) {
+		/* il dispositivo e' aperto senza prenotarlo (il montaggio vivo lo tiene): la dimensione del blocco si imposta a mano */
+		sb->s_blocksize = HFS_BLOCK_SIZE;
+		sb->s_blocksize_bits = HFS_BLOCK_SHIFT;
+	} else if (!sb_set_blocksize(sb, HFS_BLOCK_SIZE)) {
 		errorf(fc, "hyperfs: impossibile usare blocchi da 4 KiB");
 		return -EINVAL;
 	}
@@ -207,6 +244,21 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 	}
 	sbi->free_blocks = sbi->total_blocks - le64_to_cpu(disk.used_blocks);
+	ret = hfs_snap_load(sb);
+	if (ret) {
+		errorf(fc, "hyperfs: tabella degli snapshot non valida (%d)", ret);
+		return ret;
+	}
+	if (sbi->is_snap) {			/* montaggio di uno snapshot: radice e generazione di allora, sempre in sola lettura */
+		ret = hfs_snap_select(sb, sbi->snap_arg);
+		if (ret) {
+			errorf(fc, "hyperfs: snapshot '%s' inesistente", sbi->snap_arg);
+			return ret;
+		}
+		sb->s_flags |= SB_RDONLY;
+		sbi->free_blocks = 0;
+		hfs_snap_mount_add(sbi);
+	}
 	super_set_uuid(sb, disk.uuid, 16);
 
 	if (!sb_rdonly(sb)) {
@@ -234,9 +286,127 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	return 0;
 }
 
+/*
+ * Montaggio di uno snapshot (mount -o snapshot=<id|nome>): un secondo super_block sullo stesso dispositivo, in sola
+ * lettura, con la radice dello snapshot. Non deve essere confuso con il montaggio vivo: ha un s_dev anonimo (la chiave
+ * di get_tree_bdev e' il dev_t del dispositivo) e un test di condivisione suo (dispositivo e snapshot). Il dispositivo si
+ * apre in lettura senza reclamarlo: il montaggio vivo ne e' il proprietario, e i blocchi raggiungibili da uno snapshot
+ * il montaggio vivo non li riscrive mai.
+ */
+struct hfs_snap_key { dev_t dev; const char *arg; };
+
+static int hfs_snap_test(struct super_block *s, struct fs_context *fc)
+{
+	struct hfs_snap_key *k = fc->sget_key;
+	struct hfs_sb_info *o = s->s_fs_info;
+
+	return o && o->is_snap && o->snap_dev == k->dev && !strcmp(o->snap_arg, k->arg);
+}
+
+static int hfs_snap_set(struct super_block *s, struct fs_context *fc)
+{
+	return get_anon_bdev(&s->s_dev);
+}
+
+static int hfs_get_snap_tree(struct fs_context *fc)
+{
+	struct hfs_snap_key key;
+	struct hfs_sb_info *sbi;
+	struct super_block *s;
+	struct file *bf;
+	dev_t dev;
+	int err;
+
+	if (!fc->source)
+		return invalf(fc, "No source specified");
+	err = lookup_bdev(fc->source, &dev);
+	if (err) {
+		errorf(fc, "%s: Can't lookup blockdev", fc->source);
+		return err;
+	}
+	sbi = hfs_new_sbi();
+	if (!sbi)
+		return -ENOMEM;
+	sbi->is_snap = true;
+	sbi->snap_dev = dev;
+	sbi->snap_arg = kstrdup(fc->fs_private, GFP_KERNEL);
+	if (!sbi->snap_arg) {
+		hfs_io_put(sbi->io);
+		kfree(sbi);
+		return -ENOMEM;
+	}
+	fc->s_fs_info = sbi;			/* se non serve (montaggio gia' presente) lo libera hfs_free_fc */
+	fc->sb_flags |= SB_RDONLY | SB_NOSEC;
+	key.dev = dev;
+	key.arg = sbi->snap_arg;
+	fc->sget_key = &key;
+	s = sget_fc(fc, hfs_snap_test, hfs_snap_set);
+	if (IS_ERR(s))
+		return PTR_ERR(s);
+	if (!s->s_root) {
+		bf = bdev_file_open_by_dev(dev, BLK_OPEN_READ, NULL, NULL);
+		if (IS_ERR(bf)) {
+			errorf(fc, "%s: Can't open blockdev", fc->source);
+			err = PTR_ERR(bf);
+			deactivate_locked_super(s);
+			return err;
+		}
+		s->s_bdev_file = bf;
+		s->s_bdev = file_bdev(bf);
+		s->s_bdi = bdi_get(s->s_bdev->bd_disk->bdi);
+		snprintf(s->s_id, sizeof(s->s_id), "%pg", s->s_bdev);
+		err = hfs_fill_super(s, fc);
+		if (err) {
+			deactivate_locked_super(s);
+			return err;
+		}
+		s->s_flags |= SB_ACTIVE;
+	}
+	fc->root = dget(s->s_root);
+	return 0;
+}
+
 static int hfs_get_tree(struct fs_context *fc)
 {
+	if (fc->fs_private)
+		return hfs_get_snap_tree(fc);
 	return get_tree_bdev(fc, hfs_fill_super);
+}
+
+enum { Opt_snapshot };
+static const struct fs_parameter_spec hfs_fs_parameters[] = {
+	fsparam_string("snapshot", Opt_snapshot),
+	{}
+};
+
+static int hfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+{
+	struct fs_parse_result result;
+	int opt = fs_parse(fc, hfs_fs_parameters, param, &result);
+
+	if (opt < 0)
+		return opt;
+	if (opt == Opt_snapshot) {
+		if (!param->string || !*param->string)
+			return invalf(fc, "snapshot: manca l'id o il nome");
+		kfree(fc->fs_private);
+		fc->fs_private = param->string;
+		param->string = NULL;
+	}
+	return 0;
+}
+
+static void hfs_free_fc(struct fs_context *fc)
+{
+	struct hfs_sb_info *sbi = fc->s_fs_info;
+
+	kfree(fc->fs_private);
+	if (sbi) {				/* montaggio di snapshot non usato (gia' presente, o errore prima della sget) */
+		hfs_io_put(sbi->io);
+		kfree(sbi->snap_arg);
+		kfree(sbi);
+		fc->s_fs_info = NULL;
+	}
 }
 
 static int hfs_reconfigure(struct fs_context *fc)
@@ -267,6 +437,8 @@ static int hfs_reconfigure(struct fs_context *fc)
 
 static const struct fs_context_operations hfs_context_ops = {
 	.get_tree	= hfs_get_tree,
+	.parse_param	= hfs_parse_param,
+	.free		= hfs_free_fc,
 	.reconfigure	= hfs_reconfigure,
 };
 

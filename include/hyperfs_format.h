@@ -294,6 +294,9 @@ struct hfs_super_block {
 	hfs_u8   uuid[16];
 	hfs_u8   label[32];
 	struct hfs_device_profile profile;
+	hfs_le64 snap_table;	/* blocco della tabella degli snapshot (0 = nessuno); compare solo con HFS_INCOMPAT_SNAPSHOT */
+	hfs_le32 snap_count;
+	hfs_le32 pad2;
 } __attribute__((packed));
 
 /* Magic: i byte "HYPERFS\1" letti come u64 little endian. */
@@ -301,8 +304,34 @@ struct hfs_super_block {
 
 /* Feature incompat: il kernel rifiuta bit sconosciuti. */
 #define HFS_INCOMPAT_PACKED	(1u << 0)	/* il volume contiene (o ha contenuto) foglie PACKED */
-#define HFS_INCOMPAT_SUPP	HFS_INCOMPAT_PACKED
+#define HFS_INCOMPAT_SNAPSHOT	(1u << 1)	/* il volume ha (o ha avuto) snapshot: i blocchi raggiungibili da uno snapshot non si liberano */
+#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT)
 #define HFS_ROCOMPAT_SUPP	0u
+
+/*
+ * Snapshot. Ogni snapshot e' la radice del B-tree di un commit, tenuta in vita: i blocchi raggiungibili da essa non
+ * vengono mai liberati (il B-tree e' COW, quindi lo stato di allora resta intatto). La tabella sta in un blocco proprio,
+ * fuori dall'albero, riscritto per intero (COW) a ogni creazione/eliminazione e puntato dal superblocco.
+ */
+#define HFS_SNAP_MAX		48
+#define HFS_SNAP_NAME		40
+#define HFS_SNAP_MAGIC		0x50414e53u		/* "SNAP" */
+struct hfs_snap_entry {
+	hfs_le32 id;
+	hfs_le32 flags;
+	hfs_le64 root_blocknr;
+	hfs_le64 root_gen;
+	hfs_le64 created_ns;
+	hfs_u8   name[HFS_SNAP_NAME];			/* terminato da NUL */
+} __attribute__((packed));				/* 72 byte */
+struct hfs_snap_table {
+	hfs_le32 csum;					/* crc32c dei byte [4, 4096) */
+	hfs_le32 magic;
+	hfs_le64 gen;
+	hfs_le32 count;
+	hfs_le32 next_id;
+	struct hfs_snap_entry e[HFS_SNAP_MAX];
+} __attribute__((packed));
 
 static inline int hfs_key_cmp(const struct hfs_key *a, const struct hfs_key *b)
 {

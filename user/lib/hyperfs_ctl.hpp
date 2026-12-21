@@ -127,6 +127,16 @@ public:
         hfs_ioc_chunk_move m{}; m.ids = reinterpret_cast<uintptr_t>(ids.data()); m.n = (uint32_t)ids.size();
         call(HYPERFS_IOC_CHUNK_MOVE, m, "CHUNK_MOVE"); return m;
     }
+    // Snapshot (richiedono CAP_SYS_ADMIN, tranne l'elenco).
+    hfs_ioc_snap snap_create(const std::string& name) const {
+        hfs_ioc_snap s{}; std::strncpy(reinterpret_cast<char*>(s.name), name.c_str(), sizeof(s.name) - 1);
+        call(HYPERFS_IOC_SNAP_CREATE, s, "SNAP_CREATE"); return s;
+    }
+    void snap_delete(uint32_t id) const { call(HYPERFS_IOC_SNAP_DELETE, id, "SNAP_DELETE"); }
+    std::vector<hfs_ioc_snap> snap_list() const {
+        std::vector<hfs_ioc_snap> v(48); hfs_ioc_snap_list l{}; l.buf = reinterpret_cast<uintptr_t>(v.data()); l.max = 48;
+        call(HYPERFS_IOC_SNAP_LIST, l, "SNAP_LIST"); v.resize(l.nret); return v;
+    }
     void sync() const { if (::syncfs(fd_) < 0) throw CtlError(errno, "syncfs"); }
     void drop_cached(uint64_t ino) const { hfs_ioc_ino i{ino}; call(HYPERFS_IOC_DROP_CACHED, i, "DROP_CACHED"); }
 

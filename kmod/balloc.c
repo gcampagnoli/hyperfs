@@ -62,7 +62,14 @@ static void discard_pending(struct super_block *sb)
 	if (!sbi->discard_on)
 		return;
 	while ((b = find_next_bit(sbi->pending_map, sbi->total_blocks, b)) < sbi->total_blocks) {
-		e = find_next_zero_bit(sbi->pending_map, sbi->total_blocks, b);
+		/* i blocchi raggiungibili da uno snapshot restano in uso: non si scartano */
+		if (sbi->snap_map && test_bit(b, sbi->snap_map)) {
+			b++;
+			continue;
+		}
+		e = b + 1;
+		while (e < sbi->total_blocks && test_bit(e, sbi->pending_map) && !(sbi->snap_map && test_bit(e, sbi->snap_map)))
+			e++;
 		if (e - b >= sbi->discard_min) {
 			int ret = discard_run(sb, b, e - b);
 
@@ -370,6 +377,9 @@ int hfs_prepare_rw(struct super_block *sb)
 		goto fail;
 	}
 	sbi->free_blocks = sbi->total_blocks - x.used;
+	ret = hfs_snap_prepare(sb);
+	if (ret)
+		goto fail;
 	sbi->cur_gen = sbi->gen + 1;
 	sbi->alloc_hint = HFS_FIRST_DATA_BLOCK;
 	hfs_media_init(sb);
@@ -555,11 +565,22 @@ static int do_commit(struct super_block *sb)
 		return ret;
 	}
 
+	{	/* i blocchi liberati ma raggiungibili da uno snapshot restano in uso */
+		u64 kept = 0;
+
+		if (sbi->snap_map)
+			for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
+				if (test_bit(b, sbi->snap_map))
+					kept++;
+		sbi->commit_released = sbi->pending_count - kept;
+	}
+	d->snap_table = cpu_to_le64(sbi->snap_table);
+	d->snap_count = cpu_to_le32(sbi->snap_count);
 	d->gen = cpu_to_le64(sbi->cur_gen);
 	d->root_blocknr = cpu_to_le64(sbi->root_blocknr);
 	d->root_gen = cpu_to_le64(sbi->cur_gen);
 	d->next_ino = cpu_to_le64(sbi->next_ino);
-	d->used_blocks = cpu_to_le64(sbi->total_blocks - (sbi->free_blocks + sbi->pending_count));
+	d->used_blocks = cpu_to_le64(sbi->total_blocks - (sbi->free_blocks + sbi->commit_released));
 	d->csum = 0;
 	slot = sbi->cur_gen & 1;
 	bh = sb_getblk(sb, slot);
@@ -585,14 +606,20 @@ static int do_commit(struct super_block *sb)
 	/* commit riuscito: i blocchi liberati diventano riusabili (prima si scartano, se il supporto lo vuole) */
 	discard_pending(sb);
 	for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
-		__clear_bit(b, sbi->used_map);
-	sbi->free_blocks += sbi->pending_count;
+		if (!sbi->snap_map || !test_bit(b, sbi->snap_map))
+			__clear_bit(b, sbi->used_map);
+	sbi->free_blocks += sbi->commit_released;
 	bitmap_zero(sbi->pending_map, sbi->total_blocks);
 	sbi->pending_count = 0;
 	sbi->gen = sbi->cur_gen;
 	sbi->cur_gen++;
 	sbi->txn_dirty = false;
 	return 0;
+}
+
+int hfs_commit_locked(struct super_block *sb)
+{
+	return do_commit(sb);
 }
 
 int hfs_commit(struct super_block *sb)

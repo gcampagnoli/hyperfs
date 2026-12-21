@@ -467,12 +467,17 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return do_stats(sb, uarg);
 	case HYPERFS_IOC_EVENTS:
 		return do_events(sb, uarg);
+	case HYPERFS_IOC_SNAP_LIST:
+		return hfs_snap_ioctl(sb, cmd, uarg);
 	}
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	switch (cmd) {
 	case FITRIM:
 		return hfs_trim_fs(sb, uarg);
+	case HYPERFS_IOC_SNAP_CREATE:
+	case HYPERFS_IOC_SNAP_DELETE:
+		return hfs_snap_ioctl(sb, cmd, uarg);
 	case HYPERFS_IOC_SET_TELEMETRY:
 		return do_set_tele(sb, uarg);
 	case HYPERFS_IOC_SET_CLASS:

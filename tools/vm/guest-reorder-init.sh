@@ -40,6 +40,11 @@ while [ $n -lt ${ITER:-120} ]; do
     if [ $((n % 20)) = 17 ]; then echo "x" >> /mnt/churn/big2; sync; echo "STAGEDISCARDED n$n"; fi
     # riordino fisico dei file durevoli gia' archiviati (spostamento di chunk sotto crash)
     if [ $((n % 15)) = 8 ]; then /hyperfs-ctl /mnt relayout --min-jump 0 $(ls /mnt/durable/* | head -40) >/dev/null 2>&1 && echo "RELAYOUTOK n$n"; sync; fi
+    # snapshot sotto crash: creazione, modifiche e eliminazione (ogni punto di crash deve avere tabella e blocchi coerenti)
+    if [ $n = 10 ]; then /hyperfs-ctl /mnt snap-create sA >/dev/null 2>&1 && echo "SNAPOK sA"; sync; fi
+    if [ $n = 30 ]; then /hyperfs-ctl /mnt snap-create sB >/dev/null 2>&1 && echo "SNAPOK sB"; sync; fi
+    if [ $n = 70 ]; then /hyperfs-ctl /mnt snap-delete sA >/dev/null 2>&1 && echo "SNAPDELOK sA"; sync; fi
+    if [ $n = 100 ]; then /hyperfs-ctl /mnt snap-delete sB >/dev/null 2>&1 && echo "SNAPDELOK sB"; sync; fi
     if [ $n = 60 ]; then /hyperfs-ctl /mnt recompress --dict 0 --force >/dev/null 2>&1; sync; /hyperfs-ctl /mnt dict-del 1 >/dev/null 2>&1 && echo "DICTDELOK"; sync; fi
   fi
   d=/mnt/churn/d$((n % 7)); mkdir -p $d

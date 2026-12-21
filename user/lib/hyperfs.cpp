@@ -118,6 +118,26 @@ Reader::Reader(Image& img) : img_(img) {
     if (sb_.feat_incompat & ~HFS_INCOMPAT_SUPP) throw Error("feature incompat sconosciute");
 }
 
+std::vector<hfs_snap_entry> Reader::snapshots() const {
+    std::vector<hfs_snap_entry> v;
+    if (!sb_.snap_table) { if (sb_.snap_count) throw Error("snap_count senza tabella"); return v; }
+    if (sb_.snap_table < HFS_FIRST_DATA_BLOCK || sb_.snap_table >= sb_.total_blocks) throw Error("tabella degli snapshot fuori dal volume");
+    Bytes b(HFS_BLOCK_SIZE);
+    img_.read_block(sb_.snap_table, b.data());
+    hfs_snap_table t;
+    std::memcpy(&t, b.data(), sizeof t);
+    if (t.magic != HFS_SNAP_MAGIC) throw Error("tabella degli snapshot: magic errato");
+    if (t.csum != crc32c(~0u, {b.data() + 4, HFS_BLOCK_SIZE - 4})) throw Error("tabella degli snapshot: checksum errato");
+    if (t.count > HFS_SNAP_MAX || t.count != sb_.snap_count) throw Error("tabella degli snapshot: numero di voci errato");
+    for (u32 i = 0; i < t.count; i++) {
+        if (t.e[i].root_blocknr < HFS_FIRST_DATA_BLOCK || t.e[i].root_blocknr >= sb_.total_blocks || t.e[i].name[HFS_SNAP_NAME - 1] || !t.e[i].id || t.e[i].id >= t.next_id)
+            throw Error("tabella degli snapshot: voce " + std::to_string(i) + " non valida");
+        for (u32 j = 0; j < i; j++) if (t.e[j].id == t.e[i].id) throw Error("tabella degli snapshot: id duplicato");
+        v.push_back(t.e[i]);
+    }
+    return v;
+}
+
 Bytes Reader::read_node(u64 blocknr) const {
     if (blocknr < HFS_FIRST_DATA_BLOCK || blocknr >= sb_.total_blocks)
         throw Error("puntatore a nodo fuori dal volume: " + std::to_string(blocknr));

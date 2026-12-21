@@ -99,6 +99,20 @@ int main(int argc, char** argv) try {
         auto r = pack_file(c, f, ino, ds.get(), span);
         printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati, %u campate\n", r.chunks,
                r.new_chunks, r.dedup_chunks, (unsigned long long)r.file_bytes, (unsigned long long)r.stored_bytes, r.spans);
+    } else if (cmd == "snap-create") {
+        auto s = c.snap_create(path(3));
+        printf("snapshot %u '%s' creato (radice %llu, generazione %llu)\n", s.id, path(3).c_str(), (unsigned long long)s.root_blocknr, (unsigned long long)s.root_gen);
+    } else if (cmd == "snap-delete") {
+        std::string a = path(3); uint32_t id = 0;
+        for (auto& s : c.snap_list()) if (a == std::to_string(s.id) || a == (const char*)s.name) id = s.id;
+        if (!id) throw std::runtime_error("snapshot inesistente: " + a);
+        c.snap_delete(id);
+        printf("snapshot %u eliminato\n", id);
+    } else if (cmd == "snap-list") {
+        auto v = c.snap_list();
+        for (auto& s : v) printf("%u\t%s\tradice %llu\tgenerazione %llu\tcreato %llu\n", s.id, (const char*)s.name, (unsigned long long)s.root_blocknr,
+                                 (unsigned long long)s.root_gen, (unsigned long long)(s.created_ns / 1000000000ULL));
+        printf("%zu snapshot\n", v.size());
     } else if (cmd == "trim") {
         int fd = ::open(argv[1], O_RDONLY | O_DIRECTORY);
         if (fd < 0) { perror("open"); return 1; }

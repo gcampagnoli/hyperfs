@@ -267,10 +267,20 @@ struct Exporter {
     }
 };
 
+static void select_snapshot(Reader& r, const std::string& arg) {
+    for (auto& e : r.snapshots())
+        if (arg == std::to_string(e.id) || arg == (const char*)e.name) { r.use_snapshot(e); return; }
+    throw Error("snapshot inesistente: " + arg);
+}
+
 static int cmd_export(std::vector<std::string> a) {
-    if (a.size() != 2) { fprintf(stderr, "uso: hyperfs-export <immagine> <cartella-vuota-da-creare>\n"); return 2; }
+    std::string snap;
+    for (size_t i = 0; i + 1 < a.size(); i++)
+        if (a[i] == "--snapshot") { snap = a[i + 1]; a.erase(a.begin() + i, a.begin() + i + 2); break; }
+    if (a.size() != 2) { fprintf(stderr, "uso: hyperfs-export [--snapshot <id|nome>] <immagine> <cartella-vuota-da-creare>\n"); return 2; }
     Image img(a[0]);
     Reader r(img);
+    if (!snap.empty()) select_snapshot(r, snap);
     if (fs::exists(a[1])) throw Error(a[1] + " esiste gia'");
     if (mkdir(a[1].c_str(), 0700) < 0) throw Error("mkdir " + a[1]);
     Exporter ex{r, {}, 0};
@@ -289,9 +299,13 @@ struct Fsck {
     u64 errors = 0, warnings = 0;
     std::map<u64, u8> blockuse;      // blocco -> 1 nodo, 2 dati (solo per rilevare sovrapposizioni)
     u64 nodes = 0, items = 0;
+    bool quiet = false;              // non stampa gli errori (se ne usa solo il conteggio)
+    std::string ctx;                 // "snapshot N: " mentre si controlla uno snapshot
+    std::set<u64> all_blocks;        // blocchi referenziati da tutti gli alberi (vivo + snapshot)
+    u64 referenced = 0;              // risultato: blocchi in uso (comprensivi dei primi riservati e della tabella degli snapshot)
 
-    void err(const std::string& m) { errors++; fprintf(stderr, "ERRORE: %s\n", m.c_str()); }
-    void warn(const std::string& m) { warnings++; fprintf(stderr, "avviso: %s\n", m.c_str()); }
+    void err(const std::string& m) { errors++; if (!quiet) fprintf(stderr, "ERRORE: %s%s\n", ctx.c_str(), m.c_str()); }
+    void warn(const std::string& m) { warnings++; fprintf(stderr, "avviso: %s%s\n", ctx.c_str(), m.c_str()); }
 
     void claim(u64 b, u8 kind, const std::string& who) {
         if (b < HFS_FIRST_DATA_BLOCK || b >= r.sb().total_blocks) { err(who + ": blocco " + std::to_string(b) + " fuori dal volume"); return; }
@@ -331,17 +345,18 @@ struct Fsck {
         }
     }
 
-    void run() {
+    // Controlla l'albero con la radice attuale del Reader (vivo o uno snapshot).
+    void check_tree() {
         const auto& sb = r.sb();
-        if (sb.used_blocks > sb.total_blocks) err("used_blocks > total_blocks");
-        if (sb.total_blocks > r.image().size_blocks()) err("il volume dichiara piu' blocchi del supporto");
+        nodes = items = 0;
+        blockuse.clear();
         Key last{}; bool have = false;
         try {
             Bytes root = r.read_node(sb.root_blocknr);
             hfs_node_header h; std::memcpy(&h, root.data(), sizeof h);
             walk(sb.root_blocknr, h.level, nullptr, last, have);
         } catch (Error& e) { err(e.what()); return; }
-        printf("albero: %llu nodi, %llu elementi\n", (unsigned long long)nodes, (unsigned long long)items);
+        printf("%salbero: %llu nodi, %llu elementi\n", ctx.c_str(), (unsigned long long)nodes, (unsigned long long)items);
 
         // pass 2: inode, directory, estensioni
         std::map<u64, hfs_inode_item> inodes;
@@ -591,9 +606,37 @@ struct Fsck {
             while (cur != HFS_ROOT_INO && depth++ < 100000) { auto p = parents.find(cur); if (p == parents.end()) { err("directory " + std::to_string(ino) + " non raggiungibile dalla radice"); break; } cur = p->second; }
             if (depth >= 100000) err("ciclo nelle directory");
         }
-        u64 used = blockuse.size() + HFS_FIRST_DATA_BLOCK;
-        if (used != sb.used_blocks) err("blocchi referenziati " + std::to_string(used) + " diversi da used_blocks " + std::to_string(sb.used_blocks));
-        printf("inode: %zu, voci di directory: %zu\n", inodes.size(), dents.size());
+        printf("%sinode: %zu, voci di directory: %zu\n", ctx.c_str(), inodes.size(), dents.size());
+    }
+
+    void run() {
+        const auto& sb = r.sb();
+        if (sb.used_blocks > sb.total_blocks) err("used_blocks > total_blocks");
+        if (sb.total_blocks > r.image().size_blocks()) err("il volume dichiara piu' blocchi del supporto");
+        std::vector<hfs_snap_entry> snaps;
+        try { snaps = r.snapshots(); } catch (Error& e) { err(e.what()); }
+        if (!snaps.empty() && !(sb.feat_incompat & HFS_INCOMPAT_SNAPSHOT)) err("snapshot senza il bit di feature");
+        check_tree();
+        for (auto& [b, k] : blockuse) all_blocks.insert(b);
+        hfs_super_block live = sb;
+        u64 live_root = sb.root_blocknr, live_gen = sb.root_gen;
+        for (auto& e : snaps) {
+            ctx = "snapshot " + std::to_string(e.id) + " (" + (const char*)e.name + "): ";
+            r.use_snapshot(e);
+            if (e.root_gen > live.gen) err("generazione nel futuro");
+            check_tree();
+            for (auto& [b, k] : blockuse) all_blocks.insert(b);
+        }
+        hfs_snap_entry back{}; back.root_blocknr = live_root; back.root_gen = live_gen;
+        r.use_snapshot(back);
+        ctx.clear();
+        if (live.snap_table) {
+            if (all_blocks.count(live.snap_table)) err("la tabella degli snapshot occupa un blocco dell'albero");
+            all_blocks.insert(live.snap_table);
+        }
+        referenced = all_blocks.size() + HFS_FIRST_DATA_BLOCK;
+        if (referenced != live.used_blocks) err("blocchi referenziati " + std::to_string(referenced) + " diversi da used_blocks " + std::to_string(live.used_blocks));
+        if (!snaps.empty()) printf("snapshot: %zu, blocchi referenziati dall'insieme degli alberi: %llu\n", snaps.size(), (unsigned long long)referenced);
     }
 
 };
@@ -606,6 +649,38 @@ static int cmd_fsck(std::vector<std::string> a) {
     f.run();
     printf("%s: %llu errori, %llu avvisi\n", f.errors ? "FALLITO" : "pulito", (unsigned long long)f.errors, (unsigned long long)f.warnings);
     return f.errors ? 4 : 0;
+}
+
+// ------------------------------------------------------------------ rollback (offline)
+// Riporta il volume allo stato di uno snapshot: basta puntare il superblocco alla sua radice (lo stato su disco e' intatto,
+// COW); gli snapshot restano. Prima si controlla tutto in memoria con la nuova radice; se non e' pulito non si scrive nulla.
+static int cmd_rollback(std::vector<std::string> a) {
+    if (a.size() != 2) { fprintf(stderr, "uso: hyperfs-rollback <immagine|dispositivo> <id|nome>   (il volume NON deve essere montato)\n"); return 2; }
+    Image img(a[0], true);
+    Reader r(img);
+    hfs_super_block cur = r.sb();
+    hfs_snap_entry pick{}; bool found = false;
+    for (auto& e : r.snapshots()) if (a[1] == std::to_string(e.id) || a[1] == (const char*)e.name) { pick = e; found = true; }
+    if (!found) throw Error("snapshot inesistente: " + a[1]);
+    r.use_snapshot(pick);
+    Fsck f(r);
+    f.quiet = true;
+    f.run();           // con la radice dello snapshot: stesso insieme di alberi, ma used_blocks va ricalcolato
+    u64 refs = f.referenced;
+    if (f.errors > (cur.used_blocks == refs ? 0u : 1u)) { fprintf(stderr, "il volume non e' pulito con quella radice: nessuna modifica\n"); return 4; }
+    cur.root_blocknr = pick.root_blocknr;
+    cur.gen += 1;
+    cur.root_gen = cur.gen;
+    cur.used_blocks = refs;
+    u8 blk[HFS_BLOCK_SIZE] = {};
+    std::memcpy(blk, &cur, sizeof cur);
+    u32 cs = crc32c(~0u, {blk + 4, HFS_BLOCK_SIZE - 4});
+    std::memcpy(blk, &cs, 4);
+    img.write_block(cur.gen & 1, blk);
+    img.sync();
+    printf("volume riportato allo snapshot %u '%s' (radice %llu); nuova generazione %llu\n", pick.id, (const char*)pick.name,
+           (unsigned long long)pick.root_blocknr, (unsigned long long)cur.gen);
+    return 0;
 }
 
 // ------------------------------------------------------------------ dump
@@ -624,6 +699,10 @@ static int cmd_dump(std::vector<std::string> a) {
     printf("generazione %llu, radice blocco %llu, blocchi totali %llu, usati %llu, prossimo ino %llu\n",
            (unsigned long long)s.gen, (unsigned long long)s.root_blocknr, (unsigned long long)s.total_blocks,
            (unsigned long long)s.used_blocks, (unsigned long long)s.next_ino);
+    try {
+        for (auto& e : r.snapshots())
+            printf("snapshot %u '%s': radice %llu, generazione %llu\n", e.id, (const char*)e.name, (unsigned long long)e.root_blocknr, (unsigned long long)e.root_gen);
+    } catch (Error& e) { printf("tabella degli snapshot non valida: %s\n", e.what()); }
     if (!items) return 0;
     r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
         printf("(%llu, %u, %llu) len=%zu", (unsigned long long)k.objectid, k.type, (unsigned long long)k.offset, d.size());
@@ -670,6 +749,7 @@ int main(int argc, char** argv) {
         else if (prog == "hyperfs-import") cmd = "import";
         else if (prog == "hyperfs-export") cmd = "export";
         else if (prog == "hyperfs-dump") cmd = "dump";
+        else if (prog == "hyperfs-rollback") cmd = "rollback";
         else {
             if (args.empty()) { fprintf(stderr, "uso: hyperfs {mkfs|import|export|fsck|dump} ...\n"); return 2; }
             cmd = args[0]; args.erase(args.begin());
@@ -678,6 +758,7 @@ int main(int argc, char** argv) {
         if (cmd == "import") return cmd_import(args);
         if (cmd == "export") return cmd_export(args);
         if (cmd == "fsck") return cmd_fsck(args);
+        if (cmd == "rollback") return cmd_rollback(args);
         if (cmd == "dump") return cmd_dump(args);
         fprintf(stderr, "comando sconosciuto: %s\n", cmd.c_str());
         return 2;

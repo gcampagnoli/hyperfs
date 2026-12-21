@@ -86,6 +86,17 @@ struct hfs_sb_info {
 	u32 media;				/* HFS_MEDIA_HDD / HFS_MEDIA_SSD (deciso al montaggio) */
 	bool discard_on;			/* discard dei blocchi liberati a ogni commit */
 	u32 discard_min;			/* blocchi: runs piu' corte non si scartano (granularita' del supporto) */
+	/* snapshot */
+	u64 commit_released;			/* blocchi liberati dall'ultimo commit (esclusi quelli trattenuti da uno snapshot) */
+	u64 snap_table;				/* blocco della tabella (0 = nessuno) */
+	u32 snap_count, snap_next_id;
+	struct hfs_snap_entry snaps[HFS_SNAP_MAX];
+	unsigned long *snap_map;		/* blocchi raggiungibili da almeno uno snapshot (non si liberano) */
+	bool is_snap;				/* questo montaggio e' uno snapshot in sola lettura */
+	u32 snap_id;
+	dev_t snap_dev;
+	char *snap_arg;				/* argomento di snapshot=: chiave di condivisione del montaggio */
+	struct list_head snap_node;
 	u64 rd_end;				/* blocco dopo l'ultimo chunk letto: misura dei salti fra letture */
 	u64 st_rd_chunks, st_rd_seeks, st_rd_seek_blocks;
 	u64 st_discard_runs, st_discard_blocks, st_discard_fail, st_trim_blocks;
@@ -204,6 +215,14 @@ int hfs_packed_read_folio(struct inode *inode, struct folio *folio);	/* folio bl
 #define HFS_SEEK_NEAR 32			/* blocchi: entro questa distanza in avanti una lettura non e' un salto */
 #define HFS_MEDIA_HDD 1
 #define HFS_MEDIA_SSD 2
+/* snapshot (snap.c) */
+int hfs_snap_load(struct super_block *sb);			/* legge la tabella dal superblocco */
+int hfs_snap_prepare(struct super_block *sb);			/* al montaggio rw: snap_map e blocchi degli snapshot */
+long hfs_snap_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg);
+int hfs_snap_select(struct super_block *sb, const char *arg);	/* montaggio di uno snapshot: sceglie la radice */
+void hfs_snap_mount_add(struct hfs_sb_info *sbi);
+void hfs_snap_mount_del(struct hfs_sb_info *sbi);
+int hfs_commit_locked(struct super_block *sb);			/* commit con tree_lock gia' preso in scrittura */
 int hfs_trim_fs(struct super_block *sb, void __user *arg);	/* FITRIM */
 void hfs_breadahead_range(struct super_block *sb, u64 start, u32 n);	/* legge in anticipo n blocchi contigui (una sola richiesta) */
 void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac);
