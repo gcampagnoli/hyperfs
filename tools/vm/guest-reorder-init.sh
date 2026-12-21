@@ -55,6 +55,7 @@ while [ $n -lt ${ITER:-120} ]; do
     if [ $n = 10 ]; then /hyperfs-ctl /mnt snap-create sA >/dev/null 2>&1 && echo "SNAPOK sA"; sync; fi
     if [ $n = 30 ]; then /hyperfs-ctl /mnt snap-create sB >/dev/null 2>&1 && echo "SNAPOK sB"; sync; fi
     if [ $n = 45 ] || [ $n = 85 ]; then /hyperfs-ctl /mnt tree-layout --apply --batch 40 >/dev/null 2>&1 && echo "TREELAYOUTOK n$n"; fi
+    if [ $n = 7 ] || [ $n = 50 ]; then /hyperfs-ctl /mnt quota-set user 4242 0 $((n * 1000)) 0 0 >/dev/null 2>&1 && echo "QUOTAOK n$n"; fi
     if [ $n = 70 ]; then /hyperfs-ctl /mnt snap-delete sA >/dev/null 2>&1 && echo "SNAPDELOK sA"; sync; fi
     if [ $n = 100 ]; then /hyperfs-ctl /mnt snap-delete sB >/dev/null 2>&1 && echo "SNAPDELOK sB"; sync; fi
     if [ $n = 60 ]; then /hyperfs-ctl /mnt recompress --dict 0 --force >/dev/null 2>&1; sync; /hyperfs-ctl /mnt dict-del 1 >/dev/null 2>&1 && echo "DICTDELOK"; sync; fi

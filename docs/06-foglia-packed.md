@@ -483,3 +483,28 @@ dell'istantanea e non lo riscriveva se non arrivava un'altra scrittura: un volum
 **Limiti.** Si riordinano le foglie, non i nodi interni (≈1/80, restano in cache); la qualità finale dipende dalla zona libera
 disponibile (se è spezzata, più sequenze); il guadagno in tempo reale su HDD fisico non è misurato (la VM non ha ricerche vere): si
 misurano le distanze in blocchi, non i millisecondi.
+
+## F27 — Quote utenti e gruppi
+
+**Cosa si conta.** Per ogni utente e gruppo: **blocchi logici** (dimensione dei file regolari arrotondata a 4 KiB, i buchi contano) e
+**numero di inode** (file, directory, link simbolici...). Si conta la dimensione logica, non lo spazio fisico: compressione, deduplica e
+foglie PACKED non regalano quota e un `pack` non cambia l'uso. Un file cancellato ma aperto conta finché resta aperto.
+
+**L'uso non si salva su disco.** Si ricostruisce al montaggio rw dalla scansione che già visita ogni elemento: non può divergere e non
+costa scritture. Su disco ci sono solo i **limiti**: item `(CHUNK_OBJ, QUOTA=12, tipo<<32|id)` di 32 byte, bit incompatibile
+`QUOTA`. Controllati da `fsck` e mostrati da `dump`.
+
+**Dove si controlla** (`kmod/quota.c`): creazione (inode, prima di toccare l'albero), crescita della dimensione (`write_begin`,
+`truncate`), `chown`/`chgrp` (il nuovo proprietario deve avere posto, il vecchio restituisce), rimozione finale (evict). L'addebito è
+anticipato e si riconcilia con la dimensione vera in `write_end`, negli errori e in ogni aggiornamento dell'inode: ciò che non è
+stato scritto non resta addebitato. Errore: `EDQUOT`. Gli utenti con `CAP_SYS_RESOURCE` (root) non sono limitati, ma sono contati.
+**Soft**: superabile per `quota_grace_s` (parametro del modulo, predefinito 7 giorni), poi rifiutato.
+
+**Interfaccia.** ioctl `QUOTA_SET` (#28, `CAP_SYS_ADMIN`), `QUOTA_GET` (#29, anche l'utente per se stesso e per i propri gruppi),
+`QUOTA_LIST` (#30). `hyperfs-ctl quota-set user|group <id> <blk-soft> <blk-hard> <ino-soft> <ino-hard>` (0 = illimitato, blocchi
+anche come byte con K/M/G), `quota-get`, `quota-report`.
+
+**Prova** (`run-vm-quota-test.sh`): utenti veri (`su`) con dd, truncate, rm, limiti di inode e di gruppo, chgrp rifiutato, grazia
+scaduta, privilegi, rimontaggio (report identico), file aperto e cancellato; fsck pulito.
+**Limiti.** Non è l'interfaccia `quotactl`/`repquota` di Linux (strumenti propri); il periodo di grazia riparte al rimontaggio
+(non è persistito); i montaggi di snapshot (sola lettura) non applicano quote; l'uso si calcola solo su montaggio rw.

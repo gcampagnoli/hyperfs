@@ -218,7 +218,7 @@ static sector_t hfs_bmap(struct address_space *mapping, sector_t block)
 }
 
 /* ------------------------------------------------------------------ scrittura */
-static int hfs_write_begin(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
+static int __hfs_write_begin(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
 			   unsigned len, struct folio **foliop, void **fsdata)
 {
 	struct inode *inode = mapping->host;
@@ -240,9 +240,14 @@ static int hfs_write_begin(const struct kiocb *iocb, struct address_space *mappi
 		if (ret)
 			return ret;
 	}
-	ret = hfs_inline_to_plain(inode);
+	ret = hfs_quota_grow(inode, pos + len);	/* prima di tutto: oltre il limite la write fallisce con EDQUOT */
 	if (ret)
 		return ret;
+	ret = hfs_inline_to_plain(inode);
+	if (ret) {
+		hfs_quota_sync(inode);
+		return ret;
+	}
 retry:
 	folio = __filemap_get_folio(mapping, pos >> HFS_BLOCK_SHIFT, FGP_WRITEBEGIN,
 				    mapping_gfp_mask(mapping));
@@ -282,6 +287,16 @@ retry:
 	return 0;
 }
 
+static int hfs_write_begin(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
+			   unsigned len, struct folio **foliop, void **fsdata)
+{
+	int ret = __hfs_write_begin(iocb, mapping, pos, len, foliop, fsdata);
+
+	if (ret)
+		hfs_quota_sync(mapping->host);	/* l'addebito anticipato torna indietro */
+	return ret;
+}
+
 static int hfs_write_end(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
 			 unsigned len, unsigned copied, struct folio *folio, void *fsdata)
 {
@@ -304,6 +319,7 @@ static int hfs_write_end(const struct kiocb *iocb, struct address_space *mapping
 			mark_inode_dirty(inode);
 		}
 	}
+	hfs_quota_sync(inode);		/* cio' che non e' stato scritto non resta addebitato */
 	folio_unlock(folio);
 	folio_put(folio);
 	return copied;

@@ -52,6 +52,7 @@ enum hfs_item_type {
 	HFS_CHUNK_ITEM		= 7,	/* chunk di contenuto (foglia PACKED): (HFS_CHUNK_OBJ, CHUNK, id) */
 	HFS_SEGMENT_ITEM	= 8,	/* segmento di blocchi che ospita i chunk: (HFS_CHUNK_OBJ, SEGMENT, blocco iniziale) */
 	HFS_DICT_ITEM		= 9,	/* dizionario zstd: (HFS_CHUNK_OBJ, DICT, dict_id) */
+	HFS_QUOTA_ITEM		= 12,	/* limiti di quota: (HFS_CHUNK_OBJ, QUOTA, tipo<<32 | id); tipo 0 = utente, 1 = gruppo */
 	HFS_SEQ_ITEM		= 11,	/* sequenza condivisa di riferimenti: (HFS_CHUNK_OBJ, SEQ, seq_id) */
 	HFS_STAGE_ITEM		= 10,	/* archiviazione a campate in corso: (ino, STAGE, offset del primo chunk), come un elemento PACKED */
 };
@@ -328,7 +329,13 @@ struct hfs_super_block {
 #define HFS_INCOMPAT_PACKED	(1u << 0)	/* il volume contiene (o ha contenuto) foglie PACKED */
 #define HFS_INCOMPAT_SNAPSHOT	(1u << 1)	/* il volume ha (o ha avuto) snapshot: i blocchi raggiungibili da uno snapshot non si liberano */
 #define HFS_INCOMPAT_SEQ	(1u << 2)	/* il volume ha (o ha avuto) nodi di sequenza condivisi nei riferimenti PACKED */
-#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ)
+#define HFS_INCOMPAT_QUOTA	(1u << 3)	/* il volume ha (o ha avuto) limiti di quota */
+#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA)
+
+/* Limiti di un utente o gruppo (0 = illimitato); i blocchi sono logici (4 KiB). L'uso non si salva: si ricalcola al montaggio. */
+struct hfs_quota_item {
+	hfs_le64 blk_soft, blk_hard, ino_soft, ino_hard;
+} __attribute__((packed));
 #define HFS_ROCOMPAT_SUPP	0u
 
 /*

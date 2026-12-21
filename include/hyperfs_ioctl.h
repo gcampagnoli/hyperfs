@@ -275,6 +275,15 @@ struct hfs_ioc_tree_layout {
 	__u64 nodes;						/* out: nodi dell'albero */
 };
 
+/* Quote: kind 0 = utente, 1 = gruppo. Limiti 0 = illimitato; blocchi da 4 KiB (dimensione logica). */
+struct hfs_ioc_quota {
+	__u32 kind, id;
+	__u64 blk_used, ino_used, blk_soft, blk_hard, ino_soft, ino_hard;
+	__u64 grace_left_s;		/* se over_soft: secondi di grazia rimasti (0 = scaduta: si rifiuta) */
+	__u32 over_soft, pad;
+};
+struct hfs_ioc_quota_list { __u64 buf; __u32 max, nret, total, pad; };
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -300,6 +309,9 @@ struct hfs_ioc_tree_layout {
 #define HYPERFS_IOC_FILE_REFS		_IOWR(HFS_IOC_MAGIC, 24, struct hfs_ioc_file_chunks)
 #define HYPERFS_IOC_SEQ_APPLY		_IOWR(HFS_IOC_MAGIC, 25, struct hfs_ioc_seq_apply)
 #define HYPERFS_IOC_TREE_LAYOUT	_IOWR(HFS_IOC_MAGIC, 27, struct hfs_ioc_tree_layout)
+#define HYPERFS_IOC_QUOTA_SET		_IOW(HFS_IOC_MAGIC, 28, struct hfs_ioc_quota)
+#define HYPERFS_IOC_QUOTA_GET		_IOWR(HFS_IOC_MAGIC, 29, struct hfs_ioc_quota)
+#define HYPERFS_IOC_QUOTA_LIST		_IOWR(HFS_IOC_MAGIC, 30, struct hfs_ioc_quota_list)
 #define HYPERFS_IOC_SEQ_READ		_IOWR(HFS_IOC_MAGIC, 26, struct hfs_ioc_seq_read)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 

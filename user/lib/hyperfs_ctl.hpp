@@ -75,6 +75,13 @@ public:
     // Scarta la parte gia' archiviata a campate (non fa nulla se non ce n'e').
     void pack_abort(uint64_t ino) const { hfs_ioc_pack p{}; p.ino = ino; p.flags = HFS_PACK_ABORT; call(HYPERFS_IOC_PACK, p, "PACK_ABORT"); }
     void unpack(uint64_t ino, uint64_t expect_gen) const { hfs_ioc_unpack u{ino, expect_gen, 0, 0}; call(HYPERFS_IOC_UNPACK, u, "UNPACK"); }
+    // Quote (kind 0 = utente, 1 = gruppo; blocchi logici da 4 KiB; 0 = illimitato).
+    void quota_set(hfs_ioc_quota q) const { call(HYPERFS_IOC_QUOTA_SET, q, "QUOTA_SET"); }
+    hfs_ioc_quota quota_get(uint32_t kind, uint32_t id) const { hfs_ioc_quota q{}; q.kind = kind; q.id = id; call(HYPERFS_IOC_QUOTA_GET, q, "QUOTA_GET"); return q; }
+    std::vector<hfs_ioc_quota> quota_list() const {
+        std::vector<hfs_ioc_quota> v(4096); hfs_ioc_quota_list l{}; l.buf = reinterpret_cast<uintptr_t>(v.data()); l.max = 4096;
+        call(HYPERFS_IOC_QUOTA_LIST, l, "QUOTA_LIST"); v.resize(l.nret); return v;
+    }
     // Disposizione fisica del B-tree: misura (tutto l'albero) o un passo di riordino da `io` (vedi hfs_ioc_tree_layout).
     hfs_ioc_tree_layout tree_layout(hfs_ioc_tree_layout io) const { call(HYPERFS_IOC_TREE_LAYOUT, io, "TREE_LAYOUT"); return io; }
     hfs_ioc_tree_layout tree_measure() const { hfs_ioc_tree_layout io{}; io.flags = HFS_TREE_MEASURE; return tree_layout(io); }

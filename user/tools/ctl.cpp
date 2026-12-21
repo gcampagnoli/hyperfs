@@ -33,7 +33,7 @@ static int usage() {
         "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
         "  refs <file> [-v] | seq-factor <file> <inizio> <n> [seq]   riferimenti di primo livello / fattorizzazione in sequenza\n"
         "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
-        "  tree-layout [--apply [--batch N]]   frammentazione delle foglie del B-tree / riordino fisico\n        dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
+        "  quota-set user|group <id> <blk-soft> <blk-hard> <ino-soft> <ino-hard> | quota-get user|group <id> | quota-report\n        tree-layout [--apply [--batch N]]   frammentazione delle foglie del B-tree / riordino fisico\n        dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
         "  compact [--min-dead <percento>] [--max-seg <n>] [--dry-run]   compatta i segmenti con molto spazio morto\n"
         "  recompress [--dict <id>] [--max <n>] [--min-gain <percento>] [--force]   ricomprime i chunk con i dizionari (stesso contenuto)\n");
     return 2;
@@ -230,6 +230,27 @@ int main(int argc, char** argv) try {
                 printf("partizione %zu (%zu file) saltata: %s\n", g + 1, sub.size(), e.what());
             }
         }
+    } else if (cmd == "quota-set") {
+        // quota-set user|group <id> <blocchi-soft> <blocchi-hard> <inode-soft> <inode-hard>; blocchi con suffisso K/M/G = byte
+        auto size = [](const std::string& v) { char* e; uint64_t n = strtoull(v.c_str(), &e, 0); uint64_t mul = *e == 'K' ? 1024 : *e == 'M' ? 1048576 : *e == 'G' ? 1073741824 : 0; return mul ? (n * mul + 4095) / 4096 : n; };
+        if (argc < 9) throw std::runtime_error("uso: quota-set user|group <id> <blk-soft> <blk-hard> <ino-soft> <ino-hard>");
+        std::string k = argv[3];
+        if (k != "user" && k != "group") throw std::runtime_error("tipo: user o group");
+        hfs_ioc_quota q{}; q.kind = k == "group"; q.id = (uint32_t)strtoul(argv[4], nullptr, 0);
+        q.blk_soft = size(argv[5]); q.blk_hard = size(argv[6]); q.ino_soft = strtoull(argv[7], nullptr, 0); q.ino_hard = strtoull(argv[8], nullptr, 0);
+        c.quota_set(q);
+    } else if (cmd == "quota-get" || cmd == "quota-report") {
+        auto show = [](const hfs_ioc_quota& q) {
+            printf("%s %u: blocchi %llu (soft %llu, hard %llu), inode %llu (soft %llu, hard %llu)%s", q.kind ? "gruppo" : "utente", q.id,
+                   (unsigned long long)q.blk_used, (unsigned long long)q.blk_soft, (unsigned long long)q.blk_hard,
+                   (unsigned long long)q.ino_used, (unsigned long long)q.ino_soft, (unsigned long long)q.ino_hard, q.over_soft ? " OLTRE IL SOFT" : "");
+            if (q.over_soft) printf(" (grazia %llu s)", (unsigned long long)q.grace_left_s);
+            printf("\n");
+        };
+        if (cmd == "quota-get") {
+            if (argc < 5) throw std::runtime_error("uso: quota-get user|group <id>");
+            show(c.quota_get(std::string(argv[3]) == "group", (uint32_t)strtoul(argv[4], nullptr, 0)));
+        } else for (auto& q : c.quota_list()) show(q);
     } else if (cmd == "tree-layout") {
         // tree-layout [--apply [--batch N]]: misura la frammentazione delle foglie del B-tree; con --apply le riordina
         bool apply = false; uint32_t batch = 20000;

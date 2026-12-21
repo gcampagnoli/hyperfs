@@ -318,7 +318,12 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 				ret = -EUCLEAN;
 				break;
 			}
-			if (it[i].key.type == HFS_SEGMENT_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
+			if (it[i].key.type == HFS_QUOTA_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
+			    sz == sizeof(struct hfs_quota_item)) {
+				u64 k = le64_to_cpu(it[i].key.offset);
+
+				ret = hfs_quota_load(x->sb, k >> 32, (u32)k, (void *)(bh->b_data + off));
+			} else if (it[i].key.type == HFS_SEGMENT_ITEM && le64_to_cpu(it[i].key.objectid) == HFS_CHUNK_OBJ &&
 			    sz == sizeof(struct hfs_segment_item)) {
 				const struct hfs_segment_item *sg = (void *)(bh->b_data + off);
 
@@ -354,6 +359,8 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 
 				if (in->leaf_type == HFS_LEAF_PACKED)
 					sbi->st_packed_files++;
+				hfs_quota_account(x->sb, le32_to_cpu(in->uid), le32_to_cpu(in->gid),
+						  S_ISREG(le32_to_cpu(in->mode)) ? DIV_ROUND_UP_ULL(le64_to_cpu(in->size), HFS_BLOCK_SIZE) : 0, 1);
 				if (!le32_to_cpu(in->nlink) && le64_to_cpu(it[i].key.objectid) != HFS_ROOT_INO)
 					ret = add_orphan(sbi, le64_to_cpu(it[i].key.objectid));
 			}

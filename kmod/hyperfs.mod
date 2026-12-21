@@ -10,3 +10,4 @@
 ./packed.o
 ./snap.o
 ./treelay.o
+./quota.o

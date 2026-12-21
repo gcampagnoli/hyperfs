@@ -131,6 +131,10 @@ static int hfs_fill_inode(struct inode *inode)
 	HFS_I(inode)->hflags = le32_to_cpu(d.flags);
 	HFS_I(inode)->class_id = d.class_id;
 	HFS_I(inode)->gen = le64_to_cpu(d.gen);
+	HFS_I(inode)->q_uid = le32_to_cpu(d.uid);
+	HFS_I(inode)->q_gid = le32_to_cpu(d.gid);
+	HFS_I(inode)->q_blk = S_ISREG(mode) ? DIV_ROUND_UP_ULL(le64_to_cpu(d.size), HFS_BLOCK_SIZE) : 0;
+	HFS_I(inode)->q_counted = true;
 	set_times(inode, &d);
 	if (S_ISREG(mode)) {
 		down_read(&sbi->tree_lock);
@@ -182,10 +186,21 @@ struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev)
 	struct super_block *sb = dir->i_sb;
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct inode *inode = new_inode(sb);
+	int ret;
 
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
+	ret = hfs_quota_charge(sb, i_uid_read(inode), i_gid_read(inode), 0, 1);
+	if (ret) {
+		make_bad_inode(inode);		/* non e' ancora nell'albero: l'eliminazione non deve toccare nulla */
+		iput(inode);
+		return ERR_PTR(ret);
+	}
+	HFS_I(inode)->q_uid = i_uid_read(inode);
+	HFS_I(inode)->q_gid = i_gid_read(inode);
+	HFS_I(inode)->q_blk = 0;
+	HFS_I(inode)->q_counted = true;
 	inode->i_ino = sbi->next_ino++;
 	inode->i_blocks = 0;
 	simple_inode_init_ts(inode);
@@ -232,6 +247,7 @@ int hfs_update_inode(struct inode *inode)
 	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
 	struct hfs_inode_item d;
 
+	hfs_quota_sync(inode);
 	inode_to_item(inode, &d);
 	return hfs_item_replace(inode->i_sb, &key, &d, sizeof(d));
 }
@@ -265,7 +281,7 @@ void hfs_evict_inode(struct inode *inode)
 	struct super_block *sb = inode->i_sb;
 
 	truncate_inode_pages_final(&inode->i_data);
-	if (!inode->i_nlink && !sb_rdonly(sb) && HFS_SB(sb)->rw_ready) {
+	if (!inode->i_nlink && !is_bad_inode(inode) && !sb_rdonly(sb) && HFS_SB(sb)->rw_ready) {
 		struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
 		u64 freed;
 
@@ -279,6 +295,8 @@ void hfs_evict_inode(struct inode *inode)
 				ret = hfs_drop_aux_items(sb, inode->i_ino);
 			if (!ret)
 				ret = hfs_item_delete(sb, &key);
+			if (!ret)
+				hfs_quota_release(inode);
 			if (ret && ret != -ENOENT)
 				hfs_abort(sb, "eliminazione inode", ret);
 			hfs_end(sb);
@@ -430,7 +448,21 @@ int hfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *at
 	if ((attr->ia_valid & ATTR_SIZE) && attr->ia_size != i_size_read(inode)) {
 		if (!S_ISREG(inode->i_mode))
 			return -EINVAL;
+		if (attr->ia_size > i_size_read(inode)) {
+			ret = hfs_quota_grow(inode, attr->ia_size);
+			if (ret)
+				return ret;
+		}
 		ret = hfs_do_truncate(inode, attr->ia_size);
+		if (ret) {
+			hfs_quota_sync(inode);
+			return ret;
+		}
+	}
+	if (attr->ia_valid & (ATTR_UID | ATTR_GID)) {
+		ret = hfs_quota_chown(inode,
+				      attr->ia_valid & ATTR_UID ? from_kuid(&init_user_ns, from_vfsuid(idmap, i_user_ns(inode), attr->ia_vfsuid)) : i_uid_read(inode),
+				      attr->ia_valid & ATTR_GID ? from_kgid(&init_user_ns, from_vfsgid(idmap, i_user_ns(inode), attr->ia_vfsgid)) : i_gid_read(inode));
 		if (ret)
 			return ret;
 	}

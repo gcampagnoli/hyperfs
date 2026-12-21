@@ -85,6 +85,9 @@ struct hfs_sb_info {
 	u64 tree_nodes;				/* nodi del B-tree vivo (stima per la riserva dei metadati; modificato con tree_lock) */
 	u32 tree_height;			/* livelli del B-tree vivo */
 	u64 st_meta_peak;			/* massimo della riserva dinamica dei metadati */
+	struct xarray quotas;			/* (tipo<<32|id) -> struct hfs_qent */
+	struct mutex qlock;
+	u64 st_quota_fail;			/* operazioni rifiutate per quota */
 	u64 st_resv_fail;			/* prenotazioni rifiutate (ENOSPC al write) */
 	u32 media;				/* HFS_MEDIA_HDD / HFS_MEDIA_SSD (deciso al montaggio) */
 	bool discard_on;			/* discard dei blocchi liberati a ogni commit */
@@ -122,6 +125,9 @@ struct hfs_inode_info {
 	u64 gen;
 	u8 class_id;
 	atomic_t opens;				/* descrittori aperti ora */
+	u64 q_blk;				/* blocchi addebitati alle quote (F27) */
+	u32 q_uid, q_gid;			/* a chi */
+	bool q_counted;
 	struct mutex pack_lock;			/* serializza il ripristino PACKED -> PLAIN */
 	atomic64_t st[ST_N];
 	atomic_t st_dirty;
@@ -153,6 +159,17 @@ struct hfs_cursor {
 int hfs_leaf_at(struct hfs_cursor *c, const struct hfs_key *from, u64 *blk, struct hfs_key *last, bool *cur);
 int hfs_leaf_touch(struct hfs_cursor *c, const struct hfs_key *key);
 long hfs_tree_ioctl(struct super_block *sb, void __user *arg);
+/* quota.c */
+u64 hfs_quota_blocks(struct inode *inode);
+void hfs_quota_account(struct super_block *sb, u32 uid, u32 gid, s64 dblk, s64 dino);
+int hfs_quota_charge(struct super_block *sb, u32 uid, u32 gid, u64 dblk, u64 dino);
+void hfs_quota_sync(struct inode *inode);
+int hfs_quota_grow(struct inode *inode, u64 newsize);
+int hfs_quota_chown(struct inode *inode, u32 uid, u32 gid);
+void hfs_quota_release(struct inode *inode);
+int hfs_quota_load(struct super_block *sb, u32 kind, u32 id, const struct hfs_quota_item *it);
+void hfs_quota_free(struct hfs_sb_info *sbi);
+long hfs_quota_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg);
 void hfs_cursor_init(struct hfs_cursor *c, struct super_block *sb);
 void hfs_cursor_release(struct hfs_cursor *c);
 int hfs_cursor_seek_ge(struct hfs_cursor *c, const struct hfs_key *key);

@@ -27,6 +27,7 @@ static struct inode *hfs_alloc_inode(struct super_block *sb)
 	hi->hflags = 0;
 	hi->gen = 0;
 	hi->class_id = 0;
+	hi->q_counted = false;
 	atomic_set(&hi->opens, 0);
 	atomic_set(&hi->st_dirty, 0);
 	hi->st_persisted = jiffies;
@@ -90,6 +91,7 @@ static void hfs_free_sbi(struct super_block *sb)
 	kfree(sbi->orphans);
 	hfs_free_ring(sbi);
 	hfs_packed_free(sbi);
+	hfs_quota_free(sbi);
 	if (sbi->io)
 		hfs_io_put(sbi->io);
 	kfree(sbi);
@@ -175,6 +177,8 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	init_waitqueue_head(&sbi->zp_wq);
 	mutex_init(&sbi->dlock);
 	xa_init(&sbi->ddicts);
+	mutex_init(&sbi->qlock);
+	xa_init(&sbi->quotas);
 	init_rwsem(&sbi->tree_lock);
 	spin_lock_init(&sbi->ev_lock);
 	init_waitqueue_head(&sbi->io->wq);

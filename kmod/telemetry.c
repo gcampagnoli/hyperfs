@@ -475,6 +475,10 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return do_events(sb, uarg);
 	case HYPERFS_IOC_SNAP_LIST:
 		return hfs_snap_ioctl(sb, cmd, uarg);
+	case HYPERFS_IOC_QUOTA_GET:
+	case HYPERFS_IOC_QUOTA_LIST:
+	case HYPERFS_IOC_QUOTA_SET:
+		return hfs_quota_ioctl(sb, cmd, uarg);
 	}
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;

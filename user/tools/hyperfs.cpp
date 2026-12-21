@@ -430,6 +430,13 @@ struct Fsck {
                 hfs_chunk_item ci; std::memcpy(&ci, d.data(), sizeof ci);
                 if (chunk_id(ci.hash) != k.offset) err("chunk " + std::to_string(k.offset) + ": id diverso dall'impronta");
                 chunks[k.offset] = ci; break;
+            case HFS_QUOTA_ITEM: {
+                if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_quota_item) || (k.offset >> 32) > 1) { err("elemento QUOTA malformato"); break; }
+                hfs_quota_item q; std::memcpy(&q, d.data(), sizeof q);
+                if ((q.blk_hard && q.blk_soft > q.blk_hard) || (q.ino_hard && q.ino_soft > q.ino_hard)) err("quota " + std::to_string(k.offset & 0xffffffffu) + ": soft oltre hard");
+                if (!(sb.feat_incompat & HFS_INCOMPAT_QUOTA)) err("elemento QUOTA senza il bit di funzionalita'");
+                break;
+            }
             case HFS_SEQ_ITEM: {
                 if (k.objectid != HFS_CHUNK_OBJ || !k.offset || d.size() < sizeof(hfs_seq_item)) { err("elemento SEQ malformato"); break; }
                 Seq sq; std::memcpy(&sq.h, d.data(), sizeof sq.h);
@@ -765,6 +772,9 @@ static int cmd_dump(std::vector<std::string> a) {
         } else if (k.type == HFS_SEGMENT_ITEM && d.size() == sizeof(hfs_segment_item)) {
             hfs_segment_item g; std::memcpy(&g, d.data(), sizeof g);
             printf("  SEGMENT nblocks=%u live=%u used=%u", g.nblocks, g.live, g.used);
+        } else if (k.type == HFS_QUOTA_ITEM && d.size() == sizeof(hfs_quota_item)) {
+            hfs_quota_item q; std::memcpy(&q, d.data(), sizeof q);
+            printf("  QUOTA %s %u blocchi %llu/%llu inode %llu/%llu", (k.offset >> 32) ? "gruppo" : "utente", (unsigned)k.offset, (unsigned long long)q.blk_soft, (unsigned long long)q.blk_hard, (unsigned long long)q.ino_soft, (unsigned long long)q.ino_hard);
         } else if (k.type == HFS_SEQ_ITEM && d.size() >= sizeof(hfs_seq_item)) {
             hfs_seq_item h; std::memcpy(&h, d.data(), sizeof h);
             printf("  SEQ refs=%u figli=%u len=%llu profondita'=%u", h.refs, h.nrefs, (unsigned long long)h.len, h.depth);
