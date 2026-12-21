@@ -22,6 +22,7 @@ static struct inode *hfs_alloc_inode(struct super_block *sb)
 	int i;
 
 	hi->leaf_type = HFS_LEAF_PLAIN;
+	hi->hflags = 0;
 	hi->gen = 0;
 	hi->class_id = 0;
 	atomic_set(&hi->opens, 0);

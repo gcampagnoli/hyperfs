@@ -98,6 +98,7 @@ enum { ST_READS, ST_WRITES, ST_OPENS, ST_EXECS, ST_BYTES_R, ST_BYTES_W, ST_DISK_
 
 struct hfs_inode_info {
 	u8 leaf_type;
+	u32 hflags;				/* HFS_INO_*: copia di hfs_inode_item.flags */
 	u64 gen;
 	u8 class_id;
 	atomic_t opens;				/* descrittori aperti ora */
@@ -197,6 +198,8 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had);	/* tree_lock in
 int hfs_seg_close(struct super_block *sb);		/* tree_lock in scrittura; prima del commit */
 long hfs_pack_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg);
 void hfs_packed_free(struct hfs_sb_info *sbi);
+int hfs_stage_drop(struct super_block *sb, u64 ino);	/* elimina gli elementi STAGE e i loro riferimenti ai chunk (tree_lock in scrittura) */
+int hfs_pack_discard_stage(struct inode *inode);	/* scarta l'archiviazione a campate in corso (se c'e'): da chiamare prima di modificare il file */
 struct inode *hfs_get_reg(struct super_block *sb, u64 ino);
 
 /* ---- extent.c (tree_lock in scrittura) ---- */

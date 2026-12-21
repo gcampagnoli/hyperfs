@@ -285,3 +285,6 @@ Pool di spazi di lavoro zstd (`zstd_workers`) al posto del mutex unico `zlock`. 
 ## F15 - prenotazione dello spazio per le pagine sporche
 
 Un blocco prenotato per ogni pagina sporca: `write()`/mmap falliscono subito a volume pieno invece di perdere i dati al writeback. Prova: `tools/vm/run-vm-fullvol-test.sh`. Dettagli e limiti in `docs/06-foglia-packed.md`.
+
+## F16 — limite di 16 MiB rimosso
+Archiviazione a campate con stato STAGE (docs/06, sezione F16). Prove: bigpack e daemon-big (dist, debug), packed, ctl.

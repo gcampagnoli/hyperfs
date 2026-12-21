@@ -29,7 +29,7 @@ Chiude il punto che il rapporto F6 indicava come primo ostacolo ai dati reali: a
 
 ## Interfaccia
 
-- `HYPERFS_IOC_PACK` (ino, expect_gen, chunk, dati): errori ESTALE, EBUSY (file aperto), EINVAL (inline, vuoto, > 16 MiB, non PLAIN), EILSEQ (contenuto diverso), EEXIST (stesso id con impronta diversa), ENOSPC.
+- `HYPERFS_IOC_PACK` (ino, expect_gen, chunk, dati): errori ESTALE, EBUSY (file aperto), EINVAL (inline, vuoto, non PLAIN, campata fuori limite), EILSEQ (contenuto diverso), EEXIST (stesso id con impronta diversa), ENOSPC.
 - `HYPERFS_IOC_UNPACK` (ino, expect_gen). `HYPERFS_IOC_INFO` riporta file, chunk, riferimenti, byte decompressi/memorizzati (valori nulli se il volume e' montato in sola lettura: il conteggio si fa alla scansione del montaggio in scrittura).
 - `hyperfs-ctl pack|unpack <file>`; `hyperfsd run ... --archive apply --restore apply`: archivia i file inattivi, ripristina quelli tornati in uso (isteresi invariata), nota i file che il kernel ha gia' riportato PLAIN per una scrittura.
 
@@ -63,7 +63,7 @@ La stima F6 era ottimista del 15 % circa: mancavano i 4,4 MB di metadati reali (
 - ~~Nessun compattamento dei segmenti~~: risolto in F9 (vedi sotto). Resta da automatizzarlo nel demone.
 - **Servono run contigue** (fino a 16 blocchi) per i chunk nuovi: su un volume molto frammentato PACK puo' dare ENOSPC anche con spazio libero.
 - ~~Dizionari zstd non persistiti~~: risolto in F8 (vedi sotto).
-- Limiti: file da 1 byte a 16 MiB, 16384 chunk per file, niente file inline; chunk <= 64 KiB; la decompressione e' serializzata da un mutex per volume; ogni lettura di pagina decomprime il chunk (una cache degli ultimi chunk nel kernel non c'e').
+- Limiti: nessun limite alla dimensione del file (vedi F16); niente file inline; chunk <= 64 KiB; la decompressione e' serializzata da un mutex per volume; ogni lettura di pagina decomprime il chunk (una cache degli ultimi chunk nel kernel non c'e').
 - Conflitto sull'id a 64 bit (impronta diversa): rifiutato con EEXIST, quindi quel file non si puo' archiviare (probabilita' ~2^-64 per coppia).
 - **Deduplicazione globale**: nessun confine fra utenti, caselle o domini (criterio ancora aperto).
 - `fsync` di un file PACKED forza il commit (come per ogni file): il segmento aperto viene chiuso e puo' lasciare fino a un blocco inutilizzato.
@@ -178,7 +178,7 @@ Prova (`tools/vm/run-vm-params-test.sh`, VM con 2 nodi NUMA emulati): dist e ker
 
 Con `--dict-train apply` (predefinito `sim`: calcola e registra senza creare nulla; `off` lo spegne) il demone addestra i dizionari da solo, **prima** di archiviare i file che stanno per diventare inattivi:
 
-1. Candidati: i file che al periodo in corso raggiungono l'inattivita' richiesta (tipi archiviabili, fra `--min-size` e 16 MiB). Servono almeno `--dict-min-kb` (predefinito 1024 KiB).
+1. Candidati: i file che al periodo in corso raggiungono l'inattivita' richiesta (tipi archiviabili, da `--min-size` in su, senza massimo). Servono almeno `--dict-min-kb` (predefinito 1024 KiB).
 2. Partizioni: i candidati si dividono in `--dict-partitions` gruppi (predefinito 4) con lo stesso partizionatore euristico di `dict-train --partitions`, entro lo spazio libero per i dizionari.
 3. Un dizionario per gruppo, di `max_dict_bytes` byte al massimo, addestrato su campioni a misura di chunk. Un file ogni cinque non si usa per addestrare ma per **verificare**: il dizionario si tiene solo se su quei file comprime almeno `--dict-min-gain` (predefinito 3%) meglio di zstd semplice. Gruppi con meno di 6 file o 128 KiB si saltano; il motivo e' nel log.
 4. Quanti dizionari: al massimo `--dict-max` (16) e comunque quanti ne stanno nella cache del kernel (`cache_kb` / (dimensione + 32 KiB)), cosi' non si ricade nel caso che ricarica un dizionario a ogni lettura. Si riaddestra solo dopo `--dict-retrain-mb` (256) MiB archiviati dall'ultimo giro e se c'e' ancora posto.
@@ -224,3 +224,16 @@ Attenzione a come si legge il risultato: la seconda passata e' veloce perche' la
 **Prova** (`tools/vm/run-vm-fullvol-test.sh`, volume di 24 MiB): (1) `dd` di 48 MB riceve ENOSPC dopo 24,6 MB, `sync` riesce, il file e' identico al prefisso scritto e non restano prenotazioni; (2) riscrittura in posto a volume pieno: ENOSPC pulito; (3) pagine sporche eliminate con `rm` o troncate liberano la prenotazione (640 -> 0); (4) quattro scrittori concorrenti: tutto cio' che e' stato accettato e' identico; (5) mmap su volume quasi pieno: 1205 pagine accettate, 6987 SIGBUS, `msync` riesce e dopo il rimontaggio le 1205 pagine accettate ci sono; (6) dopo aver liberato si scrive di nuovo. Kernel dist e di debug (KASAN/lockdep) PASS, `fsck` pulito; regressioni write, stress, posix, corrupt, ctl, packed, daemon-pack PASS. La prova ha trovato nel corso del lavoro due errori miei (prenotazioni non rilasciate da unlink, e un `WARNING` di `try_to_free_buffers` su pagine senza buffer), corretti.
 
 **Limiti.** La prenotazione copre i blocchi di dati, non i blocchi dei metadati: il margine per quelli resta la riserva fissa di 128 blocchi. Una transazione che spezza molti nodi dell'albero a volume quasi pieno potrebbe ancora fallire con ENOSPC al writeback; non e' stata provata con un carico di metadati pesante (molti file piccoli) a volume pieno. Il contatore e' per volume e non per utente: nessuna quota. Il test usa una sola dimensione di volume (24 MiB, 4 KiB di blocco), senza dischi lenti: l'effetto del commit "di salvataggio" sulla latenza di `write()` non e' misurato.
+
+## F16 — nessun limite di dimensione (archiviazione a campate)
+
+Il vecchio tetto (16 MiB, 16384 chunk per file) e' tolto. Il limite per CHIAMATA resta (64 MiB e 262144 chunk: memoria e tempo sotto lock), ma un file di qualsiasi dimensione si archivia in piu' chiamate (campate).
+
+- `HYPERFS_IOC_PACK` ha `offset` e i flag `HFS_PACK_PART` (campata non finale) e `HFS_PACK_ABORT` (scarta lo stato intermedio). Offset 0 senza PART = chiamata unica (percorso precedente).
+- Campata non finale: il kernel verifica ogni chunk contro i byte del file come prima, memorizza chunk e riferimenti in elementi `STAGE` (tipo 10, stessa forma degli estensioni PACKED) e imposta il flag `HFS_INO_PACKSTAGE` sull'inode. Il file resta PLAIN e leggibile: la lettura non cambia.
+- Campata finale (deve partire dove finisce lo stage e arrivare alla fine del file): in UNA transazione si tolgono estensioni PLAIN e checksum, gli elementi STAGE diventano FILE_EXTENT, la foglia diventa PACKED. Un crash lascia o il file PLAIN con stage (fsck lo accetta) o il file PACKED.
+- Qualsiasi scrittura, troncamento, scrittura mmap, cancellazione o rimozione dell'inode scarta lo stage (chunk liberati); una campata successiva da' ESTALE. Ripartire da offset 0 scarta lo stage precedente. Lock: inode_lock, poi `pack_lock`.
+- fsck: elementi STAGE contigui da 0, entro la dimensione, flag dell'inode esatto, solo in file PLAIN, riferimenti contati.
+- User space: `pack_file()` (packer.hpp) legge una campata alla volta (predefinito 16 MiB, `--pack-span-mb`, ridotta dal tetto `--max-mem`); i confini dei chunk sono forzati ai bordi delle campate (piccola perdita di dedup); l'incomprimibilita' si stima su un campione, non sul file intero. `ctl pack-stage`/`pack-abort` per le prove.
+- Limiti noti: ripristino (unpack) ed eviction di un file enorme restano in una sola transazione, con lock tenuto per un tempo proporzionale alla dimensione e circa 12 byte di memoria per blocco; durante lo stage lo spazio dei chunk e' occupato oltre al file PLAIN (serve spazio per ~ la dimensione compressa).
+- Prove: `run-vm-bigpack-test.sh` (98 MB, 12 campate, stato intermedio, abort, scarto per scrittura/troncamento/cancellazione, rimontaggio, fsck; dist e kernel di debug PASS), `run-vm-daemon-big-test.sh` (il demone archivia 45 MB a 11 campate e lo ripristina).

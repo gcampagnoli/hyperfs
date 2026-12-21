@@ -4,6 +4,9 @@
 #include <blake3.h>
 #include <zdict.h>
 #include <zstd.h>
+#include <algorithm>
+#include <functional>
+#include <sys/stat.h>
 #include <map>
 #include <memory>
 #include <string>
@@ -147,6 +150,75 @@ inline bool looks_incompressible(std::span<const uint8_t> d) {
         total += S; comp += ZSTD_isError(n) ? S : n;
     }
     return comp >= total * 0.95;
+}
+
+// Legge [off, off+len) senza tenere il file aperto (il kernel rifiuta l'archiviazione di un file aperto).
+inline std::vector<uint8_t> read_range(const std::string& path, uint64_t off, uint64_t len) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw CtlError(errno, "open " + path);
+    std::vector<uint8_t> v(len);
+    uint64_t got = 0;
+    while (got < len) {
+        ssize_t n = ::pread(fd, v.data() + got, len - got, (off_t)(off + got));
+        if (n < 0) { int e = errno; ::close(fd); throw CtlError(e, "read " + path); }
+        if (n == 0) break;
+        got += (uint64_t)n;
+    }
+    ::close(fd);
+    v.resize(got);
+    return v;
+}
+
+inline uint64_t file_size(const std::string& path) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) throw CtlError(errno, "stat " + path);
+    return (uint64_t)st.st_size;
+}
+
+// Campione del contenuto (quattro pezzi da 16 KiB sparsi nel file) per decidere se e' incomprimibile senza leggerlo tutto.
+inline std::vector<uint8_t> sample_content(const std::string& path, uint64_t size) {
+    constexpr uint64_t S = 16384;
+    if (size < 2 * S) return {};
+    std::vector<uint8_t> out;
+    for (uint64_t at : {uint64_t(0), size / 3, 2 * size / 3, size - S}) {
+        auto b = read_range(path, at, S);
+        out.insert(out.end(), b.begin(), b.end());
+    }
+    return out;
+}
+
+struct PackFileResult { uint64_t file_bytes = 0, stored_bytes = 0; size_t chunks = 0; uint32_t new_chunks = 0, dedup_chunks = 0; unsigned spans = 0; };
+
+// Archivia un file di qualsiasi dimensione, a campate di `span` byte (al piu' 64 MiB, il limite del kernel per chiamata): in
+// memoria c'e' una campata alla volta. Il file non deve essere aperto. Se una campata fallisce la parte gia' archiviata
+// viene scartata. `first_gen` e' la generazione da controllare (0 = leggila dopo la prima lettura, che aggiorna l'atime).
+inline PackFileResult pack_file(const Control& c, const std::string& path, uint64_t ino, const DictSet* ds, uint64_t span = 16u << 20,
+                                int level = 3, double min_gain = 0.05, const std::function<void()>& tick = {}) {
+    PackFileResult R;
+    uint64_t size = file_size(path);
+    span = std::clamp<uint64_t>(span, 1u << 20, 64u << 20);
+    if (!size) throw CtlError(EINVAL, "file vuoto");
+    bool staged = false;
+    try {
+        for (uint64_t off = 0; off < size;) {
+            if (tick) tick();
+            uint64_t len = std::min(span, size - off);
+            auto content = read_range(path, off, len);
+            if (content.size() != len) throw CtlError(EAGAIN, "il file e' cambiato durante la lettura");
+            auto plan = make_pack_plan(content, level, min_gain, ds);
+            bool last = off + len == size;
+            uint64_t gen = off == 0 ? c.stats(ino).gen : 0;       // la lettura aggiorna l'atime: la generazione si legge dopo
+            auto r = off == 0 && last ? c.pack(ino, gen, plan.chunks, plan.data) : c.pack_span(ino, gen, off, !last, plan.chunks, plan.data);
+            staged = !last;
+            R.file_bytes += len; R.stored_bytes += r.stored_bytes; R.chunks += plan.chunks.size();
+            R.new_chunks += r.new_chunks; R.dedup_chunks += r.dedup_chunks; R.spans++;
+            off += len;
+        }
+    } catch (...) {
+        if (staged) { try { c.pack_abort(ino); } catch (...) {} }
+        throw;
+    }
+    return R;
 }
 
 inline std::vector<uint8_t> read_whole_file(const std::string& path) {

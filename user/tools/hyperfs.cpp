@@ -354,6 +354,7 @@ struct Fsck {
         std::map<u64, hfs_dict_item> dicts;
         std::map<u64, u64> chunk_refs;                  // riferimenti contati dagli elementi PACKED
         std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> packed;   // ino -> (offset, riferimenti)
+        std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> staged;   // archiviazione a campate in corso
         struct DE { u64 dir, ino; u8 ftype; };
         std::vector<DE> dents;
         r.scan(Key{}, [&](const Key& k, std::span<const u8> d) {
@@ -392,6 +393,19 @@ struct Fsck {
                 extents[k.objectid].push_back({k, fe});
                 if (fe.kind == HFS_EXT_INLINE && d.size() != sizeof fe + fe.len) err("estensione inline di " + std::to_string(k.objectid) + ": lunghezza errata");
                 break;
+            case HFS_STAGE_ITEM: {
+                hfs_packed_extent pe;
+                if (d.size() < sizeof pe) { err("elemento STAGE troncato"); break; }
+                std::memcpy(&pe, d.data(), sizeof pe);
+                if (pe.kind != HFS_EXT_PACKED || !pe.nrefs || pe.nrefs > HFS_PACKED_MAX_REFS || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) { err("elemento STAGE di " + std::to_string(k.objectid) + ": lunghezza errata"); break; }
+                std::vector<hfs_packed_ref> v(pe.nrefs);
+                std::memcpy(v.data(), d.data() + sizeof pe, pe.nrefs * sizeof(hfs_packed_ref));
+                u64 sum = 0; for (auto& r : v) sum += r.len;
+                if (sum != pe.len) err("elemento STAGE di " + std::to_string(k.objectid) + ": len diversa dalla somma dei chunk");
+                for (auto& r : v) chunk_refs[r.id]++;
+                staged[k.objectid].push_back({k.offset, std::move(v)});
+                break;
+            }
             case HFS_CSUM_ITEM: csums[k.objectid].insert(k.offset); break;
             case HFS_CHUNK_ITEM:
                 if (k.objectid != HFS_CHUNK_OBJ || d.size() != sizeof(hfs_chunk_item)) { err("elemento CHUNK malformato"); break; }
@@ -453,6 +467,26 @@ struct Fsck {
             }
             auto ex = extents[ino];
             u64 end = 0, nbytes = 0;
+            {   // archiviazione a campate: stato lecito solo in un file PLAIN, con elementi densi da 0 che non coprono tutto il file
+                bool st = staged.count(ino) > 0, flag = (in.flags & HFS_INO_PACKSTAGE) != 0;
+                if (in.flags & ~HFS_INO_PACKSTAGE) err(w + ": flag sconosciuti " + std::to_string(in.flags));
+                if (st && !flag) err(w + ": elementi STAGE senza il flag sull'inode");
+                if (!st && flag) err(w + ": flag di archiviazione a campate senza elementi STAGE");
+                if (st) {
+                    if (in.leaf_type != HFS_LEAF_PLAIN) err(w + ": elementi STAGE in un file non PLAIN");
+                    u64 pos = 0;
+                    for (auto& [off, refs] : staged[ino]) {
+                        if (off != pos) err(w + ": elementi STAGE non contigui (offset " + std::to_string(off) + " invece di " + std::to_string(pos) + ")");
+                        for (auto& r : refs) {
+                            pos += r.len;
+                            auto c = chunks.find(r.id);
+                            if (c == chunks.end()) { err(w + ": STAGE: riferimento a un chunk inesistente " + std::to_string(r.id)); continue; }
+                            if (c->second.raw_len != r.len) err(w + ": STAGE: lunghezza del riferimento diversa da quella del chunk " + std::to_string(r.id));
+                        }
+                    }
+                    if (pos >= in.size) err(w + ": archiviazione a campate completa ma non conclusa (" + std::to_string(pos) + " di " + std::to_string(in.size) + " byte)");
+                }
+            }
             if (in.leaf_type == HFS_LEAF_PACKED) {
                 if (!ex.empty()) err(w + ": foglia PACKED con estensioni non PACKED");
                 if (csums.count(ino)) err(w + ": foglia PACKED con elementi CSUM");
@@ -509,6 +543,7 @@ struct Fsck {
         }
         // foglia PACKED: chunk, segmenti, riferimenti
         for (auto& [ino, v] : packed) if (!inodes.count(ino)) err("elementi PACKED di un inode inesistente: " + std::to_string(ino));
+        for (auto& [ino, v] : staged) if (!inodes.count(ino)) err("elementi STAGE di un inode inesistente: " + std::to_string(ino));
         {
             std::map<u64, u64> seg_live, dict_refs;
             std::map<u64, std::vector<std::pair<u32, u32>>> seg_chunks;
@@ -608,6 +643,9 @@ static int cmd_dump(std::vector<std::string> a) {
         } else if (k.type == HFS_SEGMENT_ITEM && d.size() == sizeof(hfs_segment_item)) {
             hfs_segment_item g; std::memcpy(&g, d.data(), sizeof g);
             printf("  SEGMENT nblocks=%u live=%u used=%u", g.nblocks, g.live, g.used);
+        } else if (k.type == HFS_STAGE_ITEM && d.size() >= 16) {
+            hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
+            printf("  STAGE (archiviazione a campate) len=%llu chunk=%u", (unsigned long long)pe.len, pe.nrefs);
         } else if (k.type == HFS_FILE_EXTENT_ITEM && d.size() >= 16 && d[0] == HFS_EXT_PACKED) {
             hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
             printf("  EXTENT packed len=%llu chunk=%u", (unsigned long long)pe.len, pe.nrefs);

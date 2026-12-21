@@ -52,6 +52,7 @@ enum hfs_item_type {
 	HFS_CHUNK_ITEM		= 7,	/* chunk di contenuto (foglia PACKED): (HFS_CHUNK_OBJ, CHUNK, id) */
 	HFS_SEGMENT_ITEM	= 8,	/* segmento di blocchi che ospita i chunk: (HFS_CHUNK_OBJ, SEGMENT, blocco iniziale) */
 	HFS_DICT_ITEM		= 9,	/* dizionario zstd: (HFS_CHUNK_OBJ, DICT, dict_id) */
+	HFS_STAGE_ITEM		= 10,	/* archiviazione a campate in corso: (ino, STAGE, offset del primo chunk), come un elemento PACKED */
 };
 
 /* Tipi di foglia (campo leaf_type dell'inode). */
@@ -179,6 +180,9 @@ struct hfs_stats_item {
 
 /*
  * ---- Foglia PACKED ----
+ * Archiviazione a campate: finche' non e' finita il file resta PLAIN e gli elementi PACKED parziali stanno sotto la chiave
+ * (ino, HFS_STAGE_ITEM, offset) con lo stesso formato e gli stessi riferimenti ai chunk; l'inode porta HFS_INO_PACKSTAGE. L'ultima
+ * campata cancella le estensioni PLAIN e rinomina gli elementi STAGE in FILE_EXTENT nella stessa transazione.
  * Un file PACKED e' tutto PACKED (nessuna estensione PLAIN) e denso: i chunk coprono [0, dimensione) senza buchi.
  * Chiave (ino, FILE_EXTENT, offset in byte del primo chunk dell'elemento; NON allineato): hfs_packed_extent
  * seguito da nrefs hfs_packed_ref. Il primo elemento ha offset 0; ogni elemento inizia dove finisce il precedente.
@@ -197,8 +201,12 @@ struct hfs_stats_item {
 #define HFS_MAX_CHUNK		65536u
 #define HFS_SEG_MAX_BLOCKS	16u
 #define HFS_PACKED_MAX_REFS	90u
-#define HFS_PACK_MAX_BYTES	(16u << 20)	/* file PACKED: al piu' 16 MiB */
-#define HFS_PACK_MAX_CHUNKS	16384u
+/* Un file PACKED non ha limiti di dimensione. Per CHIAMATA di archiviazione si accettano al piu' questi valori (la memoria
+ * del kernel e il tempo con il lock dell'albero restano limitati): i file piu' grandi si archiviano a campate. */
+#define HFS_PACK_CALL_MAX_BYTES		(64u << 20)
+#define HFS_PACK_CALL_MAX_CHUNKS	262144u
+/* hfs_inode_item.flags: archiviazione a campate in corso (esistono elementi STAGE; il file e' ancora PLAIN) */
+#define HFS_INO_PACKSTAGE	1u
 enum hfs_codec { HFS_CODEC_RAW = 0, HFS_CODEC_ZSTD = 1 };
 
 struct hfs_chunk_item {

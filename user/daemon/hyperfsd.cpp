@@ -60,6 +60,7 @@ struct Config {
     uint64_t dict_min_bytes = 1 << 20;        // candidati minimi per addestrare
     uint64_t dict_retrain_bytes = 256ull << 20;  // dati archiviati dall'ultimo addestramento prima di ripeterlo
     double dict_min_gain = 3.0;
+    uint64_t pack_span = 16u << 20;           // byte per campata di archiviazione (i file piu' grandi si archiviano a pezzi)
 };
 
 static std::vector<uint8_t> head_of(const std::string& p) {
@@ -295,27 +296,31 @@ private:
             auto st = ctl_.stats(ino);
             if (st.leaf_type == HFS_LEAF_PACKED) return true;
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
-            if (cfg_.max_mem_mb) {                       // tetto di memoria: file e piano pesano circa 3 volte la dimensione
-                uint64_t lim = (uint64_t)cfg_.max_mem_mb << 20, need = 3 * (uint64_t)std::max<uint64_t>(t.st.size, 1);
-                if (res::rss_bytes() + need > lim) { log("archiviazione di %s rimandata: tetto di memoria (%u MiB)", t.path.c_str(), cfg_.max_mem_mb); return false; }
+            // nessun limite alla dimensione del file: si legge e si archivia una campata alla volta; in memoria c'e' solo quella
+            uint64_t fsize = file_size(t.path), span = cfg_.pack_span;
+            if (cfg_.max_mem_mb) {                       // tetto di memoria: una campata e il suo piano pesano circa 3 volte la sua dimensione
+                uint64_t lim = (uint64_t)cfg_.max_mem_mb << 20, need = 3 * std::min<uint64_t>(std::max<uint64_t>(fsize, 1), span);
+                if (res::rss_bytes() + need > lim) {
+                    if (3 * (1ull << 20) + res::rss_bytes() > lim) { log("archiviazione di %s rimandata: tetto di memoria (%u MiB)", t.path.c_str(), cfg_.max_mem_mb); return false; }
+                    span = std::max<uint64_t>(1u << 20, (lim - res::rss_bytes()) / 3);       // campate piu' piccole pur di restare nel tetto
+                }
             }
-            auto content = read_whole(t.path);
-            if (content.empty()) { t.no_pack = true; return false; }
-            if (looks_incompressible(content)) {
-                t.st.kind = Kind::Compressed; t.incompressible_size = content.size();
+            if (!fsize) { t.no_pack = true; return false; }
+            auto sample = sample_content(t.path, fsize);
+            if (!sample.empty() && looks_incompressible(sample)) {
+                t.st.kind = Kind::Compressed; t.incompressible_size = fsize;
                 log("%s resta com'e': contenuto incomprimibile (campione)", t.path.c_str());
                 return false;
             }
-            auto plan = make_pack_plan(content, 3, 0.05, dicts());
-            // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
-            // si rilegge dopo. Se un'applicazione scrive nel frattempo il kernel lo vede (contenuto diverso: EILSEQ).
             st = ctl_.stats(ino);
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
-            auto r = ctl_.pack(ino, st.gen, plan.chunks, plan.data);
-            if (since_train_ != UINT64_MAX) since_train_ += plan.file_bytes;
-            log("ARCHIVIATO %s [%s]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati", t.path.c_str(),
-                kind_name(t.st.kind), (unsigned long long)plan.file_bytes, plan.chunks.size(), r.new_chunks, r.dedup_chunks,
-                (unsigned long long)r.stored_bytes);
+            // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
+            // pack_file la rilegge dopo la prima campata. Se un'applicazione scrive nel frattempo il kernel lo vede (EILSEQ/ESTALE).
+            auto r = pack_file(ctl_, t.path, ino, dicts(), span, 3, 0.05, [&] { th_.checkpoint(); });
+            if (since_train_ != UINT64_MAX) since_train_ += r.file_bytes;
+            log("ARCHIVIATO %s [%s]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati%s", t.path.c_str(),
+                kind_name(t.st.kind), (unsigned long long)r.file_bytes, r.chunks, r.new_chunks, r.dedup_chunks,
+                (unsigned long long)r.stored_bytes, r.spans > 1 ? (" in " + std::to_string(r.spans) + " campate").c_str() : "");
             return true;
         } catch (const CtlError& e) {
             int c = e.code().value();
@@ -540,6 +545,7 @@ static int usage() {
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
         "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB  --numa off|auto|NODO\n"
         "  --dict-train off|sim|apply  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
+        "  --pack-span-mb MB (campata di archiviazione, predefinito 16; i file grandi si archiviano a pezzi, senza limite di dimensione)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
 }
@@ -584,6 +590,7 @@ int main(int argc, char** argv) try {
         else if (o == "--dict-min-kb") c.dict_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
         else if (o == "--dict-retrain-mb") c.dict_retrain_bytes = strtoull(need().c_str(), nullptr, 0) << 20;
         else if (o == "--dict-min-gain") c.dict_min_gain = atof(need().c_str());
+        else if (o == "--pack-span-mb") c.pack_span = strtoull(need().c_str(), nullptr, 0) << 20;
         else if (o == "--idle-hours") c.idle_hours = atof(need().c_str());
         else if (o == "--max-mem") c.max_mem_mb = (unsigned)atoi(need().c_str());
         else if (o == "--numa") c.numa = need();

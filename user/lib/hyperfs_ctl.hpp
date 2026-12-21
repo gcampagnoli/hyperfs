@@ -61,6 +61,18 @@ public:
         call(HYPERFS_IOC_PACK, p, "PACK");
         return p;
     }
+    // Una campata di un file grande: offset = fine della campata precedente; part = non e' l'ultima (il file resta PLAIN).
+    hfs_ioc_pack pack_span(uint64_t ino, uint64_t expect_gen, uint64_t offset, bool part, const std::vector<hfs_pack_chunk>& chunks,
+                           const std::vector<uint8_t>& data) const {
+        hfs_ioc_pack p{};
+        p.ino = ino; p.expect_gen = expect_gen; p.offset = offset; p.flags = part ? HFS_PACK_PART : 0;
+        p.chunks = reinterpret_cast<uintptr_t>(chunks.data()); p.nchunks = (uint32_t)chunks.size();
+        p.data = reinterpret_cast<uintptr_t>(data.data()); p.data_len = data.size();
+        call(HYPERFS_IOC_PACK, p, "PACK");
+        return p;
+    }
+    // Scarta la parte gia' archiviata a campate (non fa nulla se non ce n'e').
+    void pack_abort(uint64_t ino) const { hfs_ioc_pack p{}; p.ino = ino; p.flags = HFS_PACK_ABORT; call(HYPERFS_IOC_PACK, p, "PACK_ABORT"); }
     void unpack(uint64_t ino, uint64_t expect_gen) const { hfs_ioc_unpack u{ino, expect_gen, 0, 0}; call(HYPERFS_IOC_UNPACK, u, "UNPACK"); }
     // Dizionari e chunk (richiedono CAP_SYS_ADMIN).
     hfs_ioc_dict_add dict_add(const std::vector<uint8_t>& d, const std::string& label) const {

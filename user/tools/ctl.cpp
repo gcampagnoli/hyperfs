@@ -84,14 +84,32 @@ int main(int argc, char** argv) try {
     } else if (cmd == "pack") {
         bool nodict = path(3) == "--no-dict";
         std::string f = path(nodict ? 4 : 3);
-        auto content = read_whole_file(f);
         std::unique_ptr<DictSet> ds;
         if (!nodict) ds = DictSet::load(c);
-        auto plan = make_pack_plan(content, 3, 0.05, ds.get());
+        uint64_t span = 16u << 20;
+        if (const char* e = getenv("HYPERFS_PACK_SPAN_KB")) span = strtoull(e, nullptr, 0) << 10;     // prove: campate piccole
         auto ino = Control::ino_of(f);
-        auto r = c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data);
-        printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati\n", plan.chunks.size(),
-               r.new_chunks, r.dedup_chunks, (unsigned long long)plan.file_bytes, (unsigned long long)r.stored_bytes);
+        auto r = pack_file(c, f, ino, ds.get(), span);
+        printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati, %u campate\n", r.chunks,
+               r.new_chunks, r.dedup_chunks, (unsigned long long)r.file_bytes, (unsigned long long)r.stored_bytes, r.spans);
+    } else if (cmd == "pack-stage") {
+        // pack-stage <file> <campate> [campata_KiB]: archivia solo le prime campate (non finali) e si ferma: prova dello stato intermedio
+        std::string f = path(3);
+        unsigned n = (unsigned)atoi(path(4).c_str());
+        uint64_t span = (argc > 5 ? strtoull(argv[5], nullptr, 0) : 8192) << 10;
+        auto ino = Control::ino_of(f);
+        auto ds = DictSet::load(c);
+        uint64_t size = file_size(f), off = 0;
+        for (unsigned i = 0; i < n && off + span < size; i++) {
+            auto plan = make_pack_plan(read_range(f, off, span), 3, 0.05, ds.get());
+            uint64_t gen = off == 0 ? c.stats(ino).gen : 0;
+            auto r = c.pack_span(ino, gen, off, true, plan.chunks, plan.data);
+            printf("campata %u: offset %llu, %zu chunk (%u nuovi, %u gia' presenti)\n", i + 1, (unsigned long long)off, plan.chunks.size(), r.new_chunks, r.dedup_chunks);
+            off += span;
+        }
+        printf("archiviati a campate %llu byte su %llu; il file resta PLAIN\n", (unsigned long long)off, (unsigned long long)size);
+    } else if (cmd == "pack-abort") {
+        c.pack_abort(Control::ino_of(path(3)));
     } else if (cmd == "pack-lie") {
         // prova negativa: il piano e' calcolato sul contenuto di un ALTRO file; il kernel deve rifiutare (EILSEQ)
         std::string f = path(3), donor = path(4);

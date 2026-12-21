@@ -128,6 +128,7 @@ static int hfs_fill_inode(struct inode *inode)
 	i_size_write(inode, le64_to_cpu(d.size));
 	inode->i_blocks = le64_to_cpu(d.nbytes) >> 9;
 	HFS_I(inode)->leaf_type = d.leaf_type;
+	HFS_I(inode)->hflags = le32_to_cpu(d.flags);
 	HFS_I(inode)->class_id = d.class_id;
 	HFS_I(inode)->gen = le64_to_cpu(d.gen);
 	set_times(inode, &d);
@@ -221,6 +222,7 @@ static void inode_to_item(struct inode *inode, struct hfs_inode_item *d)
 	d->uid = cpu_to_le32(i_uid_read(inode));
 	d->gid = cpu_to_le32(i_gid_read(inode));
 	d->leaf_type = HFS_I(inode)->leaf_type;
+	d->flags = cpu_to_le32(HFS_I(inode)->hflags);
 	d->class_id = HFS_I(inode)->class_id;
 }
 
@@ -268,7 +270,10 @@ void hfs_evict_inode(struct inode *inode)
 		u64 freed;
 
 		if (!hfs_begin_free(sb)) {
-			int ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
+			int ret = hfs_stage_drop(sb, inode->i_ino);		/* archiviazione a campate lasciata a meta' */
+
+			if (!ret)
+				ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
 
 			if (!ret)
 				ret = hfs_drop_aux_items(sb, inode->i_ino);
@@ -338,6 +343,11 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 	u64 freed;
 	int ret;
 
+	if (S_ISREG(inode->i_mode)) {			/* il contenuto cambia: l'archiviazione a campate in corso non vale piu' */
+		ret = hfs_pack_discard_stage(inode);
+		if (ret)
+			return ret;
+	}
 	if (S_ISREG(inode->i_mode) && HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {
 		if (newsize == 0) {
 			ret = hfs_begin_free(sb);

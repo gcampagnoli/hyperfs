@@ -224,6 +224,9 @@ static int hfs_write_begin(const struct kiocb *iocb, struct address_space *mappi
 		return -EROFS;
 	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS)
 		return -ENOSPC;
+	ret = hfs_pack_discard_stage(inode);	/* una scrittura invalida l'archiviazione a campate in corso */
+	if (ret)
+		return ret;
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* ogni foglia supporta ogni operazione: ripristino al primo write */
 		ret = hfs_unpack_inode(inode);
 		if (ret)
@@ -527,6 +530,8 @@ static vm_fault_t hfs_page_mkwrite(struct vm_fault *vmf)
 	int ret;
 
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED && hfs_unpack_inode(inode))
+		return VM_FAULT_SIGBUS;
+	if (hfs_pack_discard_stage(inode))
 		return VM_FAULT_SIGBUS;
 	folio = page_folio(vmf->page);
 	folio_lock(folio);

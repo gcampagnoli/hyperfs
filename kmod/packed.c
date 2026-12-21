@@ -666,7 +666,7 @@ struct pfile {
 	struct hfs_packed_ref *refs;
 	u64 *offs;			/* offset di ogni elemento */
 	u32 *nrefs;			/* riferimenti di ogni elemento */
-	u32 nr, ni;
+	u32 nr, ni, cap_r, cap_i, cap_n;
 	u64 total;
 };
 
@@ -675,24 +675,40 @@ static void pfile_free(struct pfile *f)
 	kvfree(f->refs);
 	kvfree(f->offs);
 	kvfree(f->nrefs);
+	f->refs = NULL;
+	f->offs = NULL;
+	f->nrefs = NULL;
 }
 
-/* Raccoglie gli elementi PACKED dell'inode. -ENOENT se non ne ha. tree_lock tenuto. */
-static int pfile_collect(struct super_block *sb, u64 ino, struct pfile *f)
+/* Ingrandisce un vettore finche' ci stanno 'need' elementi: nessun limite fisso alla dimensione del file. */
+static int grow_vec(void **vec, u32 *cap, u32 need, size_t esz)
+{
+	u32 ncap;
+	void *n;
+
+	if (need <= *cap)
+		return 0;
+	ncap = max_t(u32, *cap ? *cap * 2 : 1024, need);
+	n = kvmalloc_array(ncap, esz, GFP_NOFS);
+	if (!n)
+		return -ENOMEM;
+	if (*vec)
+		memcpy(n, *vec, (size_t)*cap * esz);
+	kvfree(*vec);
+	*vec = n;
+	*cap = ncap;
+	return 0;
+}
+
+/* Raccoglie gli elementi PACKED (tipo di chiave 'ktype': FILE_EXTENT o STAGE) dell'inode. -ENOENT se non ne ha. tree_lock tenuto. */
+static int pfile_collect(struct super_block *sb, u64 ino, u8 ktype, struct pfile *f)
 {
 	struct hfs_cursor c;
-	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, 0);
+	struct hfs_key key, want = hfs_mkkey(ino, ktype, 0);
 	u64 end = 0;
 	int ret;
 
 	memset(f, 0, sizeof(*f));
-	f->refs = kvmalloc_array(HFS_PACK_MAX_CHUNKS, sizeof(*f->refs), GFP_NOFS);
-	f->offs = kvmalloc_array(HFS_PACK_MAX_CHUNKS, sizeof(u64), GFP_NOFS);
-	f->nrefs = kvmalloc_array(HFS_PACK_MAX_CHUNKS, sizeof(u32), GFP_NOFS);
-	if (!f->refs || !f->offs || !f->nrefs) {
-		pfile_free(f);
-		return -ENOMEM;
-	}
 	hfs_cursor_init(&c, sb);
 	ret = hfs_cursor_seek_ge(&c, &want);
 	while (!ret) {
@@ -703,7 +719,7 @@ static int pfile_collect(struct super_block *sb, u64 ino, struct pfile *f)
 		ret = hfs_cursor_item(&c, &key, &data, &len);
 		if (ret)
 			break;
-		if (le64_to_cpu(key.objectid) != ino || key.type != HFS_FILE_EXTENT_ITEM)
+		if (le64_to_cpu(key.objectid) != ino || key.type != ktype)
 			break;
 		pe = data;
 		if (len < sizeof(*pe) || pe->kind != HFS_EXT_PACKED) {
@@ -714,10 +730,17 @@ static int pfile_collect(struct super_block *sb, u64 ino, struct pfile *f)
 		}
 		n = le32_to_cpu(pe->nrefs);
 		if (!n || n > HFS_PACKED_MAX_REFS || len != sizeof(*pe) + n * sizeof(struct hfs_packed_ref) ||
-		    le64_to_cpu(key.offset) != end || f->nr + n > HFS_PACK_MAX_CHUNKS || f->ni >= HFS_PACK_MAX_CHUNKS) {
+		    le64_to_cpu(key.offset) != end) {
 			ret = -EUCLEAN;
 			break;
 		}
+		ret = grow_vec((void **)&f->refs, &f->cap_r, f->nr + n, sizeof(*f->refs));
+		if (!ret)
+			ret = grow_vec((void **)&f->offs, &f->cap_i, f->ni + 1, sizeof(u64));
+		if (!ret)
+			ret = grow_vec((void **)&f->nrefs, &f->cap_n, f->ni + 1, sizeof(u32));
+		if (ret)
+			break;
 		for (i = 0; i < n; i++) {
 			const struct hfs_packed_ref *r = (const void *)((const u8 *)data + sizeof(*pe) + i * sizeof(*r));
 			u32 l = le32_to_cpu(r->len);
@@ -774,7 +797,7 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 	*had = false;
 	if (!first_is_packed(sb, ino))
 		return 0;
-	ret = pfile_collect(sb, ino, &f);
+	ret = pfile_collect(sb, ino, HFS_FILE_EXTENT_ITEM, &f);
 	if (ret == -ENOENT)
 		return 0;
 	if (ret)
@@ -790,6 +813,88 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 	if (!ret && sbi->st_packed_files)
 		sbi->st_packed_files--;
 	pfile_free(&f);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ archiviazione a campate: elementi STAGE */
+/* Elimina gli elementi STAGE dell'inode e libera i riferimenti ai chunk. tree_lock in scrittura. */
+int hfs_stage_drop(struct super_block *sb, u64 ino)
+{
+	struct pfile f;
+	u32 i;
+	int ret;
+
+	ret = pfile_collect(sb, ino, HFS_STAGE_ITEM, &f);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return ret;
+	for (i = 0; i < f.ni && !ret; i++) {
+		struct hfs_key k = hfs_mkkey(ino, HFS_STAGE_ITEM, f.offs[i]);
+
+		ret = hfs_item_delete(sb, &k);
+	}
+	for (i = 0; i < f.nr && !ret; i++)
+		ret = chunk_deref(sb, le64_to_cpu(f.refs[i].id));
+	pfile_free(&f);
+	return ret;
+}
+
+/* Fine (in byte) di quanto e' gia' archiviato a campate; -ENOENT se non c'e' nulla. tree_lock tenuto. */
+static int stage_end(struct super_block *sb, u64 ino, u64 *end)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_STAGE_ITEM, U64_MAX);
+	const struct hfs_packed_extent *pe;
+	const void *data;
+	u32 len;
+	int ret;
+
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_le(&c, &want);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &key, &data, &len);
+	if (!ret && (le64_to_cpu(key.objectid) != ino || key.type != HFS_STAGE_ITEM))
+		ret = -ENOENT;
+	if (!ret) {
+		pe = data;
+		if (len < sizeof(*pe))
+			ret = -EUCLEAN;
+		else
+			*end = le64_to_cpu(key.offset) + le64_to_cpu(pe->len);
+	}
+	hfs_cursor_release(&c);
+	return ret;
+}
+
+/*
+ * Scarta l'archiviazione a campate in corso (se c'e'). Va chiamata prima di ogni modifica del contenuto del file:
+ * scrittura, troncamento, scrittura via mmap. La parte gia' archiviata non e' piu' valida e si getta via.
+ */
+int hfs_pack_discard_stage(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_inode_info *hi = HFS_I(inode);
+	int ret = 0;
+
+	if (!(READ_ONCE(hi->hflags) & HFS_INO_PACKSTAGE))
+		return 0;
+	mutex_lock(&hi->pack_lock);
+	if (!(hi->hflags & HFS_INO_PACKSTAGE))
+		goto out;
+	ret = hfs_begin_free(sb);
+	if (ret)
+		goto out;
+	ret = hfs_stage_drop(sb, inode->i_ino);
+	if (!ret) {
+		hi->hflags &= ~HFS_INO_PACKSTAGE;
+		ret = hfs_update_inode(inode);
+	}
+	if (ret)
+		hfs_abort(sb, "scarto dell'archiviazione a campate", ret);
+	hfs_end(sb);
+out:
+	mutex_unlock(&hi->pack_lock);
 	return ret;
 }
 
@@ -1116,7 +1221,7 @@ int hfs_unpack_inode(struct inode *inode)
 	if (ret)
 		goto out_unlock;
 	began = true;
-	ret = pfile_collect(sb, inode->i_ino, &f);
+	ret = pfile_collect(sb, inode->i_ino, HFS_FILE_EXTENT_ITEM, &f);
 	if (ret) {
 		if (ret == -ENOENT)
 			ret = -EUCLEAN;
@@ -1206,6 +1311,77 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Ultima campata di un'archiviazione a campate: via le estensioni PLAIN e gli elementi STAGE diventano gli elementi
+ * PACKED del file. I riferimenti ai chunk sono gia' contati (si contano a ogni campata): qui non cambiano. tree_lock in
+ * scrittura; un fallimento va seguito da hfs_abort (l'albero e' in uno stato intermedio).
+ */
+static int stage_finish(struct super_block *sb, struct inode *inode)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 ino = inode->i_ino, freed, nbytes = 0;
+	struct pfile f;
+	u8 *item;
+	u32 i, r, pos = 0;
+	int ret;
+
+	ret = pfile_collect(sb, ino, HFS_STAGE_ITEM, &f);
+	if (ret)
+		return ret == -ENOENT ? -EUCLEAN : ret;
+	if (f.total != i_size_read(inode)) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	item = kmalloc(sizeof(struct hfs_packed_extent) + HFS_PACKED_MAX_REFS * sizeof(struct hfs_packed_ref), GFP_NOFS);
+	if (!item) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = hfs_truncate_extents(sb, ino, 0, &freed);		/* via le estensioni PLAIN */
+	if (ret)
+		goto out_item;
+	inode->i_blocks = 0;
+	for (i = 0; i < f.ni && !ret; i++) {
+		struct hfs_packed_extent *pe = (void *)item;
+		struct hfs_key ks = hfs_mkkey(ino, HFS_STAGE_ITEM, f.offs[i]);
+		struct hfs_key kf = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
+		u64 ilen = 0;
+
+		memset(pe, 0, sizeof(*pe));
+		pe->kind = HFS_EXT_PACKED;
+		pe->nrefs = cpu_to_le32(f.nrefs[i]);
+		for (r = 0; r < f.nrefs[i]; r++) {
+			struct hfs_chunk_item ci;
+
+			ilen += le32_to_cpu(f.refs[pos + r].len);
+			ret = chunk_get(sb, le64_to_cpu(f.refs[pos + r].id), &ci);
+			if (ret) {
+				ret = ret == -ENOENT ? -EUCLEAN : ret;
+				goto out_item;
+			}
+			nbytes += le32_to_cpu(ci.comp_len);
+		}
+		pe->len = cpu_to_le64(ilen);
+		memcpy(item + sizeof(*pe), &f.refs[pos], f.nrefs[i] * sizeof(struct hfs_packed_ref));
+		pos += f.nrefs[i];
+		ret = hfs_item_delete(sb, &ks);
+		if (!ret)
+			ret = hfs_item_insert(sb, &kf, item, sizeof(*pe) + (size_t)f.nrefs[i] * sizeof(struct hfs_packed_ref));
+	}
+	if (ret)
+		goto out_item;
+	inode->i_blocks = DIV_ROUND_UP(nbytes, 512);
+	HFS_I(inode)->leaf_type = HFS_LEAF_PACKED;
+	HFS_I(inode)->hflags &= ~HFS_INO_PACKSTAGE;
+	sbi->st_packed_files++;
+	ret = hfs_update_inode(inode);
+out_item:
+	kfree(item);
+out:
+	pfile_free(&f);
+	return ret;
+}
+
 /* ------------------------------------------------------------------ archiviazione */
 struct pack_state {
 	struct hfs_pack_chunk *pc;
@@ -1224,16 +1400,23 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	struct runlist rl = {};
 	struct hfs_packed_ref *iref = NULL;
 	u8 *raw = NULL, *tmp = NULL;
-	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes;
+	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes = 0, base, foff, flen;
 	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est;
-	bool began = false, locked = false;
+	bool began = false, locked = false, plocked = false, part, direct;
 	int ret;
 
 	xa_init(&seen);
 	if (copy_from_user(&p, arg, sizeof(p)))
 		return -EFAULT;
-	if (p.flags || !p.nchunks || p.nchunks > HFS_PACK_MAX_CHUNKS || p.data_len > 2ull * HFS_PACK_MAX_BYTES)
+	if (p.flags & ~(HFS_PACK_PART | HFS_PACK_ABORT) || (p.flags == (HFS_PACK_PART | HFS_PACK_ABORT)))
 		return -EINVAL;
+	part = p.flags & HFS_PACK_PART;
+	if (p.flags & HFS_PACK_ABORT) {
+		if (p.nchunks || p.data_len)
+			return -EINVAL;
+	} else if (!p.nchunks || p.nchunks > HFS_PACK_CALL_MAX_CHUNKS || p.data_len > 2ull * HFS_PACK_CALL_MAX_BYTES) {
+		return -EINVAL;
+	}
 	if (sb_rdonly(sb))
 		return -EROFS;
 	inode = hfs_get_reg(sb, p.ino);
@@ -1241,14 +1424,21 @@ static int do_pack(struct super_block *sb, void __user *arg)
 		return PTR_ERR(inode);
 	inode_lock(inode);
 	locked = true;
+	if (p.flags & HFS_PACK_ABORT) {		/* scarta quanto archiviato a campate finora */
+		ret = S_ISREG(inode->i_mode) ? hfs_pack_discard_stage(inode) : -EINVAL;
+		goto out;
+	}
+	mutex_lock(&HFS_I(inode)->pack_lock);	/* contro lo scarto dell'archiviazione a campate (scritture, mmap) */
+	plocked = true;
 
 	ret = -EINVAL;
 	size = i_size_read(inode);
-	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN || !size || size > HFS_PACK_MAX_BYTES)
+	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN || !size || p.offset >= size)
 		goto out;
 	ret = -ESTALE;
-	if (HFS_I(inode)->gen != p.expect_gen)
+	if (!p.offset && HFS_I(inode)->gen != p.expect_gen)
 		goto out;
+	direct = !p.offset && !part;
 	ret = -EBUSY;
 	if (atomic_read(&HFS_I(inode)->opens))
 		goto out;
@@ -1261,33 +1451,16 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	s.doff = kvmalloc_array(p.nchunks, sizeof(u64), GFP_KERNEL);
 	s.isnew = kvzalloc(p.nchunks, GFP_KERNEL);
 	s.dbuf = kvmalloc(max_t(u64, p.data_len, 1), GFP_KERNEL);
-	s.fbuf = kvmalloc(size, GFP_KERNEL);
 	raw = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
 	tmp = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
 	rl.r = kvcalloc(p.nchunks, sizeof(*rl.r), GFP_KERNEL);
 	iref = kmalloc_array(HFS_PACKED_MAX_REFS, sizeof(*iref), GFP_KERNEL);
-	if (!s.pc || !s.doff || !s.isnew || !s.dbuf || !s.fbuf || !raw || !tmp || !rl.r || !iref)
+	if (!s.pc || !s.doff || !s.isnew || !s.dbuf || !raw || !tmp || !rl.r || !iref)
 		goto out;
 	ret = -EFAULT;
 	if (copy_from_user(s.pc, u64_to_user_ptr(p.chunks), p.nchunks * sizeof(*s.pc)) ||
 	    (p.data_len && copy_from_user(s.dbuf, u64_to_user_ptr(p.data), p.data_len)))
 		goto out;
-
-	/* contenuto del file (dalla page cache, quindi con i checksum dei blocchi verificati) */
-	for (pos = 0; pos < size; pos += PAGE_SIZE) {
-		struct folio *folio = read_mapping_folio(inode->i_mapping, pos >> PAGE_SHIFT, NULL);
-
-		if (IS_ERR(folio)) {
-			ret = PTR_ERR(folio);
-			goto out;
-		}
-		memcpy_from_folio(s.fbuf + pos, folio, 0, min_t(u64, PAGE_SIZE, size - pos));
-		folio_put(folio);
-		if (fatal_signal_pending(current)) {
-			ret = -EINTR;
-			goto out;
-		}
-	}
 
 	/* coerenza dei descrittori */
 	ret = -EINVAL;
@@ -1301,9 +1474,35 @@ static int do_pack(struct super_block *sb, void __user *arg)
 		s.doff[i] = doff;
 		doff += c->comp_len;
 		sum_raw += c->raw_len;
+		if (sum_raw > HFS_PACK_CALL_MAX_BYTES)
+			goto out;
 	}
-	if (sum_raw != size || doff != p.data_len)
+	/* la campata sta nel file; l'ultima (senza PART) arriva esattamente alla fine, le altre si fermano prima */
+	if (doff != p.data_len || p.offset + sum_raw > size || (part ? p.offset + sum_raw == size : p.offset + sum_raw != size))
 		goto out;
+
+	/* contenuto della campata (dalla page cache, quindi con i checksum dei blocchi verificati) */
+	base = p.offset & PAGE_MASK;
+	foff = p.offset - base;
+	flen = foff + sum_raw;
+	ret = -ENOMEM;
+	s.fbuf = kvmalloc(flen, GFP_KERNEL);
+	if (!s.fbuf)
+		goto out;
+	for (pos = 0; pos < flen; pos += PAGE_SIZE) {
+		struct folio *folio = read_mapping_folio(inode->i_mapping, (base + pos) >> PAGE_SHIFT, NULL);
+
+		if (IS_ERR(folio)) {
+			ret = PTR_ERR(folio);
+			goto out;
+		}
+		memcpy_from_folio(s.fbuf + pos, folio, 0, min_t(u64, PAGE_SIZE, flen - pos));
+		folio_put(folio);
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto out;
+		}
+	}
 
 	ret = hfs_begin(sb);
 	if (ret)
@@ -1312,6 +1511,27 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	if (HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN) {		/* difensivo: siamo sotto inode_lock */
 		ret = -EINVAL;
 		goto out;
+	}
+	if (!p.offset) {			/* si riparte da capo: l'eventuale parte vecchia si getta via */
+		if (HFS_I(inode)->hflags & HFS_INO_PACKSTAGE) {
+			ret = hfs_stage_drop(sb, inode->i_ino);
+			if (!ret) {
+				HFS_I(inode)->hflags &= ~HFS_INO_PACKSTAGE;
+				ret = hfs_update_inode(inode);
+			}
+			if (ret) {
+				hfs_abort(sb, "scarto dell'archiviazione a campate", ret);
+				goto out;
+			}
+		}
+	} else {				/* si prosegue: deve esserci quanto archiviato finora, e finire dove comincia questa campata */
+		u64 end = 0;
+
+		ret = (HFS_I(inode)->hflags & HFS_INO_PACKSTAGE) ? stage_end(sb, inode->i_ino, &end) : -ENOENT;
+		if (ret == -ENOENT || (!ret && end != p.offset))
+			ret = -ESTALE;
+		if (ret)
+			goto out;
 	}
 
 	/* fase A: verifica di ogni chunk contro il file; nessuna modifica all'albero */
@@ -1332,7 +1552,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			ret = chunk_decode(sb, &ci, raw, tmp);
 			if (ret)
 				goto out;
-			if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
+			if (memcmp(raw, s.fbuf + foff + pos, c->raw_len)) {
 				ret = -EILSEQ;
 				goto out;
 			}
@@ -1350,7 +1570,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			ret = decode_bytes(sb, s.pc[j].codec, s.pc[j].dict_id, s.dbuf + s.doff[j], s.pc[j].comp_len, raw, s.pc[j].raw_len);
 			if (ret)
 				goto out;
-			if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
+			if (memcmp(raw, s.fbuf + foff + pos, c->raw_len)) {
 				ret = -EILSEQ;
 				goto out;
 			}
@@ -1366,7 +1586,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			ret = -EINVAL;			/* dati compressi non validi */
 		if (ret)
 			goto out;
-		if (memcmp(raw, s.fbuf + pos, c->raw_len)) {
+		if (memcmp(raw, s.fbuf + foff + pos, c->raw_len)) {
 			ret = -EILSEQ;
 			goto out;
 		}
@@ -1414,10 +1634,12 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	{
 		u64 freed;
 
-		ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);	/* via le estensioni PLAIN (il file e' PLAIN) */
-		if (ret)
-			goto fail;
-		inode->i_blocks = 0;
+		if (direct) {
+			ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);	/* via le estensioni PLAIN (il file e' PLAIN) */
+			if (ret)
+				goto fail;
+			inode->i_blocks = 0;
+		}
 		for (pos = 0, i = 0; i < p.nchunks; pos += s.pc[i].raw_len, i++) {
 			struct hfs_pack_chunk *c = &s.pc[i];
 			u64 id = hash_id(c->hash);
@@ -1468,7 +1690,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			if (nin == HFS_PACKED_MAX_REFS || i == p.nchunks - 1) {
 				u8 *item = kmalloc(sizeof(struct hfs_packed_extent) + nin * sizeof(*iref), GFP_NOFS);
 				struct hfs_packed_extent *pe = (void *)item;
-				struct hfs_key k = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, istart);
+				struct hfs_key k = hfs_mkkey(inode->i_ino, direct ? HFS_FILE_EXTENT_ITEM : HFS_STAGE_ITEM, p.offset + istart);
 				u64 ilen = 0;
 				u32 j;
 
@@ -1491,21 +1713,27 @@ static int do_pack(struct super_block *sb, void __user *arg)
 				nin = 0;
 			}
 		}
-		/* dimensione "su disco" dichiarata: somma dei byte memorizzati dei chunk riferiti (condivisi inclusi) */
-		nbytes = 0;
-		for (i = 0; i < p.nchunks; i++) {
-			struct hfs_chunk_item ci;
-
-			ret = chunk_get(sb, hash_id(s.pc[i].hash), &ci);
-			if (ret)
-				goto fail;
-			nbytes += le32_to_cpu(ci.comp_len);
-		}
-		inode->i_blocks = DIV_ROUND_UP(nbytes, 512);
-		HFS_I(inode)->leaf_type = HFS_LEAF_PACKED;
-		sbi->st_packed_files++;
 		sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_PACKED);
-		ret = hfs_update_inode(inode);
+		if (direct) {
+			/* dimensione "su disco" dichiarata: somma dei byte memorizzati dei chunk riferiti (condivisi inclusi) */
+			for (i = 0; i < p.nchunks; i++) {
+				struct hfs_chunk_item ci;
+
+				ret = chunk_get(sb, hash_id(s.pc[i].hash), &ci);
+				if (ret)
+					goto fail;
+				nbytes += le32_to_cpu(ci.comp_len);
+			}
+			inode->i_blocks = DIV_ROUND_UP(nbytes, 512);
+			HFS_I(inode)->leaf_type = HFS_LEAF_PACKED;
+			sbi->st_packed_files++;
+			ret = hfs_update_inode(inode);
+		} else if (part) {
+			HFS_I(inode)->hflags |= HFS_INO_PACKSTAGE;
+			ret = hfs_update_inode(inode);
+		} else {
+			ret = stage_finish(sb, inode);	/* ultima campata: il file diventa PACKED nella stessa transazione */
+		}
 		if (ret)
 			goto fail;
 	}
@@ -1536,6 +1764,8 @@ unplan:
 out:
 	if (began)
 		hfs_end(sb);
+	if (plocked)
+		mutex_unlock(&HFS_I(inode)->pack_lock);
 	if (locked)
 		inode_unlock(inode);
 	iput(inode);
