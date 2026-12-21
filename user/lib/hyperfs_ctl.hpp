@@ -75,8 +75,8 @@ public:
     void pack_abort(uint64_t ino) const { hfs_ioc_pack p{}; p.ino = ino; p.flags = HFS_PACK_ABORT; call(HYPERFS_IOC_PACK, p, "PACK_ABORT"); }
     void unpack(uint64_t ino, uint64_t expect_gen) const { hfs_ioc_unpack u{ino, expect_gen, 0, 0}; call(HYPERFS_IOC_UNPACK, u, "UNPACK"); }
     // Dizionari e chunk (richiedono CAP_SYS_ADMIN).
-    hfs_ioc_dict_add dict_add(const std::vector<uint8_t>& d, const std::string& label) const {
-        hfs_ioc_dict_add a{}; a.data = reinterpret_cast<uintptr_t>(d.data()); a.size = (uint32_t)d.size();
+    hfs_ioc_dict_add dict_add(const std::vector<uint8_t>& d, const std::string& label, int node = -1) const {
+        hfs_ioc_dict_add a{}; if (node >= 0) a.flags = HFS_DICT_F_NODE | ((uint32_t)node << 8); a.data = reinterpret_cast<uintptr_t>(d.data()); a.size = (uint32_t)d.size();
         std::strncpy(reinterpret_cast<char*>(a.label), label.c_str(), sizeof a.label - 1);
         call(HYPERFS_IOC_DICT_ADD, a, "DICT_ADD"); return a;
     }

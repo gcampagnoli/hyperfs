@@ -65,6 +65,7 @@ struct Config {
     double idle_hours = 0;          // > 0: ricava idle_periods dalla durata del periodo
     unsigned max_mem_mb = 0;        // 0 = nessun tetto alla memoria residente del demone
     std::string numa = "off";       // off | auto | <nodo>
+    bool numa_dicts = false;        // dizionari partizionati per nodo NUMA (con numa_replicas del modulo > 0)
     Mode dict_train = Mode::Sim;    // addestramento automatico dei dizionari (apply: li crea nel volume)
     unsigned dict_partitions = 4, dict_max = 16;
     uint64_t dict_min_bytes = 1 << 20;        // candidati minimi per addestrare
@@ -449,16 +450,18 @@ private:
                 tot += s.size;
             }
             if (tot < cfg_.dict_min_bytes) return;
-            TrainCfg tc; tc.partitions = (unsigned)std::min<size_t>(cfg_.dict_partitions, limit - have); tc.cap = cap; tc.min_gain = cfg_.dict_min_gain;
+            TrainCfg tc; unsigned nn = cfg_.numa_dicts ? (unsigned)res::numa_node_count() : 1;
+            tc.partitions = (unsigned)std::min<size_t>(std::max(cfg_.dict_partitions, nn), limit - have); tc.cap = cap; tc.min_gain = cfg_.dict_min_gain;
             if (cfg_.max_mem_mb) tc.budget = std::min<uint64_t>(tc.budget, ((uint64_t)cfg_.max_mem_mb << 20) / 4);
             std::vector<std::string> notes;
             auto got = train_partitions(items, tc, "auto-" + std::to_string((long long)time(nullptr)),
                                         [&](const std::string& p) { return read_whole(p); }, [&] { th_.checkpoint(); }, notes);
             for (auto& n : notes) log("dizionari: %s", n.c_str());
+            assign_nodes(got, nn);
             for (auto& d : got) {
                 if (cfg_.dict_train == Mode::Apply) {
-                    auto r = ctl_.dict_add(d.dict, d.label);
-                    log("ADDESTRATO dizionario %u '%s': %zu byte da %zu file, guadagno misurato %.1f%%%s", r.id, d.label.c_str(), d.dict.size(), d.files, d.gain, r.existed ? " (gia' presente)" : "");
+                    auto r = ctl_.dict_add(d.dict, d.label, d.node);
+                    log("ADDESTRATO dizionario %u '%s' (nodo NUMA %d): %zu byte da %zu file, guadagno misurato %.1f%%%s", r.id, d.label.c_str(), d.node, d.dict.size(), d.files, d.gain, r.existed ? " (gia' presente)" : "");
                 } else log("SIMULA addestramento '%s': %zu byte da %zu file, guadagno misurato %.1f%%", d.label.c_str(), d.dict.size(), d.files, d.gain);
             }
             since_train_ = 0;
@@ -705,7 +708,7 @@ static int usage() {
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
-        "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB  --numa off|auto|NODO\n"
+        "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB  --numa off|auto|NODO  --numa-dicts on|off\n"
         "  --dict-train off|sim|apply  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
         "  --pack-span-mb MB (campata di archiviazione, predefinito 16; i file grandi si archiviano a pezzi, senza limite di dimensione)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
@@ -765,6 +768,7 @@ int main(int argc, char** argv) try {
         else if (o == "--idle-hours") c.idle_hours = atof(need().c_str());
         else if (o == "--max-mem") c.max_mem_mb = (unsigned)atoi(need().c_str());
         else if (o == "--numa") c.numa = need();
+        else if (o == "--numa-dicts") c.numa_dicts = need() == "on";
         else if (o == "--throttle") { std::string v = need(); if (v != "on" && v != "off") throw std::runtime_error("--throttle on|off"); c.throttle = v == "on"; }
         else if (o == "-v") c.verbose = true;
         else return usage();

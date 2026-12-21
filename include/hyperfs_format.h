@@ -239,7 +239,7 @@ struct hfs_dict_item {
 	hfs_le64 created_ns;
 	hfs_le64 start;
 	hfs_le32 nblocks;
-	hfs_le32 pad;
+	hfs_le32 home;		/* nodo NUMA d'origine + 1 (0 = nessuno); solo un suggerimento di piazzamento, mai verificato */
 	hfs_u8   label[24];
 } __attribute__((packed));			/* 64 byte */
 

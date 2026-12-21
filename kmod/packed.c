@@ -168,6 +168,23 @@ static void ddict_make_room(struct hfs_sb_info *sbi, u32 need)
 	}
 }
 
+static struct hfs_ddict *ddict_any(struct hfs_sb_info *sbi, u32 id, int nnodes, int *nrep)
+{
+	struct hfs_ddict *any = NULL;
+	int n;
+
+	for (n = 0; n < nnodes; n++) {
+		struct hfs_ddict *o = xa_load(&sbi->ddicts, DD_KEY(id, n));
+
+		if (o) {
+			(*nrep)++;
+			if (!any)
+				any = o;
+		}
+	}
+	return any;
+}
+
 /* Dizionario di decompressione in cache, con un uso preso (da rilasciare con ddict_put). */
 static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
 {
@@ -184,6 +201,13 @@ static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
 	if (reps && nnodes > 1)
 		node = min(numa_node_id(), nnodes - 1);
 	d = xa_load(&sbi->ddicts, DD_KEY(id, node));
+	if (!d && reps && nnodes > 1 && !(any = ddict_any(sbi, id, nnodes, &nrep))) {
+		/* prima copia: sul nodo d'origine indicato dal demone (se c'e'), non su quello di chi legge per primo */
+		if (!dict_get(sb, id, &di) && le32_to_cpu(di.home) && le32_to_cpu(di.home) <= nnodes)
+			node = le32_to_cpu(di.home) - 1;
+	}
+	any = NULL;
+	nrep = 0;
 	if (!d && reps) {			/* copia di un altro nodo, se non si possono avere altre repliche */
 		for (n = 0; n < nnodes; n++) {
 			struct hfs_ddict *o = xa_load(&sbi->ddicts, DD_KEY(id, n));
@@ -2094,7 +2118,7 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 
 	if (copy_from_user(&a, arg, sizeof(a)))
 		return -EFAULT;
-	if (a.flags || a.size < 16 || a.size > HFS_MAX_DICT)
+	if ((a.flags & ~(HFS_DICT_F_NODE | 0xffff00u)) || (!(a.flags & HFS_DICT_F_NODE) && a.flags) || a.size < 16 || a.size > HFS_MAX_DICT)
 		return -EINVAL;
 	if (a.size > READ_ONCE(max_dict_bytes))
 		return -EFBIG;
@@ -2190,6 +2214,7 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 	di.created_ns = cpu_to_le64(ktime_get_real_ns());
 	di.start = cpu_to_le64(start);
 	di.nblocks = cpu_to_le32(nb);
+	di.home = cpu_to_le32(a.flags & HFS_DICT_F_NODE ? min_t(u32, a.flags >> 8, nr_node_ids - 1) + 1 : 0);
 	memcpy(di.label, a.label, sizeof(di.label));
 	di.label[sizeof(di.label) - 1] = 0;
 	{
@@ -2230,6 +2255,7 @@ static void dict_fill_info(const struct hfs_dict_item *d, u32 id, struct hfs_dic
 	o->nblocks = le32_to_cpu(d->nblocks);
 	o->created_ns = le64_to_cpu(d->created_ns);
 	memcpy(o->label, d->label, sizeof(o->label));
+	o->node = le32_to_cpu(d->home) ? le32_to_cpu(d->home) - 1 : (u32)-1;
 }
 
 static int do_dict_list(struct super_block *sb, void __user *arg)

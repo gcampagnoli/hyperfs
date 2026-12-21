@@ -397,3 +397,26 @@ il contenuto è identico. Unitario di scala nel `hyperfd-unittest`.
 **Limiti.** Il min-hash raggruppa bene copie e versioni, meno file che condividono solo una porzione (il min-hash cade altrove): lì il
 guadagno dipende da quale lotto vede prima la successione; il costo è una perdita di compressione dei metadati, mai di correttezza
 (il kernel verifica ogni riuso).
+
+## F24 — Partizionamento gerarchico NUMA
+
+Prima: `numa_replicas` (F14) decideva solo *quante* copie di ogni dizionario, create dal nodo di chi legge per primo. Ora il
+partizionamento ha due livelli:
+1. **Demone (politica):** con `--numa-dicts on` e più nodi, l'addestramento produce almeno una partizione per nodo
+   (`assign_nodes` in `dicttrain.hpp`: greedy sul peso, il dizionario che serve più byte va al nodo meno carico). Ogni dizionario
+   porta il suo **nodo d'origine**.
+2. **Kernel (meccanismo):** il nodo è un suggerimento di piazzamento nel campo `home` (ex `pad`, nodo+1; 0 = nessuno) dell'item
+   DICT; nessun cambio di formato né bit incompatibile, mai verificato né fidato (fuori scala → ignorato/limitato; un
+   suggerimento sbagliato costa solo prestazioni). Con `numa_replicas > 0` la **prima copia** nasce sul nodo d'origine invece che su
+   quello del primo lettore; le altre CPU creano copie locali fino a `numa_replicas`, poi usano la più vicina. Con
+   `numa_replicas = 0` (predefinito) non cambia nulla.
+- ioctl `DICT_ADD`: `flags = HFS_DICT_F_NODE | nodo << 8`; `DICT_LIST` restituisce `node` (-1 = nessuno); `hyperfs-ctl dict-add
+  <file> [etichetta] [nodo]`, `dict-list` mostra "nodo N".
+- Il demone non sa quale nodo leggerà quali file: assegna per bilanciamento del peso e per genere (un dizionario = un genere di
+  file), non per accessi osservati. L'affinità vera (processi legati a un nodo che leggono un genere) resta da misurare su hardware
+  NUMA reale.
+
+**Prova** (`run-vm-params-test.sh`, VM con 2 nodi emulati): nodo 1 e nodo 0 registrati e letti, gli altri a -1; con repliche=2 il
+dizionario con origine sul nodo 1 crea una copia in più letto da CPU 0 (L0+1 caricamenti) e dopo CPU 1 ogni dizionario ha 2 copie;
+con repliche=1 una sola copia; contenuto identico, fsck pulito. Unitario: `test_numa_assign`.
+**Non verificato:** guadagno di banda/latenza su NUMA fisico (la VM emula i nodi), il piazzamento effettivo delle pagine (non c'è un contatore).

@@ -195,8 +195,11 @@ struct hfs_dict_info {
 	__u32 id, size, refs, zdict_id, crc, nblocks;
 	__u64 created_ns;
 	__u8  label[24];
+	__u32 node;		/* nodo NUMA d'origine, -1 = nessuno */
+	__u32 pad;
 };
 /* Aggiunge un dizionario zstd formattato (<= 32 KiB). Se esiste gia' uno con gli stessi byte restituisce quello (existed = 1). */
+#define HFS_DICT_F_NODE		1u	/* flags: bit 0 = c'e' un nodo d'origine, in flags >> 8 */
 struct hfs_ioc_dict_add { __u64 data; __u32 size; __u32 flags; __u8 label[24]; __u32 id; __u32 existed; };
 struct hfs_ioc_dict_list { __u64 buf; __u32 max; __u32 nret; };	/* hfs_dict_info[max], in ordine di id */
 struct hfs_ioc_dict_read { __u64 buf; __u32 id; __u32 buflen; __u32 size; __u32 pad; };

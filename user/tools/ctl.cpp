@@ -32,7 +32,7 @@ static int usage() {
         "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
         "  refs <file> [-v] | seq-factor <file> <inizio> <n> [seq]   riferimenti di primo livello / fattorizzazione in sequenza\n"
         "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
-        "  dict-add <file-dizionario> [etichetta] | dict-list | dict-del <id> | dict-get <id> <file>\n"
+        "  dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
         "  compact [--min-dead <percento>] [--max-seg <n>] [--dry-run]   compatta i segmenti con molto spazio morto\n"
         "  recompress [--dict <id>] [--max <n>] [--min-gain <percento>] [--force]   ricomprime i chunk con i dizionari (stesso contenuto)\n");
     return 2;
@@ -229,11 +229,11 @@ int main(int argc, char** argv) try {
             }
         }
     } else if (cmd == "dict-add") {
-        auto r = c.dict_add(read_whole_file(path(3)), argc > 4 ? argv[4] : "");
+        auto r = c.dict_add(read_whole_file(path(3)), argc > 4 ? argv[4] : "", argc > 5 ? atoi(argv[5]) : -1);
         printf("dizionario %u%s\n", r.id, r.existed ? " gia' presente" : " creato");
     } else if (cmd == "dict-list") {
         for (auto& d : c.dict_list())
-            printf("%u  %u byte  chunk %u  DictID %u  creato %llu  '%.24s'\n", d.id, d.size, d.refs, d.zdict_id, (unsigned long long)(d.created_ns / 1000000000), (const char*)d.label);
+            printf("%u  %u byte  chunk %u  DictID %u  creato %llu  nodo %d  '%.24s'\n", d.id, d.size, d.refs, d.zdict_id, (unsigned long long)(d.created_ns / 1000000000), (int)d.node, (const char*)d.label);
     } else if (cmd == "dict-del") {
         c.dict_del((uint32_t)atoi(path(3).c_str()));
     } else if (cmd == "dict-get") {

@@ -432,8 +432,19 @@ static void test_seqdedup_scale() {
     CHECK(mb * 1048576 / total < 160, "memoria per riferimento oltre la stima di 96 byte (%.0f)", mb * 1048576 / total);
 }
 
+static void test_numa_assign() {
+    std::vector<Trained> t(5);
+    uint64_t b[5] = {900, 100, 500, 400, 300};
+    for (int i = 0; i < 5; i++) t[i].bytes = b[i];
+    assign_nodes(t, 2);
+    uint64_t w[2] = {0, 0};
+    for (auto& x : t) { CHECK(x.node == 0 || x.node == 1, "nodo fuori scala %d", x.node); w[x.node] += x.bytes; }
+    CHECK(w[0] + w[1] == 2200 && (w[0] > w[1] ? w[0] - w[1] : w[1] - w[0]) <= 900, "pesi sbilanciati %llu/%llu", (unsigned long long)w[0], (unsigned long long)w[1]);
+    std::vector<Trained> one(2); assign_nodes(one, 1);
+    CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
+}
 int main() {
-    test_seqdedup(); test_seqdedup_scale(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
+    test_seqdedup(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();
     test_train();

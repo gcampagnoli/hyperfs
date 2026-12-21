@@ -21,7 +21,24 @@ struct TrainCfg {
     unsigned min_files = 6;                // sotto questo numero non si puo' verificare: si salta
 };
 
-struct Trained { std::string label; std::vector<uint8_t> dict; double gain = 0; size_t files = 0; uint64_t bytes = 0; };
+struct Trained { std::string label; std::vector<uint8_t> dict; double gain = 0; size_t files = 0; uint64_t bytes = 0; int node = -1; };
+
+// Partizionamento NUMA di secondo livello: ogni dizionario (che serve un insieme omogeneo di file) ha un nodo d'origine.
+// Greedy sul peso (byte di file serviti): il dizionario piu' pesante al nodo meno carico, cosi' i dati dei file di un
+// genere restano su un nodo e i nodi si bilanciano. `load` porta il peso gia' presente (dizionari precedenti).
+inline void assign_nodes(std::vector<Trained>& t, unsigned nodes, std::vector<uint64_t>* load = nullptr) {
+    if (nodes < 2) return;
+    std::vector<uint64_t> own(nodes, 0);
+    auto& L = load ? *load : own;
+    if (L.size() < nodes) L.resize(nodes, 0);
+    std::vector<size_t> ord(t.size());
+    for (size_t i = 0; i < ord.size(); i++) ord[i] = i;
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return t[a].bytes > t[b].bytes; });
+    for (size_t i : ord) {
+        unsigned n = (unsigned)(std::min_element(L.begin(), L.begin() + nodes) - L.begin());
+        t[i].node = (int)n; L[n] += std::max<uint64_t>(t[i].bytes, 1);
+    }
+}
 
 // items: file candidati (path, dimensione, genere); read: lettura del contenuto; tick: cortesia verso le applicazioni.
 inline std::vector<Trained> train_partitions(const std::vector<res::PartItem>& items, const TrainCfg& cfg, const std::string& base,

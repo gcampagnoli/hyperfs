@@ -31,6 +31,16 @@ ND=$(/hyperfs-ctl /mnt dict-list | wc -l); echo "DIZ numero=$ND"
 [ "$ND" -ge 3 ] || fail "servono almeno 3 dizionari per provare l'espulsione"
 /hyperfs-ctl /mnt dict-list | awk '{ if ($2+0 > 16384) exit 1 }' || fail "dizionario oltre il tetto"
 
+echo "PASSO 2b: nodo NUMA d'origine: due dizionari rietichettati con nodo 1 e nodo 0, gli altri senza"
+I1=$(/hyperfs-ctl /mnt dict-list | sed -n 1p | cut -d' ' -f1); I2=$(/hyperfs-ctl /mnt dict-list | sed -n 2p | cut -d' ' -f1)
+/hyperfs-ctl /mnt dict-get $I1 /tmp/n1.dict; /hyperfs-ctl /mnt dict-get $I2 /tmp/n2.dict
+/hyperfs-ctl /mnt dict-del $I1; /hyperfs-ctl /mnt dict-del $I2
+/hyperfs-ctl /mnt dict-add /tmp/n1.dict nodo1 1 | sed 's/^/DIZ /'; /hyperfs-ctl /mnt dict-add /tmp/n2.dict nodo0 0 | sed 's/^/DIZ /'
+/hyperfs-ctl /mnt dict-list | sed 's/^/DIZ /'
+/hyperfs-ctl /mnt dict-list | grep -q "nodo 1  'nodo1'" || fail "nodo 1 non registrato"
+/hyperfs-ctl /mnt dict-list | grep -q "nodo 0  'nodo0'" || fail "nodo 0 non registrato"
+/hyperfs-ctl /mnt dict-list | grep -q "nodo -1\|nodo 4294967295" || fail "i dizionari senza suggerimento devono avere nodo -1"
+
 echo "PASSO 3: dizionario piu' grande del tetto -> EFBIG; alzando il parametro a caldo -> accettato"
 echo 32768 > $P/max_dict_bytes
 /hyperfs-ctl /mnt dict-train big --size 32768 $(cat /tmp/train) > /tmp/o 2>&1 || fail "dict-train big: $(cat /tmp/o)"
@@ -66,9 +76,12 @@ NN=$(ls -d /sys/devices/system/node/node* | wc -l)
 echo 2 > $P/numa_replicas; remount; readall 0; L1=$(info 2); readall 1; L2=$(info 2); B2=$(info 1)
 echo "INFO NUMA: nodi=$NN caricamenti dopo CPU0=$L1, dopo CPU1=$L2 (senza repliche: $L0), byte con repliche=$B2 senza=$B0"
 if [ "$NN" -ge 2 ]; then
-  [ "$L1" -eq "$L0" ] || fail "con CPU0 sola ci si aspetta $L0 caricamenti, trovati $L1"
+  # il dizionario con nodo d'origine 1 nasce sul nodo 1; la CPU 0 ne crea una seconda copia locale (repliche=2): un caricamento in piu'
+  [ "$L1" -eq $((L0+1)) ] || fail "con CPU0 sola ci si aspetta $((L0+1)) caricamenti (uno e' di un dizionario con origine sul nodo 1), trovati $L1"
   [ "$L2" -eq $((2*L0)) ] || fail "le repliche non sono state create: $L2 invece di $((2*L0))"
 fi
+echo "PASSO 6b: repliche=1 con suggerimento: tutte le copie sul nodo d'origine, letture corrette da entrambe le CPU"
+echo 1 > $P/numa_replicas; remount; readall 1; readall 0; check "con nodo d'origine"
 echo "PASSO 7: repliche=1 (una sola copia, usata da tutte le CPU)"
 echo 1 > $P/numa_replicas; remount; readall 0; readall 1
 L3=$(info 2); echo "INFO una replica: caricamenti=$L3"
