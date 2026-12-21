@@ -58,12 +58,41 @@ static int seg_put(struct super_block *sb, u64 start, const struct hfs_segment_i
 }
 
 /* ------------------------------------------------------------------ dizionari */
+/*
+ * Parametri del modulo (modificabili a caldo in /sys/module/hyperfs/parameters/):
+ *  cache_kb       tetto di memoria della cache dei dizionari di decompressione (0 = nessun tetto);
+ *                 oltre il tetto si espellono i dizionari meno usati (mai quelli in uso).
+ *  max_dict_bytes dimensione massima di un dizionario nuovo (il formato arriva a HFS_MAX_DICT).
+ *  numa_replicas  0 = nessuna affinita'; N>0 = fino a N copie per dizionario, ciascuna sul nodo NUMA della
+ *                 CPU che la legge per prima; le altre CPU usano la copia piu' vicina disponibile.
+ */
+static unsigned int cache_kb = 4096;
+module_param(cache_kb, uint, 0644);
+MODULE_PARM_DESC(cache_kb, "tetto (KiB) della cache dei dizionari di decompressione; 0 = illimitato");
+static unsigned int max_dict_bytes = HFS_MAX_DICT;
+module_param(max_dict_bytes, uint, 0644);
+MODULE_PARM_DESC(max_dict_bytes, "dimensione massima (byte) dei dizionari nuovi (16..32768)");
+static unsigned int numa_replicas;
+module_param(numa_replicas, uint, 0644);
+MODULE_PARM_DESC(numa_replicas, "copie per dizionario, una per nodo NUMA (0 = affinita' disattivata)");
+
+#define DD_NODE_BITS 10
+#define DD_KEY(id, node) (((unsigned long)(id) << DD_NODE_BITS) | (unsigned long)(node))
+/* costo stimato di un dizionario in cache: i suoi byte piu' le tabelle zstd (~32 KiB) */
+#define DD_OVERHEAD (32u * 1024)
+
 struct hfs_ddict {
 	zstd_ddict *dd;
 	void *buf;
+	u32 id, users, charge;
+	int node;
+	u64 stamp;
 };
 
-static void *zmem_alloc(void *opaque, size_t size) { return kvmalloc(size, GFP_NOFS); }
+static void *zmem_alloc(void *opaque, size_t size)
+{
+	return kvmalloc_node(size, GFP_NOFS, (int)(long)opaque - 1);	/* opaque = nodo + 1, 0 = nessuno */
+}
 static void zmem_free(void *opaque, void *p) { kvfree(p); }
 
 static int dict_get(struct super_block *sb, u32 id, struct hfs_dict_item *di)
@@ -110,26 +139,82 @@ static int dict_read_bytes(struct super_block *sb, const struct hfs_dict_item *d
 	return 0;
 }
 
-/* Dizionario di decompressione in cache (tree_lock tenuto). */
+static void ddict_free_one(struct hfs_sb_info *sbi, struct hfs_ddict *d)
+{
+	xa_erase(&sbi->ddicts, DD_KEY(d->id, d->node));
+	sbi->st_dc_bytes -= d->charge;
+	zstd_free_ddict(d->dd);
+	kvfree(d->buf);
+	kfree(d);
+}
+
+/* Espelle i meno usati (dlock tenuto) finche' ci stanno altri 'need' byte; i dizionari in uso restano. */
+static void ddict_make_room(struct hfs_sb_info *sbi, u32 need)
+{
+	u64 lim = (u64)READ_ONCE(cache_kb) << 10;
+
+	while (lim && sbi->st_dc_bytes + need > lim) {
+		struct hfs_ddict *d, *old = NULL;
+		unsigned long i;
+
+		xa_for_each(&sbi->ddicts, i, d)
+			if (!d->users && (!old || d->stamp < old->stamp))
+				old = d;
+		if (!old)
+			return;			/* tutto in uso: si sfora il tetto, momentaneamente */
+		ddict_free_one(sbi, old);
+		sbi->st_dc_evict++;
+	}
+}
+
+/* Dizionario di decompressione in cache, con un uso preso (da rilasciare con ddict_put). */
 static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
+	unsigned int reps = READ_ONCE(numa_replicas);
 	struct hfs_dict_item di;
-	struct hfs_ddict *d;
-	zstd_custom_mem cm = { .customAlloc = zmem_alloc, .customFree = zmem_free, .opaque = NULL };
+	struct hfs_ddict *d, *any = NULL;
 	void *buf;
-	int ret;
+	int ret, node = 0, n, nrep = 0, nnodes = min_t(int, nr_node_ids, 1 << DD_NODE_BITS);
+	u32 size;
+	zstd_custom_mem cm;
 
 	mutex_lock(&sbi->dlock);
-	d = xa_load(&sbi->ddicts, id);
+	if (reps && nnodes > 1)
+		node = min(numa_node_id(), nnodes - 1);
+	d = xa_load(&sbi->ddicts, DD_KEY(id, node));
+	if (!d && reps) {			/* copia di un altro nodo, se non si possono avere altre repliche */
+		for (n = 0; n < nnodes; n++) {
+			struct hfs_ddict *o = xa_load(&sbi->ddicts, DD_KEY(id, n));
+
+			if (o) {
+				nrep++;
+				if (!any)
+					any = o;
+			}
+		}
+		if (any && nrep >= reps)
+			d = any;
+	} else if (!d) {
+		d = xa_load(&sbi->ddicts, DD_KEY(id, 0));	/* affinita' disattivata: una sola copia (nodo 0) */
+	}
 	if (d)
-		goto out;
+		goto hit;
 	ret = dict_get(sb, id, &di);
 	if (ret) {
-		d = ERR_PTR(ret == -ENOENT ? -ENOENT : ret);
+		d = ERR_PTR(ret);
 		goto out;
 	}
-	buf = kvmalloc(le32_to_cpu(di.size), GFP_NOFS);
+	size = le32_to_cpu(di.size);
+	if (!size || size > HFS_MAX_DICT) {
+		d = ERR_PTR(-EUCLEAN);
+		goto out;
+	}
+	ddict_make_room(sbi, size + DD_OVERHEAD);
+	cm.customAlloc = zmem_alloc;
+	cm.customFree = zmem_free;
+	cm.opaque = (void *)(long)(reps && nnodes > 1 ? node + 1 : 0);
+	buf = kvmalloc_node(size, GFP_NOFS, reps && nnodes > 1 ? node : NUMA_NO_NODE);
 	d = kzalloc(sizeof(*d), GFP_NOFS);
 	if (!buf || !d) {
 		kvfree(buf);
@@ -139,12 +224,16 @@ static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
 	}
 	ret = dict_read_bytes(sb, &di, buf);
 	if (!ret) {
-		d->dd = zstd_create_ddict_byreference(buf, le32_to_cpu(di.size), cm);
+		d->dd = zstd_create_ddict_byreference(buf, size, cm);
 		if (!d->dd)
 			ret = -EUCLEAN;
 	}
+	d->id = id;
+	d->node = node;
+	d->charge = size + DD_OVERHEAD;
+	d->buf = buf;
 	if (!ret)
-		ret = xa_err(xa_store(&sbi->ddicts, id, d, GFP_NOFS));
+		ret = xa_err(xa_store(&sbi->ddicts, DD_KEY(id, node), d, GFP_NOFS));
 	if (ret) {
 		if (d->dd)
 			zstd_free_ddict(d->dd);
@@ -153,36 +242,47 @@ static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
 		d = ERR_PTR(ret);
 		goto out;
 	}
-	d->buf = buf;
+	sbi->st_dc_bytes += d->charge;
+	sbi->st_dc_load++;
+hit:
+	d->users++;
+	d->stamp = ++sbi->dclock;
 out:
 	mutex_unlock(&sbi->dlock);
 	return d;
 }
 
+static void ddict_put(struct hfs_sb_info *sbi, struct hfs_ddict *d)
+{
+	mutex_lock(&sbi->dlock);
+	d->users--;
+	mutex_unlock(&sbi->dlock);
+}
+
+/* Toglie dalla cache tutte le copie del dizionario (la cancellazione avviene con tree_lock: nessun uso). */
 static void ddict_drop(struct hfs_sb_info *sbi, u32 id)
 {
-	struct hfs_ddict *d;
+	int n, nnodes = min_t(int, nr_node_ids, 1 << DD_NODE_BITS);
 
 	mutex_lock(&sbi->dlock);
-	d = xa_erase(&sbi->ddicts, id);
-	mutex_unlock(&sbi->dlock);
-	if (d) {
-		zstd_free_ddict(d->dd);
-		kvfree(d->buf);
-		kfree(d);
+	for (n = 0; n < nnodes; n++) {
+		struct hfs_ddict *d = xa_load(&sbi->ddicts, DD_KEY(id, n));
+
+		if (d && !d->users)
+			ddict_free_one(sbi, d);
 	}
+	mutex_unlock(&sbi->dlock);
 }
 
 static void ddict_drop_all(struct hfs_sb_info *sbi)
 {
-	unsigned long id;
+	unsigned long i;
 	struct hfs_ddict *d;
 
-	xa_for_each(&sbi->ddicts, id, d) {
-		zstd_free_ddict(d->dd);
-		kvfree(d->buf);
-		kfree(d);
-	}
+	mutex_lock(&sbi->dlock);
+	xa_for_each(&sbi->ddicts, i, d)
+		ddict_free_one(sbi, d);
+	mutex_unlock(&sbi->dlock);
 	xa_destroy(&sbi->ddicts);
 }
 
@@ -244,6 +344,7 @@ out:
 static int decode_bytes(struct super_block *sb, u8 codec, u32 dict_id, const u8 *comp, u32 comp_len, u8 *raw, u32 raw_len)
 {
 	struct hfs_ddict *dd = NULL;
+	int ret;
 
 	if (codec == HFS_CODEC_RAW) {
 		if (comp_len != raw_len || dict_id)
@@ -258,7 +359,10 @@ static int decode_bytes(struct super_block *sb, u8 codec, u32 dict_id, const u8 
 		if (IS_ERR(dd))
 			return PTR_ERR(dd);
 	}
-	return zstd_dec(HFS_SB(sb), raw, raw_len, comp, comp_len, dd);
+	ret = zstd_dec(HFS_SB(sb), raw, raw_len, comp, comp_len, dd);
+	if (dd)
+		ddict_put(HFS_SB(sb), dd);
+	return ret;
 }
 
 /* Legge i byte memorizzati del chunk (tree_lock in lettura o scrittura) e ne verifica il crc32c. */
@@ -1296,6 +1400,8 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 		return -EFAULT;
 	if (a.flags || a.size < 16 || a.size > HFS_MAX_DICT)
 		return -EINVAL;
+	if (a.size > READ_ONCE(max_dict_bytes))
+		return -EFBIG;
 	if (sb_rdonly(sb))
 		return -EROFS;
 	buf = kvmalloc(a.size, GFP_KERNEL);

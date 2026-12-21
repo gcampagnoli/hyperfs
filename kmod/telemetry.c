@@ -138,6 +138,11 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.packed_files = sbi->st_packed_files;
 	i.dicts = sbi->st_dicts;
 	i.dict_bytes = sbi->st_dict_bytes;
+	mutex_lock(&sbi->dlock);
+	i.dcache_bytes = sbi->st_dc_bytes;
+	i.dcache_evict = sbi->st_dc_evict;
+	i.dcache_load = sbi->st_dc_load;
+	mutex_unlock(&sbi->dlock);
 	up_read(&sbi->tree_lock);
 	i.block_size = HFS_BLOCK_SIZE;
 	i.telemetry = READ_ONCE(sbi->tele_on);

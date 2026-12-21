@@ -25,7 +25,7 @@ cp /hyperfs-ctltest /mnt/prog; chmod 755 /mnt/prog; cp /mnt/prog /tmp/ref/prog
 sync
 /hyperfs-ctl /mnt info | tail -1
 
-/hyperfsd run /mnt --period 1 --run-for 24 --idle-periods 3 --restore-hits 2 --window 4 --min-size 100 \
+/hyperfsd run /mnt --period 1 --run-for 24 --idle-hours 0.00083 --max-mem 200 --numa auto --restore-hits 2 --window 4 --min-size 100 \
   --archive apply --restore apply --groups sim --launch off --compact apply --compact-min-dead 5 --state /tmp/state > /tmp/d.log 2>&1 &
 DPID=$!
 sleep 7                       # i file inattivi vengono archiviati

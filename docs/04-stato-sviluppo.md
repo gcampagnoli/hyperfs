@@ -265,3 +265,7 @@ Vedi `docs/06-foglia-packed.md` (sezione F9). `SEG_LIST`/`CHUNK_MOVE` nel kernel
 Tutto PACKED tranne database, contenuti incomprimibili (intestazione + campionamento) e file attivi (ripristinati ripetutamente); eseguibili compresi; compattamento a fine periodo (`--compact`). Vedi `docs/06-foglia-packed.md` (F10).
 - Prova in VM di eseguibile archiviato + ridisposizione per lancio: fatta (21/12); i programmi lanciati spesso restano PLAIN (vedi docs/06).
 - NON fatto: taratura delle soglie su dati reali, ordinamento per localita' di lettura, misure di lettura a freddo su SSD/HDD.
+
+## F11 - parametri di risorsa
+
+Parametri del modulo `cache_kb`, `max_dict_bytes`, `numa_replicas`; flag del demone `--idle-hours`, `--max-mem`, `--numa`; `dict-train --partitions/--size`. Dettagli e limiti in `docs/06-foglia-packed.md` (sezione F11). Prova: `tools/vm/run-vm-params-test.sh`.

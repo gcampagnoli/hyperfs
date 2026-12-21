@@ -9,6 +9,7 @@
 #include "hyperfs_ctl.hpp"
 #include "compactor.hpp"
 #include "packer.hpp"
+#include "resources.hpp"
 
 using namespace hfs;
 static const char* const kTypes[] = {"?", "OPEN", "OPEN_EXEC", "MMAP_EXEC", "READ", "WRITE", "READAHEAD", "CLOSE"};
@@ -42,6 +43,8 @@ int main(int argc, char** argv) try {
         printf("PACKED: %llu file, %llu chunk (%llu riferimenti), %llu byte decompressi, %llu memorizzati\n", (unsigned long long)i.packed_files,
                (unsigned long long)i.chunks, (unsigned long long)i.chunk_refs, (unsigned long long)i.chunk_raw_bytes, (unsigned long long)i.chunk_stored_bytes);
         printf("dizionari: %u (%llu byte)\n", i.dicts, (unsigned long long)i.dict_bytes);
+        printf("cache dizionari: %llu byte, %llu caricati, %llu espulsi\n", (unsigned long long)i.dcache_bytes,
+               (unsigned long long)i.dcache_load, (unsigned long long)i.dcache_evict);
     } else if (cmd == "telemetry") {
         c.telemetry(path(3) == "on");
     } else if (cmd == "events") {
@@ -84,14 +87,45 @@ int main(int argc, char** argv) try {
         auto ino = Control::ino_of(f);
         try { c.pack(ino, c.stats(ino).gen, plan.chunks, plan.data); printf("ERRORE: il kernel ha accettato un piano falso\n"); return 3; }
         catch (const CtlError& e) { printf("rifiutato come previsto: %s\n", e.code().message().c_str()); return e.code().value() == EILSEQ ? 0 : 4; }
+    } else if (cmd == "readcpu") {
+        // readcpu <cpu> <file...>: legge i file restando sulla CPU indicata (prova dell'affinita' NUMA)
+        cpu_set_t set; CPU_ZERO(&set); CPU_SET(atoi(path(3).c_str()), &set);
+        if (sched_setaffinity(0, sizeof(set), &set) != 0) throw std::runtime_error("sched_setaffinity fallita");
+        uint64_t total = 0;
+        for (int i = 4; i < argc; i++) total += read_whole_file(argv[i]).size();
+        printf("letti %llu byte sulla CPU %s\n", (unsigned long long)total, argv[3]);
     } else if (cmd == "dict-train") {
+        // dict-train <etichetta> [--size B] [--partitions N] <file...>
         std::string label = path(3);
+        size_t cap = res::max_dict_bytes(); unsigned parts = 1;
+        std::vector<std::string> names;
+        for (int i = 4; i < argc; i++) {
+            std::string o = argv[i];
+            if (o == "--size") cap = std::min<size_t>((size_t)strtoull(path(++i).c_str(), nullptr, 0), res::max_dict_bytes());
+            else if (o == "--partitions") parts = (unsigned)atoi(path(++i).c_str());
+            else names.push_back(o);
+        }
+        if (names.empty() || parts == 0) throw std::runtime_error("servono dei file di esempio e almeno una partizione");
         std::vector<std::vector<uint8_t>> files;
-        for (int i = 4; i < argc; i++) files.push_back(read_whole_file(argv[i]));
-        if (files.empty()) throw std::runtime_error("servono dei file di esempio");
-        auto d = train_dict(files);
-        auto r = c.dict_add(d, label);
-        printf("dizionario %u (%zu byte)%s\n", r.id, d.size(), r.existed ? " gia' presente" : " creato");
+        std::vector<res::PartItem> items;
+        for (auto& n : names) {
+            files.push_back(read_whole_file(n));
+            items.push_back({n, files.back().size(), res::genre_of(n, files.back().data(), files.back().size())});
+        }
+        auto groups = res::partition(items, parts);
+        for (size_t g = 0; g < groups.size(); g++) {
+            std::vector<std::vector<uint8_t>> sub;
+            for (auto i : groups[g]) sub.push_back(files[i]);
+            std::string lab = groups.size() > 1 ? label + "-p" + std::to_string(g + 1) : label;
+            try {
+                auto d = train_dict(sub, cap);
+                auto r = c.dict_add(d, lab);
+                printf("dizionario %u (%zu byte, %zu file)%s\n", r.id, d.size(), sub.size(), r.existed ? " gia' presente" : " creato");
+            } catch (const std::runtime_error& e) {       // partizione troppo piccola: si salta, le altre proseguono
+                if (groups.size() == 1) throw;
+                printf("partizione %zu (%zu file) saltata: %s\n", g + 1, sub.size(), e.what());
+            }
+        }
     } else if (cmd == "dict-add") {
         auto r = c.dict_add(read_whole_file(path(3)), argc > 4 ? argv[4] : "");
         printf("dizionario %u%s\n", r.id, r.existed ? " gia' presente" : " creato");

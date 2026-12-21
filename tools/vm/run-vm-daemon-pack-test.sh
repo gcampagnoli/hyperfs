@@ -20,6 +20,8 @@ grep -q 'HYPERFS_TEST_RESULT=PASS' "$W/vm.log" || { echo ">>> PROVA FALLITA (VM)
 L=$(grep -a '^D|' "$W/vm.log")
 ok() { echo "$L" | grep -qE "$1" || { echo ">>> MANCA nel log del demone: $1"; exit 1; }; }
 no() { echo "$L" | grep -qE "$1" && { echo ">>> NON DOVEVA comparire: $1"; exit 1; } || true; }
+ok 'parametri: inattivita.=3 periodi da 1 s, memoria demone max=200 MiB'
+ok "affinita' NUMA: nodo 0"
 ok 'ARCHIVIATO /mnt/Maildir/cur/m[0-9]'
 ok 'RIPRISTINATO /mnt/Maildir/cur/m0'
 ok '/mnt/Maildir/cur/m1 non e. piu. archiviato'

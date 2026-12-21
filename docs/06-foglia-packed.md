@@ -151,3 +151,24 @@ Il tipo di file non decide piu' da solo: la fase PLAIN iniziale (inattivita' per
 
 **Difetto trovato dalla prova:** senza altro, dopo qualche periodo di inattivita' il demone **riarchiviava** il programma e la disposizione fisica andava persa (in un file PACKED l'ordine dei chunk segue il file, non i lanci). Correzione di politica: un file per cui il demone ha applicato un ordine di lancio diventa `Kind::Hot` e non si archivia piu'. Conseguenza dichiarata: **i programmi lanciati spesso (>= `--min-launches`) restano non compressi**; quelli lanciati poco si comprimono. Un ordine dei chunk per lancio dentro i segmenti consentirebbe di comprimerli comunque: non implementato.
 Nella prima esecuzione la ridisposizione di `prog` e' fallita una volta con EBUSY (programma in esecuzione in quel momento) e si e' risolta al giro successivo; la seconda esecuzione e' riuscita al primo tentativo: la ritentativa funziona ma il caso non e' garantito a ogni giro.
+
+
+## Parametri del modulo e del demone (F11)
+
+Pensati per il caso client: la compressione non deve partire dopo secondi ma dopo ore di inattivita'.
+
+Parametri del modulo, modificabili a caldo in `/sys/module/hyperfs/parameters/`:
+
+| parametro | predefinito | significato |
+|---|---|---|
+| `cache_kb` | 4096 | tetto alla memoria della cache dei dizionari di decompressione (0 = illimitato). Oltre il tetto si espellono i meno usati (LRU), mai quelli in uso; se tutto e' in uso il tetto si sfora per un momento. Ogni dizionario costa i suoi byte + circa 32 KiB di tabelle zstd (stima). |
+| `max_dict_bytes` | 32768 | dimensione massima di un dizionario nuovo; `DICT_ADD` oltre il tetto risponde `EFBIG`. I dizionari gia' presenti restano validi. Il formato resta a 32 KiB. |
+| `numa_replicas` | 0 | 0 = nessuna affinita'; N = fino a N copie di ogni dizionario, ciascuna allocata sul nodo NUMA della CPU che la legge per prima; le altre CPU usano la copia piu' vicina disponibile. |
+
+`hyperfs-ctl info` mostra memoria usata dalla cache, dizionari caricati ed espulsi.
+
+Demone: `--idle-hours H` (inattivita' in ore, calcolata sulla durata del periodo: sostituisce `--idle-periods`), `--max-mem MiB` (tetto alla memoria residente: un file si archivia solo se memoria attuale + 3 volte la sua dimensione sta nel tetto, altrimenti si rimanda), `--numa off|auto|NODO` (fissa i thread alle CPU del nodo e preferisce la sua memoria; `auto` usa il nodo del dispositivo di blocchi, o il nodo 0 se il sistema ne ha uno solo). All'avvio il demone registra i parametri in uso, leggendo anche quelli del modulo.
+
+Partizionamento: `hyperfs-ctl dict-train <etichetta> [--size B] [--partitions N] <file...>` divide i campioni in N gruppi (per genere di file: estensione o ELF; si fondono i piu' piccoli o si divide il piu' pesante) e addestra un dizionario per gruppo, ciascuno entro `min(--size, max_dict_bytes)`. E' un'euristica a basso costo: il partizionamento con ipergrafo (Mt-KaHyPar) non e' ancora collegato all'addestramento, e il demone non addestra ancora dizionari da solo.
+
+Prova (`tools/vm/run-vm-params-test.sh`, VM con 2 nodi NUMA emulati): dist e kernel di debug PASS, fsck pulito. Con tetto di 100 KiB e 4 dizionari la cache resta a 96 KiB, ma **si smaglia**: 4825 caricamenti e 4823 espulsioni nella lettura a freddo (ogni lettura rilegge un dizionario dal disco). Il tetto va quindi tenuto almeno a (dizionari in uso insieme) x (dimensione + 32 KiB). Con repliche=2 e letture da due CPU i caricamenti raddoppiano (4 -> 8) e la memoria pure; con repliche=1 restano 4. Non provato: il vantaggio di velocita' delle repliche (il server di prova ha un solo nodo e la VM emula i nodi su memoria uguale), ne' un tetto di memoria per i buffer dei chunk (transitori) e per lo spazio di lavoro zstd (uno solo per volume).

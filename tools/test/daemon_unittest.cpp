@@ -9,6 +9,7 @@
 #include "groups.hpp"
 #include "launch.hpp"
 #include "policy.hpp"
+#include "resources.hpp"
 
 using namespace hfs;
 static int failures = 0;
@@ -229,9 +230,31 @@ static void test_launch() {
     CHECK(t.launches(11) == 0, "sessione senza letture valide non conta");
 }
 
+static void test_partition() {
+    std::vector<res::PartItem> it;
+    for (int i = 0; i < 6; i++) it.push_back({"a" + std::to_string(i) + ".eml", 100, "eml"});
+    for (int i = 0; i < 3; i++) it.push_back({"b" + std::to_string(i) + ".html", 50, "html"});
+    it.push_back({"c", 10, "elf"});
+    auto count = [&](const std::vector<std::vector<size_t>>& g) { size_t n = 0; for (auto& x : g) n += x.size(); return n; };
+    for (unsigned n : {1u, 2u, 3u, 5u, 20u}) {
+        auto g = res::partition(it, n);
+        CHECK(count(g) == it.size(), "partition");                         // nessun file perso o duplicato
+        std::set<size_t> seen; for (auto& x : g) for (auto i : x) seen.insert(i);
+        CHECK(seen.size() == it.size(), "partition");
+        CHECK(g.size() <= std::max<size_t>(n, 1) || n == 1, "partition");
+        CHECK(g.size() <= n, "partition");
+    }
+    CHECK(res::partition(it, 3).size() == 3, "partition");                 // tre generi -> tre gruppi
+    CHECK(res::partition(it, 5).size() == 5, "partition");                 // gruppi piu' grandi si dividono
+    CHECK(res::genre_of("/x/y/Posta.EML", nullptr, 0) == "eml", "partition");
+    const uint8_t elf[4] = {0x7f, 'E', 'L', 'F'};
+    CHECK(res::genre_of("/usr/bin/prog", elf, 4) == "elf", "partition");
+}
+
 int main() {
     test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
+    test_partition();
     printf("UNITTEST_OK\n");
     return 0;
 }

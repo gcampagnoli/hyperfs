@@ -72,6 +72,7 @@ struct hfs_sb_info {
 	struct xarray ddicts;			/* dict_id -> struct hfs_ddict */
 	u32 st_dicts;
 	u64 st_dict_bytes;
+	u64 dclock, st_dc_bytes, st_dc_evict, st_dc_load;	/* cache dizionari: orologio LRU, byte, espulsioni, caricamenti */
 
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */
 	spinlock_t ev_lock;

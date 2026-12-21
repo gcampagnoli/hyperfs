@@ -79,6 +79,9 @@ struct hfs_ioc_info {
 	__u32 dicts;		/* dizionari persistiti */
 	__u32 pad2;
 	__u64 dict_bytes;
+	__u64 dcache_bytes;	/* cache dei dizionari: memoria usata */
+	__u64 dcache_evict;	/* dizionari espulsi per il tetto cache_kb */
+	__u64 dcache_load;	/* dizionari caricati dal disco */
 };
 
 /* ---- contatori per inode (persistenti: item STATS) ---- */

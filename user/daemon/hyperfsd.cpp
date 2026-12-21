@@ -2,6 +2,7 @@
 // riporta le decisioni senza applicarle. Con "apply": launch = ridisposizione dei blocchi di un file; archive/restore =
 // foglia PACKED (chunk compressi e deduplicati); in entrambi i casi il kernel verifica byte per byte ogni modifica.
 #include <unistd.h>
+#include <cmath>
 #include <csignal>
 #include <cstdarg>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include "policy.hpp"
 #include "throttle.hpp"
 #include "packer.hpp"
+#include "resources.hpp"
 
 namespace fs = std::filesystem;
 using namespace hfs;
@@ -49,6 +51,9 @@ struct Config {
     PolicyCfg pol;
     bool verbose = false;
     bool throttle = true;
+    double idle_hours = 0;          // > 0: ricava idle_periods dalla durata del periodo
+    unsigned max_mem_mb = 0;        // 0 = nessun tetto alla memoria residente del demone
+    std::string numa = "off";       // off | auto | <nodo>
 };
 
 static std::vector<uint8_t> head_of(const std::string& p) {
@@ -140,6 +145,17 @@ public:
     explicit Daemon(Config c) : cfg_(std::move(c)), ctl_(cfg_.mnt), th_(cfg_.mnt, cfg_.throttle) {}
 
     int run() {
+        if (cfg_.idle_hours > 0)
+            cfg_.pol.idle_periods = std::max(1u, (unsigned)std::ceil(cfg_.idle_hours * 3600.0 / std::max(cfg_.period_s, 1e-3)));
+        if (cfg_.numa != "off") {
+            int node = cfg_.numa == "auto" ? res::numa_node_of(cfg_.mnt) : atoi(cfg_.numa.c_str());
+            if (node < 0 && res::numa_node_count() == 1) node = 0;
+            std::string d = node >= 0 ? res::numa_bind(node) : "";
+            log(d.empty() ? "affinita' NUMA richiesta ma non applicata (nodo sconosciuto)" : "affinita' NUMA: %s", d.c_str());
+        }
+        log("parametri: inattivita'=%u periodi da %.0f s, memoria demone max=%s, dizionario max=%zu byte, cache kernel=%ld KiB, repliche NUMA=%ld",
+            cfg_.pol.idle_periods, cfg_.period_s, cfg_.max_mem_mb ? (std::to_string(cfg_.max_mem_mb) + " MiB").c_str() : "illimitata",
+            res::max_dict_bytes(), res::module_param("cache_kb").value_or(-1), res::module_param("numa_replicas").value_or(-1));
         load_state();
         scan();
         if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply)
@@ -272,6 +288,10 @@ private:
             auto st = ctl_.stats(ino);
             if (st.leaf_type == HFS_LEAF_PACKED) return true;
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
+            if (cfg_.max_mem_mb) {                       // tetto di memoria: file e piano pesano circa 3 volte la dimensione
+                uint64_t lim = (uint64_t)cfg_.max_mem_mb << 20, need = 3 * (uint64_t)std::max<uint64_t>(t.st.size, 1);
+                if (res::rss_bytes() + need > lim) { log("archiviazione di %s rimandata: tetto di memoria (%u MiB)", t.path.c_str(), cfg_.max_mem_mb); return false; }
+            }
             auto content = read_whole(t.path);
             if (content.empty()) { t.no_pack = true; return false; }
             if (looks_incompressible(content)) {
@@ -471,6 +491,7 @@ static int usage() {
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
+        "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB  --numa off|auto|NODO\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
 }
@@ -509,6 +530,9 @@ int main(int argc, char** argv) try {
         else if (o == "--restore-hits") c.pol.restore_hits = (unsigned)atoi(need().c_str());
         else if (o == "--window") c.pol.window = (unsigned)atoi(need().c_str());
         else if (o == "--min-size") c.pol.min_size = strtoull(need().c_str(), nullptr, 0);
+        else if (o == "--idle-hours") c.idle_hours = atof(need().c_str());
+        else if (o == "--max-mem") c.max_mem_mb = (unsigned)atoi(need().c_str());
+        else if (o == "--numa") c.numa = need();
         else if (o == "--throttle") { std::string v = need(); if (v != "on" && v != "off") throw std::runtime_error("--throttle on|off"); c.throttle = v == "on"; }
         else if (o == "-v") c.verbose = true;
         else return usage();
