@@ -9,3 +9,4 @@
 ./telemetry.o
 ./packed.o
 ./snap.o
+./treelay.o

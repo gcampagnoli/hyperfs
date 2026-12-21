@@ -450,3 +450,36 @@ Con uno snapshot che trattiene i blocchi le `rm` riescono ugualmente.
 pieni toglie spazio utilizzabile, su volumi grandi pesa solo quando i blocchi liberi sono comparabili alle pagine sporche. Un
 fattore misurato (nodi effettivamente copiati per pagina scritta) potrebbe stringerla senza perdere la garanzia solo se la
 garanzia fosse statistica: per ora si preferisce il limite sicuro.
+
+## F26 — Ottimizzazione della disposizione fisica del B-tree
+
+**Il problema.** Il B-tree è COW: ogni modifica porta la foglia in un blocco nuovo (allocazione next-fit), quindi dopo molte
+transazioni l'ordine delle chiavi non segue più l'ordine dei blocchi e ogni scansione (lookup di directory, `readdir`, fsck, montaggio
+rw) è una sequenza di salti: su disco rotante, una ricerca ciascuno. Misurato (64 MiB, 6000 file, 12 giri di modifiche sparse):
+**839 foglie in 811 sequenze contigue (96,5 % di frammentazione), distanza media fra foglie consecutive 1582 blocchi**.
+
+**Meccanismo (kernel, `kmod/treelay.c`).** ioctl `TREE_LAYOUT` (#27, `CAP_SYS_ADMIN`):
+- `HFS_TREE_MEASURE`: percorre tutte le foglie in ordine di chiave e riporta foglie, sequenze contigue (blocco = precedente + 1),
+  somma delle distanze, nodi dell'albero.
+- Riordino a passi limitati (`max_moves` foglie, ripresa da `next`): trova una zona libera contigua, vi porta l'allocatore e copia
+  le foglie in ordine di chiave con la normale copia di nodi (`cow_seek`): finiscono una dopo l'altra, con i nodi interni dei
+  percorsi davanti al primo figlio che li tocca. Tutto in una transazione ordinaria + commit a fine passo: un arresto lascia
+  l'ultimo commit. Nessun cambio di formato. Le foglie già copiate in questa generazione, o già di seguito alla precedente, o che
+  iniziano una sequenza contigua, restano dove sono: **il riordino è idempotente** (secondo passaggio: 0 spostate) e non riscrive
+  ciò che è già a posto. Con snapshot le foglie vecchie restano all'istantanea (si copia, non si sposta).
+- Il kernel non decide quando: soglia, ora e ritmo sono del demone.
+
+**Politica (demone).** `--treelayout off|sim|apply` (predefinito `sim`), `--tree-frag PCT` (30), `--tree-batch N` (5000). A ogni
+periodo misura; sopra soglia e con almeno 64 foglie, su **supporto rotante** riordina a passi (con le pause di cortesia verso le
+applicazioni); su SSD, dove un salto costa poco, riferisce soltanto. `hyperfs-ctl tree-layout [--apply [--batch N]]` fa lo stesso a mano.
+
+**Risultati** (`run-vm-treelay-test.sh`): frammentazione 96,5 % → 8,8 %, distanza media 1582 → 212 blocchi, 783 foglie spostate su
+839 in 0,25 s, contenuto e struttura identici, secondo passaggio 0 spostate, rimontaggio e fsck puliti, anche con uno snapshot
+(80 % → 2 % dopo un riordino) e col demone che lo fa da solo. Il test dei crash con riordino delle scritture include due passi
+`tree-layout` (n45, n85).
+**Trovato per strada (F20).** `snap-delete` committava il superblocco con `used_blocks` ancora comprensivo dei blocchi
+dell'istantanea e non lo riscriveva se non arrivava un'altra scrittura: un volume smontato subito dopo risultava per `fsck`
+"blocchi referenziati diversi da used_blocks" (contatore, non perdita). Ora si marca la transazione sporca e il prossimo commit lo corregge.
+**Limiti.** Si riordinano le foglie, non i nodi interni (≈1/80, restano in cache); la qualità finale dipende dalla zona libera
+disponibile (se è spezzata, più sequenze); il guadagno in tempo reale su HDD fisico non è misurato (la VM non ha ricerche vere): si
+misurano le distanze in blocchi, non i millisecondi.

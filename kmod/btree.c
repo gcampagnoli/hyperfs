@@ -698,6 +698,45 @@ static void collapse_root(struct super_block *sb)
 	}
 }
 
+/*
+ * Foglia che contiene (o segue) la chiave 'from': blocco, ultima chiave e se e' gia' stata copiata in questa generazione.
+ * Lettura (tree_lock in lettura o scrittura). -ENOENT oltre l'ultima.
+ */
+int hfs_leaf_at(struct hfs_cursor *c, const struct hfs_key *from, u64 *blk, struct hfs_key *last, bool *cur)
+{
+	struct hfs_sb_info *sbi = HFS_SB(c->sb);
+	int ret = seek_leaf(c, from), n;
+
+	if (ret)
+		return ret;
+	if (c->idx[0] >= node_nritems(c->bh[0])) {
+		ret = next_leaf(c);
+		if (ret) {
+			hfs_cursor_release(c);
+			return ret;
+		}
+	}
+	n = node_nritems(c->bh[0]);
+	if (!n) {
+		hfs_cursor_release(c);
+		return -ENOENT;
+	}
+	*blk = c->bh[0]->b_blocknr;
+	*last = leaf_item(c->bh[0], n - 1)->key;
+	*cur = le64_to_cpu(NH(c->bh[0])->gen) == sbi->cur_gen;
+	return 0;
+}
+
+/* Copia (COW) il percorso fino alla foglia che contiene 'key', senza modificare nulla (tree_lock in scrittura). */
+int hfs_leaf_touch(struct hfs_cursor *c, const struct hfs_key *key)
+{
+	int ret = cow_seek(c, key, 0);
+
+	if (!ret)
+		hfs_cursor_release(c);
+	return ret;
+}
+
 /* Toglie il nodo vuoto al livello l dal suo genitore, a cascata. */
 static int remove_empty(struct hfs_cursor *c, int l)
 {

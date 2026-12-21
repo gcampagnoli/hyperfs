@@ -1,5 +1,6 @@
 // Client C++23 minimo per l'interfaccia ioctl del modulo (fase F4).
 #pragma once
+#include <functional>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -74,6 +75,21 @@ public:
     // Scarta la parte gia' archiviata a campate (non fa nulla se non ce n'e').
     void pack_abort(uint64_t ino) const { hfs_ioc_pack p{}; p.ino = ino; p.flags = HFS_PACK_ABORT; call(HYPERFS_IOC_PACK, p, "PACK_ABORT"); }
     void unpack(uint64_t ino, uint64_t expect_gen) const { hfs_ioc_unpack u{ino, expect_gen, 0, 0}; call(HYPERFS_IOC_UNPACK, u, "UNPACK"); }
+    // Disposizione fisica del B-tree: misura (tutto l'albero) o un passo di riordino da `io` (vedi hfs_ioc_tree_layout).
+    hfs_ioc_tree_layout tree_layout(hfs_ioc_tree_layout io) const { call(HYPERFS_IOC_TREE_LAYOUT, io, "TREE_LAYOUT"); return io; }
+    hfs_ioc_tree_layout tree_measure() const { hfs_ioc_tree_layout io{}; io.flags = HFS_TREE_MEASURE; return tree_layout(io); }
+    // Riordina tutto l'albero a passi di `batch` foglie; restituisce la somma dei passi (moved/kept/leaves dell'ultimo).
+    uint64_t tree_relayout(uint32_t batch, const std::function<void()>& pause = {}) const {
+        hfs_ioc_tree_layout io{}; uint64_t moved = 0;
+        for (unsigned guard = 0; guard < 1000000; guard++) {
+            if (pause) pause();
+            io.max_moves = batch; io.flags = 0; io = tree_layout(io); moved += io.moved;
+            if (io.done) break;
+            if (!io.moved) break;                       // niente spazio per procedere
+            io.from_obj = io.next_obj; io.from_off = io.next_off; io.from_type = io.next_type;
+        }
+        return moved;
+    }
     // Dizionari e chunk (richiedono CAP_SYS_ADMIN).
     hfs_ioc_dict_add dict_add(const std::vector<uint8_t>& d, const std::string& label, int node = -1) const {
         hfs_ioc_dict_add a{}; if (node >= 0) a.flags = HFS_DICT_F_NODE | ((uint32_t)node << 8); a.data = reinterpret_cast<uintptr_t>(d.data()); a.size = (uint32_t)d.size();

@@ -49,6 +49,9 @@ struct Config {
     Mode dedup = Mode::Sim;                   // dedup dei contenuti incomprimibili (chunk RAW, senza compressione)
     double dedup_min_share = 25.0;            // percentuale minima di byte gia' presenti (o in altri candidati) perche' convenga
     uint64_t dedup_min_bytes = 16384;         // file piu' piccoli non si considerano
+    Mode treelayout = Mode::Sim;              // disposizione fisica delle foglie del B-tree (riordino in ordine di chiave)
+    double tree_frag = 30.0;                  // % di foglie che spezzano una sequenza contigua oltre la quale si riordina
+    unsigned tree_batch = 5000;               // foglie per passo
     Mode seqdedup = Mode::Sim;                // dedup gerarchica: sequenze condivise di riferimenti (metadati)
     uint64_t seq_batch_refs = 0;              // solo per le prove: riferimenti per lotto (0 = dal tetto di memoria)
     uint64_t seq_mem_mb = 256;                // tetto di memoria del planner della dedup gerarchica (a lotti)
@@ -231,7 +234,7 @@ private:
     std::map<uint64_t, std::string> dd_verdict_;      // ultimo verdetto registrato per file (per non ripetere il log)
     size_t last_groups_ = 0;
     std::map<uint64_t, int> mail_group_;       // ino -> gruppo dell'ipergrafo (posta), per il riordino fisico
-    uint64_t relayout_sig_ = 0, seq_sig_ = 0;
+    uint64_t relayout_sig_ = 0, seq_sig_ = 0, tree_logged_ = 0;
     std::chrono::steady_clock::time_point last_scan_{};
     std::set<uint64_t> launch_done_;     // programmi gia' trattati con la stessa firma
     std::map<uint64_t, uint64_t> launch_sig_;
@@ -519,11 +522,35 @@ private:
         if (cfg_.compact != Mode::Off) maybe_compact();
         if (cfg_.relayout != Mode::Off) maybe_relayout();
         if (cfg_.seqdedup != Mode::Off) maybe_seqdedup();
+        if (cfg_.treelayout != Mode::Off) maybe_treelayout();
     }
 
     // Dedup gerarchica: i riferimenti di primo livello dei file archiviati si raccolgono in sequenze condivise (nodi annidati)
     // dove la stessa successione di chunk ricorre, riusando quelle gia' nel volume. Si lavora a lotti entro --seq-mem-mb. Cambia solo
     // i metadati: i dati non si toccano. Se nessun file e' cambiato dall'ultima passata non si fa nulla.
+    // B-tree COW: con il tempo l'ordine delle chiavi non segue piu' quello dei blocchi. Si misura (tutto l'albero, a cache calda)
+    // e, sopra soglia e solo su supporto rotante, si riordina a passi limitati. Su SSD il costo di un salto e' trascurabile:
+    // si misura e si riferisce soltanto.
+    void maybe_treelayout() {
+        try {
+            auto m = ctl_.tree_measure();
+            if (m.leaves < 64) return;
+            double frag = 100.0 * (double)(m.runs - 1) / (double)m.leaves;
+            double avg = (double)m.seek_blocks / (double)(m.leaves - 1);
+            if (frag < cfg_.tree_frag) return;
+            bool hdd = ctl_.info().media != 2 /* SSD */;
+            if (cfg_.treelayout != Mode::Apply || !hdd) {
+                if (tree_logged_ != m.runs) { tree_logged_ = m.runs; log("%s B-tree: %llu foglie, %.1f%% frammentate, distanza media %.0f blocchi%s", cfg_.treelayout == Mode::Apply ? "OSSERVA" : "SIMULA", (unsigned long long)m.leaves, frag, avg, hdd ? "" : " (SSD: non si riordina)"); }
+                return;
+            }
+            th_.checkpoint();
+            uint64_t moved = ctl_.tree_relayout(cfg_.tree_batch, [&] { th_.checkpoint(); });
+            auto a = ctl_.tree_measure();
+            log("RIORDINO B-TREE: %llu foglie spostate; frammentazione %.1f%% -> %.1f%%, distanza media %.0f -> %.0f blocchi", (unsigned long long)moved, frag,
+                a.leaves ? 100.0 * (double)(a.runs - 1) / (double)a.leaves : 0.0, avg, a.leaves > 1 ? (double)a.seek_blocks / (double)(a.leaves - 1) : 0.0);
+        } catch (const std::exception& e) { log("riordino del B-tree non riuscito: %s", e.what()); }
+    }
+
     void maybe_seqdedup() {
         try {
             std::vector<uint64_t> inos;
@@ -703,6 +730,7 @@ static int usage() {
         "     hyperfsd run <punto-di-montaggio> [opzioni]\n"
         "  --archive|--restore|--groups|--launch off|sim|apply   (predefinito: sim; archive/restore=apply usano la foglia PACKED)\n"
         "  --dedup off|sim|apply  --dedup-min-share PERCENTO  --dedup-min-kb KB   (dedup dei contenuti incomprimibili: chunk RAW, solo se convengono)\n"
+        "  --treelayout off|sim|apply  --tree-frag PCT  --tree-batch N   (riordino fisico delle foglie del B-tree, solo HDD; predefinito sim)\n"
         "  --seqdedup off|sim|apply  --seq-min-gain BYTE  --seq-mem-mb MB   (dedup gerarchica: sequenze condivise di riferimenti fra i file archiviati; predefinito sim)\n"
         "  --relayout off|sim|apply  --relayout-min-jump PERCENTO   (riordino fisico: i file letti insieme uno dopo l'altro sul disco; predefinito off)\n"
         "  --compact off|sim|apply  --compact-min-dead PERCENTO  --compact-max-seg N   (compattamento dei segmenti PACKED)\n"
@@ -740,6 +768,9 @@ int main(int argc, char** argv) try {
         else if (o == "--dedup") c.dedup = parse_mode(need());
         else if (o == "--dedup-min-share") c.dedup_min_share = atof(need().c_str());
         else if (o == "--dedup-min-kb") c.dedup_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;
+        else if (o == "--treelayout") c.treelayout = parse_mode(need());
+        else if (o == "--tree-frag") c.tree_frag = atof(need().c_str());
+        else if (o == "--tree-batch") c.tree_batch = (unsigned)std::max(1, atoi(need().c_str()));
         else if (o == "--seqdedup") c.seqdedup = parse_mode(need());
         else if (o == "--seq-batch-refs") c.seq_batch_refs = strtoull(need().c_str(), nullptr, 0);
         else if (o == "--seq-mem-mb") c.seq_mem_mb = strtoull(need().c_str(), nullptr, 0);

@@ -1,3 +1,4 @@
+#include <chrono>
 // hyperfs-ctl: riga di comando sopra hfs::Control.
 #include <cstdio>
 #include <algorithm>
@@ -32,7 +33,7 @@ static int usage() {
         "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
         "  refs <file> [-v] | seq-factor <file> <inizio> <n> [seq]   riferimenti di primo livello / fattorizzazione in sequenza\n"
         "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
-        "  dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
+        "  tree-layout [--apply [--batch N]]   frammentazione delle foglie del B-tree / riordino fisico\n        dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
         "  compact [--min-dead <percento>] [--max-seg <n>] [--dry-run]   compatta i segmenti con molto spazio morto\n"
         "  recompress [--dict <id>] [--max <n>] [--min-gain <percento>] [--force]   ricomprime i chunk con i dizionari (stesso contenuto)\n");
     return 2;
@@ -228,6 +229,22 @@ int main(int argc, char** argv) try {
                 if (groups.size() == 1) throw;
                 printf("partizione %zu (%zu file) saltata: %s\n", g + 1, sub.size(), e.what());
             }
+        }
+    } else if (cmd == "tree-layout") {
+        // tree-layout [--apply [--batch N]]: misura la frammentazione delle foglie del B-tree; con --apply le riordina
+        bool apply = false; uint32_t batch = 20000;
+        for (int a = 3; a < argc; a++) { std::string s = argv[a]; if (s == "--apply") apply = true; else if (s == "--batch" && a + 1 < argc) batch = (uint32_t)atoi(argv[++a]); }
+        auto show = [&](const char* t, const hfs_ioc_tree_layout& m) {
+            printf("%s: %llu foglie in %llu sequenze contigue (%.1f%% frammentazione), distanza media fra foglie consecutive %.1f blocchi, %llu nodi\n", t,
+                   (unsigned long long)m.leaves, (unsigned long long)m.runs, m.leaves ? 100.0 * (double)(m.runs - (m.runs ? 1 : 0)) / (double)m.leaves : 0.0,
+                   m.leaves > 1 ? (double)m.seek_blocks / (double)(m.leaves - 1) : 0.0, (unsigned long long)m.nodes);
+        };
+        auto a0 = c.tree_measure(); show("prima", a0);
+        if (apply) {
+            auto t0 = std::chrono::steady_clock::now();
+            uint64_t moved = c.tree_relayout(batch);
+            printf("foglie spostate: %llu (%.2f s)\n", (unsigned long long)moved, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            show("dopo", c.tree_measure());
         }
     } else if (cmd == "dict-add") {
         auto r = c.dict_add(read_whole_file(path(3)), argc > 4 ? argv[4] : "", argc > 5 ? atoi(argv[5]) : -1);

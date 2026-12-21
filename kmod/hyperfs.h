@@ -150,6 +150,9 @@ struct hfs_cursor {
 };
 
 /* ---- btree.c: lettura (tree_lock in lettura o scrittura) ---- */
+int hfs_leaf_at(struct hfs_cursor *c, const struct hfs_key *from, u64 *blk, struct hfs_key *last, bool *cur);
+int hfs_leaf_touch(struct hfs_cursor *c, const struct hfs_key *key);
+long hfs_tree_ioctl(struct super_block *sb, void __user *arg);
 void hfs_cursor_init(struct hfs_cursor *c, struct super_block *sb);
 void hfs_cursor_release(struct hfs_cursor *c);
 int hfs_cursor_seek_ge(struct hfs_cursor *c, const struct hfs_key *key);

@@ -420,6 +420,7 @@ static int do_snap_delete(struct super_block *sb, void __user *arg)
 	/* i blocchi raggiungibili solo da quello snapshot tornano liberi */
 	bitmap_copy(sbi->used_map, new_used, sbi->total_blocks);
 	sbi->free_blocks = sbi->total_blocks - bitmap_weight(sbi->used_map, sbi->total_blocks);
+	sbi->txn_dirty = true;			/* used_blocks del superblocco appena scritto e' ancora quello con i blocchi dello snapshot: si riscrive al prossimo commit */
 	kvfree(sbi->snap_map);
 	sbi->snap_map = new_snap;
 	new_snap = NULL;

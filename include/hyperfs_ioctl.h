@@ -257,6 +257,24 @@ struct hfs_ioc_seq_read { __u64 id; __u64 buf; __u32 max, nret; __u64 len; __u32
 struct hfs_ioc_snap { __u32 id, flags; __u64 root_blocknr, root_gen, created_ns; __u8 name[40]; };
 struct hfs_ioc_snap_list { __u64 buf; __u32 max, nret, total, pad; };
 
+/*
+ * TREE_LAYOUT: disposizione fisica dei nodi foglia del B-tree. Il B-tree e' COW: ogni modifica porta una foglia in un
+ * blocco nuovo, e con il tempo l'ordine delle chiavi non segue piu' l'ordine dei blocchi (ogni scansione e' una sequenza di
+ * salti). Con HFS_TREE_MEASURE si misura soltanto (tutto l'albero); altrimenti si riportano in ordine di chiave, in una
+ * zona libera contigua, fino a max_moves foglie a partire da from, saltando quelle gia' di seguito alla precedente.
+ * Si ripete con from = next finche' done. prev_blk passa da una chiamata alla successiva (0 la prima volta).
+ */
+#define HFS_TREE_MEASURE	1u
+struct hfs_ioc_tree_layout {
+	__u64 from_obj, from_off; __u8 from_type, pad[7];	/* chiave da cui partire (tutto zero = dall'inizio) */
+	__u32 max_moves, flags;
+	__u64 prev_blk;						/* in/out: blocco dell'ultima foglia vista */
+	__u64 next_obj, next_off; __u8 next_type, done, pad2[6];	/* out: da dove riprendere */
+	__u64 leaves, runs, seek_blocks;			/* out: foglie viste, sequenze contigue, somma delle distanze fra foglie consecutive */
+	__u64 moved, kept, region_start, region_len;		/* out: spostate, lasciate dov'erano, zona di destinazione */
+	__u64 nodes;						/* out: nodi dell'albero */
+};
+
 #define HYPERFS_IOC_INFO		_IOR(HFS_IOC_MAGIC, 1, struct hfs_ioc_info)
 #define HYPERFS_IOC_SET_TELEMETRY	_IOW(HFS_IOC_MAGIC, 2, __u32)
 #define HYPERFS_IOC_EVENTS		_IOWR(HFS_IOC_MAGIC, 3, struct hfs_ioc_events)
@@ -281,6 +299,7 @@ struct hfs_ioc_snap_list { __u64 buf; __u32 max, nret, total, pad; };
 #define HYPERFS_IOC_SNAP_LIST		_IOWR(HFS_IOC_MAGIC, 23, struct hfs_ioc_snap_list)
 #define HYPERFS_IOC_FILE_REFS		_IOWR(HFS_IOC_MAGIC, 24, struct hfs_ioc_file_chunks)
 #define HYPERFS_IOC_SEQ_APPLY		_IOWR(HFS_IOC_MAGIC, 25, struct hfs_ioc_seq_apply)
+#define HYPERFS_IOC_TREE_LAYOUT	_IOWR(HFS_IOC_MAGIC, 27, struct hfs_ioc_tree_layout)
 #define HYPERFS_IOC_SEQ_READ		_IOWR(HFS_IOC_MAGIC, 26, struct hfs_ioc_seq_read)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 
