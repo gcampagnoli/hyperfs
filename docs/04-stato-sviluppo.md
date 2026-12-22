@@ -319,7 +319,9 @@ La roadmap riusa i numeri F28 e F29 con un altro significato rispetto alle fasi 
 | R-F31 regressioni e benchmark | In parte: suite in VM, volume pieno, crash con riordino; mancano modello esterno, prova di 72 ore, misure PLAIN/PACKED |
 | R-F44 ridondanza | In parte, dalla nostra F29 (solo metadati, stesso disco) |
 | R-F31 Regressioni e misure iniziali | **Suite e misure fatte** (sotto); prova di 72 ore avviata, esito da raccogliere |
-| R-F32a, R-F32 – R-F43, R-F45 – R-F52 | Da verificare o fare (la roadmap consiglia il prototipo R-F46 dopo la base di R-F31) |
+| R-F32a classificatore e costo delle conversioni | **Fatto in simulazione** (sotto): modello e prove a tempo simulato; non collegato al demone, nessuna telemetria dal kernel |
+| R-F32 mappa delle regioni | **Progetto e misura** (`docs/08-regioni-R-F32.md`); nessuna modifica al formato |
+| R-F33 – R-F43, R-F45 – R-F52 | Da verificare o fare (la roadmap consiglia il prototipo R-F46 dopo la base di R-F31) |
 
 ### R-F28
 In simulazione il file a cavallo fra due lotti veniva riletto invariato e contato due volte: con tre file uguali da 80 riferimenti e
@@ -404,7 +406,7 @@ tools/vm/run-vm-torture-test.sh durata <cartella>          # 72 ore
 tools/vm/run-vm-baseline-test.sh <cartella> <corpus>
 ```
 
-**Difetti trovati e corretti.**
+**Difetti trovati e corretti (cinque).**
 1. A volume quasi pieno `truncate()` e `open(O_TRUNC)` potevano rispondere `ENOSPC` **dopo** aver già troncato il file
    (`hfs_setattr`): il chiamante crede fallita un'operazione che ha perso il contenuto. Riprodotto a 95, 99 e 100%.
 2. Un crash subito dopo l'eliminazione di uno snapshot lasciava `used_blocks` nel superblocco più alto del vero fino al commit
@@ -415,12 +417,18 @@ tools/vm/run-vm-baseline-test.sh <cartella> <corpus>
 4. Demone: segmentation fault nella dedup gerarchica se un file veniva troncato fra la scansione e il caricamento del lotto
    (lista vuota in `seq_plan`). Regressione della lettura a pagine di R-F29; coperta da `test_seq_emptied`.
 
-**DIFETTO APERTO.** Con snapshot, volume al 97% e demone attivo, una volta il modulo ha abortito (`ABORT (eliminazione
-inode, errore -28)`, volume in sola lettura; su disco resta l'ultimo commit valido). Cancellare un file in quelle condizioni
-copia molti blocchi senza liberarne, in una sola transazione, con un minimo d'ingresso fisso. Comando che l'ha prodotto, non
-deterministico (una prova dedicata con migliaia di file non lo riproduce):
-`SEED=11 FILL=97 DAEMON=1 SECONDS_RUN=240 EVERY=15 tools/vm/run-vm-torture-test.sh durata <cartella>`.
-Serve una cancellazione a passi (elenco degli inode orfani) o una stima del costo prima di iniziare.
+5. Con snapshot e volume pieno la cancellazione di un inode (e di conseguenza `truncate` e il ripristino di un file PACKED) poteva
+   finire i blocchi a metà di una transazione e il modulo abortiva (volume in sola lettura, stato su disco intatto). La causa:
+   con uno snapshot nulla si libera, e i blocchi liberati nella transazione restano «in attesa» fino al commit (nei tre casi
+   riprodotti: 0 liberi e 105–492 in attesa). Ora la cancellazione procede a passi dall'ultimo elemento al primo, con
+   `hfs_make_room()` che fa un commit fra un passo e l'altro; se lo spazio non basta l'inode resta orfano (prefisso valido del
+   file) e viene eliminato al montaggio successivo, senza abort. `truncate` a 0 e ripristino PACKED verificano lo spazio prima
+   di toccare qualcosa e rispondono `ENOSPC` senza modifiche. `fsck` non segnala più come errore il prefisso di un orfano.
+   Riprodotto con `SEED=11|21|22|25 FILL=97 DAEMON=1 SECONDS_RUN=200 EVERY=15 tools/vm/run-vm-torture-test.sh durata <cartella>`
+   (l'ABORT in 3 semi su 6 prima, 0 su 4 dopo). La prova mirata `tools/vm/run-vm-snapdel-test.sh` passa ma **non** riproduce
+   il difetto (file troppo compressibili): resta come prova di non regressione.
+   Limiti: dentro un elemento con più riferimenti la transazione resta unica (budget stimato, massimo 32 riferimenti per volta);
+   un orfano lasciato per mancanza di spazio tiene occupato lo spazio fino al montaggio successivo.
 
 **Un caso non spiegato:** alla prima prova di durata il demone è terminato senza messaggio di chiusura, prima che lo script
 registrasse il codice di uscita; forse è il difetto 4, non è dimostrato.
@@ -443,6 +451,42 @@ Scrittura iniziale PLAIN: 394 MB sul disco in 10,3 s (37 MB/s logici). Archiviaz
 **La lettura PACKED è 3 volte più lenta di PLAIN pur leggendo meno dal disco**: è il punto di partenza di R-F46.
 Limiti: disco virtuale su HDD, una sola macchina, tempi presi nel guest; il casuale PLAIN varia molto (1,9–3,4 MB/s).
 
-**Prova di 72 ore** avviata il 2026-12-21 alle 22:30 UTC sul commit 648d3ec (seme 2026, 80%, demone attivo, smontaggio e fsck
-ogni 200 epoche). Riempimento tenuto basso per non ricadere nel difetto aperto. Registro in `<progetto>/durata-72h/run/vm.log`,
-esito finale in `<progetto>/durata-72h/esito.log`.
+**Prova di 72 ore.** Una prima corsa partita il 2026-12-21 alle 22:30 UTC sul commit 648d3ec è stata sostituita (vedi sotto)
+perché quel modulo non contiene la correzione dell'abort in cancellazione.
+
+### R-F32a: classificatore e costo delle conversioni
+
+Ipotesi verificata: una decisione per inode si può prendere con un costo a decadimento e un rischio di modifica di Poisson,
+senza oscillare, e si può provare con tempo simulato prima di toccare il demone.
+
+- `user/daemon/classifier.hpp` (solo logica, il tempo è sempre un parametro): telemetria per inode (conteggi e byte per tipo di
+  operazione e origine: domanda, lettura anticipata, backup, scrubbing, demone), istogramma delle distanze per flusso (una classe
+  sequenziale più classi logaritmiche), tre componenti a decadimento con emivite 15 minuti / 24 ore / 7 giorni
+  (`P = P_prec * 2^(-dt/emivita) + costo`, orologio all'indietro senza effetto, salti in avanti limitati), costo iniziale assegnato
+  una volta per identità `(inode, generazione)`, `V = spazio + risparmio letture − conversione − p·ripristino − penalità` con
+  `p = 1 − exp(−λH)`, ingresso con margine, uscita sotto soglia, fascia intermedia che conserva lo stato, vincolo P99 a parte,
+  attesa dopo conversioni annullate presto (1, 4, 16, 64 ore, tetto 30 giorni; scende solo se una conversione sopravvive alla
+  finestra di prematurità), esclusioni dell'amministratore, finestre di inattività per VM (45 giorni) e database (14 giorni), stato
+  `open_write` non osservabile = incerto. Stato salvabile e ricaricabile.
+- `tools/test/classifier_test.cpp` (`hyperfd-classifier-test`, esito `CLASSIFIER_OK`): esempio numerico del documento (−70 e +70),
+  decadimento, file comune, database attivo / chiuso per 90 giorni / incerto, VM aperta inattiva / spenta / singola riaccensione /
+  riaccensioni giornaliere, carico alternato lungo e a ciclo corto (le conversioni si fermano), due lettori sequenziali intercalati
+  (restano sequenziali per flusso, casuali se visti come uno solo), lettura anticipata fuori dall'istogramma, scritture
+  concentrate con fsync, append, amplificazione, ripresa dopo riavvio, inode riusato, esclusioni, P99, scala dell'attesa,
+  fallimento locale contro diffuso (regioni).
+- Durante la scrittura delle prove ho corretto tre difetti del mio primo modello: le scritture della finestra aperta non contavano
+  nella valutazione, la scala dell'attesa partiva dal gradino sbagliato, e la penalità era troppo piccola rispetto al costo di
+  una conversione (ora proporzionale a conversione + ripristino) e scendeva troppo presto (ora serve una conversione sopravvissuta).
+- **Non fatto:** nessuna telemetria dal kernel (i contatori di cache miss e decompressioni sono campi della struttura, non ancora
+  alimentati); il demone non usa il classificatore; la tabella dei segnali è implementata come funzione (`read_signal`) ma le azioni
+  sono solo registrate; i costi (GiB·ora, ms per MiB) sono valori di partenza ricavati dalle misure di R-F31, **non calibrati**; il
+  controllo di calibrazione del modello di Poisson su carichi a raffiche non è stato eseguito. Il filtro dei tipi ammessi in `policy.hpp`
+  e quello di `maybe_train()` non sono stati riesaminati.
+
+### R-F32: mappa delle regioni
+
+Progetto in `docs/08-regioni-R-F32.md` (voce di mappa, invarianti, bit `HFS_INCOMPAT_REGION`, volumi vecchi, recupero, fsck, export) e
+misura della perdita di deduplica con `tools/test/region_dedup.cpp` (64 MiB di corpus, 24 posizioni): con regioni a offset fissi
+un inserimento di 1 byte costa 5,5% del file con regioni da 64 KiB e 0,10% con 4 MiB, e cambia metà delle regioni; con confini decisi
+dal contenuto costa come il taglio continuo (0,009%) e cambia 1–2 regioni. Conclusione: la mappa ha offset e lunghezza espliciti.
+Non misurato: latenza P99 della prima modifica e lettura parallela (R-F33, R-F46). Nessuna modifica al formato o al modulo.
