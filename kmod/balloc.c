@@ -260,6 +260,9 @@ void hfs_abort(struct super_block *sb, const char *why, int err)
 	sbi->aborted = true;
 	pr_crit("hyperfs: ABORT (%s, errore %d): il volume passa in sola lettura; lo stato su disco "
 		"resta l'ultimo commit valido\n", why, err);
+	pr_crit("hyperfs: ABORT: liberi %llu, prenotati %lld, in attesa %u, altezza %u, snapshot %u\n",
+		(unsigned long long)sbi->free_blocks, (long long)atomic64_read(&sbi->resv_blocks), (unsigned)sbi->pending_count,
+		READ_ONCE(sbi->tree_height), sbi->snap_count);
 	sb->s_flags |= SB_RDONLY;
 }
 
@@ -451,11 +454,17 @@ int hfs_recover_orphans(struct super_block *sb)
 		ret = hfs_begin_free(sb);
 		if (ret)
 			break;
+		sbi->drop_steps = true;
 		ret = hfs_truncate_extents(sb, sbi->orphans[i], 0, &freed);
 		if (!ret)
 			ret = hfs_drop_aux_items(sb, sbi->orphans[i]);
 		if (!ret)
 			ret = hfs_item_delete(sb, &k);
+		sbi->drop_steps = false;
+		if (ret == -ENOSPC) {		/* spazio finito fra due passi: l'albero e' coerente, l'orfano resta per il prossimo montaggio */
+			pr_warn("hyperfs: inode orfano %llu non eliminato per mancanza di spazio\n", (unsigned long long)sbi->orphans[i]);
+			ret = 0;
+		}
 		if (ret)
 			hfs_abort(sb, "recupero inode orfano", ret);
 		hfs_end(sb);
@@ -520,10 +529,30 @@ static int begin(struct super_block *sb, int mode)
 	if (sbi->aborted || avail < min_free) {
 		bool ab = sbi->aborted;
 
+		if (!ab && mode == BEGIN_WRITEBACK)
+			pr_warn_ratelimited("hyperfs: scrittura senza spazio: liberi %llu, prenotati %lld, in attesa %u, snapshot %u\n",
+					    (unsigned long long)sbi->free_blocks, (long long)atomic64_read(&sbi->resv_blocks),
+					    (unsigned)sbi->pending_count, sbi->snap_count);
 		up_write(&sbi->tree_lock);
 		return ab ? -EROFS : -ENOSPC;
 	}
 	return 0;
+}
+
+/* Chiamata a un punto in cui l'albero e' coerente: se i blocchi disponibili sono pochi e ce ne sono di liberati in attesa,
+ * un commit li rende riutilizzabili (con tree_lock tenuto in scrittura). */
+int hfs_make_room(struct super_block *sb, u64 blocks)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+
+	blocks *= sbi->dup ? 2 : 1;
+	if (begin_avail(sbi, BEGIN_META) < blocks && sbi->pending_count) {
+		int ret = do_commit(sb);
+
+		if (ret)
+			return ret;
+	}
+	return begin_avail(sbi, BEGIN_META) < blocks ? -ENOSPC : 0;
 }
 
 int hfs_begin(struct super_block *sb)

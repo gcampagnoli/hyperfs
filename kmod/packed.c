@@ -1021,12 +1021,52 @@ static bool first_is_packed(struct super_block *sb, u64 ino)
 	return r;
 }
 
+/*
+ * Elimina gli elementi di un file e rilascia i loro riferimenti. A passi (sbi->drop_steps: eliminazione di un inode)
+ * si va dall'ultimo elemento al primo, e per ognuno prima la voce poi i suoi riferimenti: fra un elemento e l'altro
+ * l'albero e' coerente, cosi' se lo spazio sta per finire si fa un commit (i blocchi liberati in attesa tornano
+ * utilizzabili) o ci si ferma con -ENOSPC senza abortire; gli elementi rimasti sono un prefisso valido del file.
+ * Negli altri casi l'ordine resta quello di sempre (tutto in una transazione).
+ */
+static int drop_items(struct super_block *sb, u64 ino, u8 ktype, struct pfile *f)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u32 i, r = f->nr;
+	int ret = 0;
+
+	if (!sbi->drop_steps) {
+		for (i = 0; i < f->ni && !ret; i++) {
+			struct hfs_key k = hfs_mkkey(ino, ktype, f->offs[i]);
+
+			ret = hfs_item_delete(sb, &k);
+		}
+		for (i = 0; i < f->nr && !ret; i++)
+			ret = ref_release(sb, &f->refs[i], HFS_SEQ_MAX_DEPTH);
+		return ret;
+	}
+	for (i = f->ni; i-- > 0 && !ret;) {
+		struct hfs_key k = hfs_mkkey(ino, ktype, f->offs[i]);
+		u32 n = f->nrefs[i];
+
+		/* ogni riferimento puo' toccare chunk, dizionario e segmento: tre percorsi dell'albero */
+		ret = hfs_make_room(sb, (4 * (u64)READ_ONCE(sbi->tree_height) + 4) * min_t(u32, n, 32) + 16);
+		if (ret)
+			break;			/* -ENOSPC pulito: nulla di questo elemento e' stato toccato */
+		ret = hfs_item_delete(sb, &k);
+		r -= n;
+		for (u32 j = 0; j < n && !ret; j++)
+			ret = ref_release(sb, &f->refs[r + j], HFS_SEQ_MAX_DEPTH);
+		if (ret == -ENOSPC)
+			ret = -EIO;		/* a meta' di un elemento: non e' piu' un punto coerente */
+	}
+	return ret;
+}
+
 /* Elimina gli elementi PACKED dell'inode e libera i riferimenti. *had = vero se ce n'erano. tree_lock in scrittura. */
 int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct pfile f;
-	u32 i;
 	int ret;
 
 	*had = false;
@@ -1038,13 +1078,7 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 	if (ret)
 		return ret;
 	*had = true;
-	for (i = 0; i < f.ni && !ret; i++) {
-		struct hfs_key k = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
-
-		ret = hfs_item_delete(sb, &k);
-	}
-	for (i = 0; i < f.nr && !ret; i++)
-		ret = ref_release(sb, &f.refs[i], HFS_SEQ_MAX_DEPTH);
+	ret = drop_items(sb, ino, HFS_FILE_EXTENT_ITEM, &f);
 	if (!ret && sbi->st_packed_files)
 		sbi->st_packed_files--;
 	pfile_free(&f);
@@ -1056,7 +1090,6 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 int hfs_stage_drop(struct super_block *sb, u64 ino)
 {
 	struct pfile f;
-	u32 i;
 	int ret;
 
 	ret = pfile_collect(sb, ino, HFS_STAGE_ITEM, &f);
@@ -1064,13 +1097,7 @@ int hfs_stage_drop(struct super_block *sb, u64 ino)
 		return 0;
 	if (ret)
 		return ret;
-	for (i = 0; i < f.ni && !ret; i++) {
-		struct hfs_key k = hfs_mkkey(ino, HFS_STAGE_ITEM, f.offs[i]);
-
-		ret = hfs_item_delete(sb, &k);
-	}
-	for (i = 0; i < f.nr && !ret; i++)
-		ret = ref_release(sb, &f.refs[i], HFS_SEQ_MAX_DEPTH);
+	ret = drop_items(sb, ino, HFS_STAGE_ITEM, &f);
 	pfile_free(&f);
 	return ret;
 }
@@ -1511,6 +1538,11 @@ int hfs_unpack_inode(struct inode *inode)
 		goto out_end;
 	}
 	ret = pfile_flatten(sb, &f);
+	if (ret)
+		goto out_end;
+	/* lo spazio per la fase 2 (con uno snapshot eliminare i riferimenti non libera nulla): si verifica ora, prima di
+	 * allocare, cosi' un eventuale commit non lascia blocchi allocati e non referenziati */
+	ret = hfs_make_room(sb, nblk + (3 * (u64)READ_ONCE(sbi->tree_height) + 3) * min_t(u64, f.nr + f.ni, 256) + 32);
 	if (ret)
 		goto out_end;
 	/* fase 1: decomprime e scrive i blocchi nuovi (nessuna modifica all'albero) */

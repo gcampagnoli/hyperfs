@@ -556,7 +556,7 @@ struct Fsck {
                         comp += c->second.comp_len;
                     }
                 }
-                if (pos != in.size) err(w + ": i chunk coprono " + std::to_string(pos) + " byte invece di " + std::to_string(in.size));
+                if (pos != in.size && in.nlink != 0) err(w + ": i chunk coprono " + std::to_string(pos) + " byte invece di " + std::to_string(in.size));
                 u64 want_nb = (comp + 511) / 512 * 512;
                 // nbytes di un file PACKED e' informativo: fotografa lo spazio memorizzato al momento dell'archiviazione; la
                 // ricompressione di un chunk condiviso non aggiorna tutti i file che lo usano. Si controlla solo che sia plausibile.

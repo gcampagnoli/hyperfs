@@ -189,6 +189,8 @@ int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed)
 		if (e.lblk + e.nblk <= first)
 			break;
 		if (e.lblk >= first) {
+			if (HFS_SB(sb)->drop_steps && (ret = hfs_make_room(sb, 4 * (u64)READ_ONCE(HFS_SB(sb)->tree_height) + 8)))
+				break;
 			for (i = 0; i < e.nblk; i++)
 				hfs_free_block(sb, e.phys + i);
 			*freed += e.nblk;

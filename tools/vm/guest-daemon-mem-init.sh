@@ -58,7 +58,10 @@ N2=$(grep -c "SIMULA dedup gerarchica" /tmp/r.log)
 echo "INFO simulazioni prima=$N1 dopo=$N2"
 [ "$N1" -ge 1 ] && [ "$N1" -le 4 ] || fail "con memoria insufficiente i tentativi devono diradarsi ($N1 in 7 periodi)"
 grep "SIMULA dedup gerarchica" /tmp/r.log | tail -1 | grep -q PARZIALE && fail "con 512 MiB la passata doveva completarsi"
-[ "$N2" -eq $((N1 + 1)) ] || fail "dopo la passata completa e invariata non si ripete (prima $N1, dopo $N2)"
+# I tentativi parziali fra la lettura di N1 e l'aumento del tetto dipendono dal carico della macchina: si contano solo le passate complete.
+INC=$(grep -c "dedup gerarchica incompleta" /tmp/r.log)
+echo "INFO simulazioni complete=$((N2 - INC)) (totali $N2, incomplete $INC)"
+[ $((N2 - INC)) -eq 1 ] || fail "la passata completa e invariata deve eseguirsi una volta sola (complete $((N2 - INC)), totali $N2, incomplete $INC)"
 echo "PASSO 5: stato dei file a fette (16 MiB): archiviazione, ripristino, file nuovi e cancellati, --state"
 rm -f /mnt/big/grande /mnt/big/c? /mnt/blob/b*
 mkdir /mnt/arch; i=1; while [ $i -le 300 ]; do (echo "messaggio $i"; head -c 20000 /tmp/u) > /mnt/arch/f$i; i=$((i+1)); done; sync

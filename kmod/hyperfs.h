@@ -50,6 +50,7 @@ struct hfs_sb_info {
 	bool rw_ready;				/* mappe costruite, scrittura abilitata */
 	bool txn_dirty;
 	bool aborted;
+	bool drop_steps;			/* cancellazione a passi (inode orfani): commit fra un passo e l'altro; con tree_lock */
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
@@ -240,6 +241,7 @@ static inline u64 hfs_avail_blocks(struct hfs_sb_info *sbi)
 
 	return f > need ? f - need : 0;
 }
+int hfs_make_room(struct super_block *sb, u64 blocks);	/* a un punto coerente: commit se serve; -ENOSPC se non basta (tree_lock tenuto) */
 int hfs_begin_free(struct super_block *sb);		/* come hfs_begin, ma per operazioni che liberano spazio */
 int hfs_begin_meta(struct super_block *sb);		/* aggiorna un inode esistente anche a volume quasi pieno */
 int hfs_begin_wb(struct super_block *sb);		/* per la scrittura di pagine prenotate: puo' usare i blocchi riservati */

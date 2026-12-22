@@ -286,18 +286,25 @@ void hfs_evict_inode(struct inode *inode)
 		u64 freed;
 
 		if (!hfs_begin_free(sb)) {
-			int ret = hfs_stage_drop(sb, inode->i_ino);		/* archiviazione a campate lasciata a meta' */
+			int ret;
 
+			HFS_SB(sb)->drop_steps = true;
+			ret = hfs_stage_drop(sb, inode->i_ino);		/* archiviazione a campate lasciata a meta' */
 			if (!ret)
 				ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
 
 			if (!ret)
+				ret = hfs_make_room(sb, 4 * (u64)READ_ONCE(HFS_SB(sb)->tree_height) + 8);
+			if (!ret)
 				ret = hfs_drop_aux_items(sb, inode->i_ino);
 			if (!ret)
 				ret = hfs_item_delete(sb, &key);
+			HFS_SB(sb)->drop_steps = false;
 			if (!ret)
 				hfs_quota_release(inode);
-			if (ret && ret != -ENOENT)
+			if (ret == -ENOSPC)		/* fra due passi: l'albero e' coerente, l'inode resta orfano (recupero al prossimo montaggio) */
+				pr_warn("hyperfs: inode %lu non eliminato per mancanza di spazio, resta orfano\n", inode->i_ino);
+			else if (ret && ret != -ENOENT)
 				hfs_abort(sb, "eliminazione inode", ret);
 			hfs_end(sb);
 		}
@@ -371,6 +378,14 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 			ret = hfs_begin_free(sb);
 			if (ret)
 				return ret;
+			/* una sola transazione: con uno snapshot nulla si libera e ogni riferimento puo' toccare tre percorsi dell'albero.
+			 * Se lo spazio (dopo un commit) non basta si rifiuta prima di toccare qualcosa. */
+			ret = hfs_make_room(sb, (3 * (u64)READ_ONCE(HFS_SB(sb)->tree_height) + 3) *
+					    min_t(u64, i_size_read(inode) / 16384 + 1, 64) + 16);
+			if (ret) {
+				hfs_end(sb);
+				return ret;
+			}
 			ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);	/* elimina i riferimenti PACKED */
 			if (!ret) {
 				HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
