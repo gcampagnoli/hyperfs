@@ -400,6 +400,7 @@ static int do_swap(struct super_block *sb, void __user *arg)
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct hfs_ioc_swap s;
 	struct inode *a, *b, *first, *second;
+	bool ilocked = false;
 	int ret;
 
 	if (copy_from_user(&s, arg, sizeof(s)))
@@ -428,6 +429,9 @@ static int do_swap(struct super_block *sb, void __user *arg)
 	ret = -EBUSY;
 	if (atomic_read(&HFS_I(a)->opens) || atomic_read(&HFS_I(b)->opens))
 		goto out;
+	/* come in do_pack: fino allo scambio nessuna scrittura via mmap su nessuno dei due */
+	filemap_invalidate_lock_two(a->i_mapping, b->i_mapping);
+	ilocked = true;
 	ret = filemap_write_and_wait(a->i_mapping);
 	if (!ret)
 		ret = filemap_write_and_wait(b->i_mapping);
@@ -454,6 +458,8 @@ static int do_swap(struct super_block *sb, void __user *arg)
 	if (!ret)
 		ret = hfs_commit(sb);		/* l'orchestratore si aspetta che lo scambio sia durevole */
 out:
+	if (ilocked)
+		filemap_invalidate_unlock_two(a->i_mapping, b->i_mapping);
 	inode_unlock(second);
 	inode_unlock(first);
 	iput(a);

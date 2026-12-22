@@ -184,8 +184,12 @@ static int hfs_read_folio(struct file *file, struct folio *folio)
 	}
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_INLINE)
 		return hfs_read_inline(folio);
-	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED)
-		return hfs_packed_read_folio(inode, folio);
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {
+		int ret = hfs_packed_read_folio(inode, folio);
+
+		if (ret != -EAGAIN)
+			return ret;
+	}
 	return hfs_read_block_folio(inode, folio);
 }
 
@@ -360,10 +364,6 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	u32 crc;
 	int ret;
 
-	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* non deve succedere: page_mkwrite ripristina prima */
-		folio_unlock(folio);
-		return -EUCLEAN;
-	}
 	if (pos >= isize && !convert) {		/* troncata nel frattempo */
 		hfs_resv_release(folio);
 		folio_unlock(folio);
@@ -380,6 +380,14 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	ret = folio_test_checked(folio) ? hfs_begin_wb(sb) : hfs_begin(sb);	/* prenotata: puo' usare la riserva */
 	if (ret)
 		goto redirty;
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* non deve succedere (invalidate_lock): sotto tree_lock */
+		pr_crit_ratelimited("hyperfs: pagina sporca su file archiviato, inode %lu blocco %lu\n",
+				    inode->i_ino, (unsigned long)folio->index);
+		hfs_end(sb);
+		hfs_resv_release(folio);
+		folio_unlock(folio);
+		return -EUCLEAN;
+	}
 	if (convert && HFS_I(inode)->leaf_type == HFS_LEAF_INLINE) {
 		struct hfs_key k = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, 0);
 
@@ -401,6 +409,8 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	if (!ret)
 		ret = hfs_update_inode(inode);
 	if (ret) {
+		pr_crit("hyperfs: mappatura blocco: inode %lu, tipo foglia %u, blocco logico %lu, errore %d\n",
+			inode->i_ino, HFS_I(inode)->leaf_type, (unsigned long)folio->index, ret);
 		hfs_abort(sb, "mappatura blocco", ret);
 		hfs_end(sb);
 		goto redirty;
@@ -550,24 +560,42 @@ static ssize_t hfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
+/*
+ * Prima scrittura su una pagina mappata. invalidate_lock condiviso: finche' la pagina non e' segnata sporca nessuna
+ * conversione di foglia (archiviazione PACKED, SWAP_LEAF) puo' partire, e quelle in corso si aspettano. write() non ne
+ * ha bisogno: e' gia' esclusa da inode_lock.
+ */
 static vm_fault_t hfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct address_space *mapping = inode->i_mapping;
+	struct folio *folio = page_folio(vmf->page);
+	vm_fault_t ret = VM_FAULT_SIGBUS;
 
-	struct folio *folio;
-	int ret;
-
+	sb_start_pagefault(inode->i_sb);
+	file_update_time(vmf->vma->vm_file);
+	filemap_invalidate_lock_shared(mapping);
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED && hfs_unpack_inode(inode))
-		return VM_FAULT_SIGBUS;
+		goto out;
 	if (hfs_pack_discard_stage(inode))
-		return VM_FAULT_SIGBUS;
-	folio = page_folio(vmf->page);
+		goto out;
 	folio_lock(folio);
-	ret = folio->mapping == inode->i_mapping ? hfs_resv_folio(folio, false) : 0;	/* se e' stata troncata ci pensa filemap_page_mkwrite */
-	folio_unlock(folio);
-	if (ret)
-		return VM_FAULT_SIGBUS;		/* volume pieno: SIGBUS invece di dati che non si potranno scrivere */
-	return filemap_page_mkwrite(vmf);
+	if (folio->mapping != mapping) {		/* troncata nel frattempo */
+		folio_unlock(folio);
+		ret = VM_FAULT_NOPAGE;
+		goto out;
+	}
+	if (hfs_resv_folio(folio, false)) {
+		folio_unlock(folio);
+		goto out;				/* volume pieno: SIGBUS invece di dati che non si potranno scrivere */
+	}
+	folio_mark_dirty(folio);
+	folio_wait_stable(folio);
+	ret = VM_FAULT_LOCKED;
+out:
+	filemap_invalidate_unlock_shared(mapping);
+	sb_end_pagefault(inode->i_sb);
+	return ret;
 }
 
 static const struct vm_operations_struct hfs_file_vm_ops = {

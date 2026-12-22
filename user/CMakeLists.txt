@@ -33,6 +33,7 @@ target_include_directories(hyperfs-ctltest PRIVATE lib ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(hyperfs-ctltest -static)
 
 add_executable(hfs-torture ../tools/test/torture.cpp)    # stress con modello esterno (R-F31)
+add_executable(hfs-mmaprace ../tools/test/mmaprace.cpp)    # gara mmap / conversioni di foglia
 
 foreach(n mkfs.hyperfs fsck.hyperfs hyperfs-import hyperfs-export hyperfs-dump hyperfs-rollback)
   add_custom_command(TARGET hyperfs-cli POST_BUILD

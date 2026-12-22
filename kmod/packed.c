@@ -1396,6 +1396,10 @@ static int pcache_load(struct inode *inode, struct pcache *pc, u64 pos)
 	if (pc->valid && pos >= pc->start && pos < pc->start + pc->len)
 		return 0;
 	down_read(&sbi->tree_lock);
+	if (HFS_I(inode)->leaf_type != HFS_LEAF_PACKED) {	/* ripristinato dopo il controllo di chi legge */
+		up_read(&sbi->tree_lock);
+		return -EAGAIN;
+	}
 	ret = packed_locate(sb, inode->i_ino, pos, &id, &cstart, &clen);
 	if (!ret && clen <= HFS_MAX_CHUNK && cc_lookup(sbi, id, clen, pc->raw))
 		goto loaded;
@@ -1451,7 +1455,8 @@ int hfs_packed_read_folio(struct inode *inode, struct folio *folio)
 	if (!ret)
 		ret = packed_fill(inode, &pc, folio);
 	pcache_free(&pc);
-	folio_unlock(folio);
+	if (ret != -EAGAIN)		/* EAGAIN: la pagina resta bloccata, la legge il chiamante come PLAIN */
+		folio_unlock(folio);
 	return ret;
 }
 
@@ -1509,6 +1514,12 @@ int hfs_unpack_inode(struct inode *inode)
 	}
 	size = i_size_read(inode);
 	nblk = DIV_ROUND_UP(size, HFS_BLOCK_SIZE);
+	/* i blocchi liberati di recente tornano usabili solo dopo un commit: prima di dire "pieno" lo si fa */
+	if (hfs_avail_blocks(sbi) < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32 && READ_ONCE(sbi->pending_count)) {
+		ret = hfs_commit(sb);
+		if (ret)
+			goto out_unlock;
+	}
 	if (hfs_avail_blocks(sbi) < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32) {
 		ret = -ENOSPC;
 		goto out_unlock;
@@ -1716,7 +1727,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	u8 *raw = NULL, *tmp = NULL;
 	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes = 0, base, foff, flen;
 	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est;
-	bool began = false, locked = false, plocked = false, reply = false, part, direct;
+	bool began = false, locked = false, ilocked = false, plocked = false, reply = false, part, direct;
 	int ret;
 
 	xa_init(&seen);
@@ -1752,9 +1763,6 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	direct = !p.offset && !part;
 	ret = -EBUSY;
 	if (atomic_read(&HFS_I(inode)->opens))
-		goto out;
-	ret = filemap_write_and_wait(inode->i_mapping);
-	if (ret)
 		goto out;
 
 	ret = -ENOMEM;
@@ -1796,7 +1804,16 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	 * Da qui in poi lo stato STAGE e' protetto da pack_lock (contro lo scarto da scrittura/mmap). Si prende solo ora,
 	 * dopo le copie da user space: un page fault sul buffer dell'utente prende mmap_lock, e page_mkwrite fa il contrario
 	 * (mmap_lock, poi pack_lock): lockdep lo segnala come inversione.
+	 *
+	 * invalidate_lock esclusivo: il controllo "nessuno ha il file aperto" non basta, qualcuno puo' aprirlo dopo e
+	 * scrivere via mmap. Da qui page_mkwrite aspetta; le pagine gia' sporche si scrivono ora (e tornano protette in
+	 * scrittura), cosi' il contenuto archiviato e' l'ultimo e nessuna pagina sporca resta su un file PACKED.
 	 */
+	filemap_invalidate_lock(inode->i_mapping);
+	ilocked = true;
+	ret = filemap_write_and_wait(inode->i_mapping);
+	if (ret)
+		goto out;
 	mutex_lock(&HFS_I(inode)->pack_lock);
 	plocked = true;
 
@@ -2084,6 +2101,8 @@ out:
 		hfs_end(sb);
 	if (plocked)
 		mutex_unlock(&HFS_I(inode)->pack_lock);
+	if (ilocked)
+		filemap_invalidate_unlock(inode->i_mapping);
 	if (locked)
 		inode_unlock(inode);
 	iput(inode);

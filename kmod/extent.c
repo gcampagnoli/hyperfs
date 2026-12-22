@@ -66,6 +66,8 @@ static int get_ext_le(struct super_block *sb, u64 ino, u64 off, struct ext *e, b
 	}
 	if (fe->kind != HFS_EXT_PLAIN || le64_to_cpu(fe->nblocks) == 0 ||
 	    le64_to_cpu(fe->nblocks) > HFS_MAX_EXTENT_BLOCKS) {
+		pr_crit("hyperfs: estensione inattesa: inode %llu, tipo %u, blocchi %llu, offset %llu\n", (unsigned long long)ino, fe->kind,
+			(unsigned long long)le64_to_cpu(fe->nblocks), (unsigned long long)le64_to_cpu(key.offset));
 		ret = -EUCLEAN;
 		goto out;
 	}

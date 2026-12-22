@@ -451,8 +451,23 @@ Scrittura iniziale PLAIN: 394 MB sul disco in 10,3 s (37 MB/s logici). Archiviaz
 **La lettura PACKED è 3 volte più lenta di PLAIN pur leggendo meno dal disco**: è il punto di partenza di R-F46.
 Limiti: disco virtuale su HDD, una sola macchina, tempi presi nel guest; il casuale PLAIN varia molto (1,9–3,4 MB/s).
 
-**Prova di 72 ore.** Una prima corsa partita il 2026-12-21 alle 22:30 UTC sul commit 648d3ec è stata sostituita (vedi sotto)
-perché quel modulo non contiene la correzione dell'abort in cancellazione.
+**Prova di 72 ore: difetto trovato e corretto.** La corsa del 2026-12-21 (commit 648d3ec, seed 2026, riempimento 80%, demone)
+è fallita dopo circa 27 minuti con `ABORT (mappatura blocco, errore -117)`; una corsa del 22/12 con diagnostica aggiunta è
+fallita allo stesso modo a 1526 s (writeback di una pagina di un file diventato PACKED).
+
+- **Causa:** `page_mkwrite` non era escluso dalle conversioni di foglia. L'archiviazione controllava che nessuno avesse il
+  file aperto, ma chi lo apriva dopo e scriveva via `mmap` sporcava una pagina di un file che stava diventando PACKED. Stesso
+  buco in `SWAP_LEAF`. Oltre all'ABORT si potevano perdere scritture.
+- **Correzione:** `invalidate_lock` condiviso in `page_mkwrite`, esclusivo in archiviazione e scambio, con lo svuotamento delle
+  pagine sporche dentro il lock; il writeback ricontrolla il tipo sotto `tree_lock`.
+- **Gara in lettura (stesso percorso):** un ripristino fra il controllo del tipo e la ricerca dei chunk dava `I/O error`. Ora si
+  ricontrolla sotto `tree_lock` e si ripiega sulla lettura PLAIN. Riprodotta solo con un ritardo iniettato nel modulo.
+- **ENOSPC spurio:** il ripristino PACKED rifiutava con il volume quasi vuoto perché i blocchi liberati aspettavano il commit.
+  Ora forza il commit prima di rifiutare. La `write_begin` ha un controllo simile sulla riserva minima, non toccato.
+- **Prova:** `tools/vm/run-vm-mmaprace-test.sh` (riproduceva l'ABORT in 3,7 s). Dopo: passa anche con KASAN/lockdep; regressioni
+  e matrice dei crash (6 configurazioni, 0 inconsistenze) passate.
+
+La corsa di 72 ore è ripartita il 2026-12-22 con il modulo corretto, in `<progetto>/durata-72h/run`; **esito da raccogliere**.
 
 ### R-F32a: classificatore e costo delle conversioni
 
