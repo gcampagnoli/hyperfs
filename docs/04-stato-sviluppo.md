@@ -505,3 +505,40 @@ misura della perdita di deduplica con `tools/test/region_dedup.cpp` (64 MiB di c
 un inserimento di 1 byte costa 5,5% del file con regioni da 64 KiB e 0,10% con 4 MiB, e cambia metà delle regioni; con confini decisi
 dal contenuto costa come il taglio continuo (0,009%) e cambia 1–2 regioni. Conclusione: la mappa ha offset e lunghezza espliciti.
 Non misurato: latenza P99 della prima modifica e lettura parallela (R-F33, R-F46). Nessuna modifica al formato o al modulo.
+
+### R-F46: dove va il tempo leggendo un file PACKED, e lettura anticipata
+
+**Fase e partenza.** R-F46, da bc9e91d. Ipotesi: con un solo lettore conviene distribuire la decompressione su più CPU.
+
+**Misura (file PACKED da 128 MiB, 29499 chunk da circa 4,5 KiB, disco rotante, VM, prova di 72 ore in corso sullo stesso disco,
+contatori di tempo temporanei non salvati nel codice).** Su 14,2 s di lettura anticipata: I/O dei dati 5,7–7,0 s, ricerca delle
+voci dei chunk nel B-tree 5,0–6,2 s, risoluzione dell'intervallo (`packed_locate`) 1,4–1,6 s, decompressione 0,44–0,50 s (circa
+3%), copia 0,03 s. **Su questa macchina l'ipotesi non è confermata:** decomprimere in parallelo darebbe quasi nulla, il tempo è
+I/O sincrono di un chunk per volta. Su NVMe e con il decoder alimentato da RAM non ho misurato.
+
+**Intervento.** `packed_prefetch_window()` in `kmod/packed.c` e `hfs_leaf_readahead()` in `kmod/btree.c`: per le finestre di
+almeno 64 KiB raccoglie gli identificatori dei chunk (al massimo 1024), li ordina, richiede in anticipo le foglie del B-tree e poi
+i blocchi dati. Sono solo `sb_breadahead`: gli errori si ignorano, il percorso sincrono resta quello che verifica tutto. Nessun
+cambiamento di formato. Si spegne con `/sys/module/hyperfs/parameters/packed_prefetch` (acceso di default).
+
+**Prima e dopo** (mediane di 4 giri alternati nella stessa VM, cache svuotate, contenuti confrontati, fsck pulito):
+
+| Lettura | Spenta | Accesa |
+|---|---|---|
+| File grande, 128 MiB | 15,8 s | 12,7 s |
+| 3376 file piccoli | 13,9 s | 12,7 s |
+| Casuale 4 KiB (4 MiB) | 2,0 s | 2,8 s |
+
+I singoli giri oscillano molto (casuale: 1,0–4,2 s): considero dimostrato solo il guadagno sul file grande. Senza la soglia di
+64 KiB i file piccoli peggioravano (8,4 → 11,3 s).
+
+**Verifiche.** Kernel normale: posix, stress, seq, packed, ctl, corrupt, fullvol, scrub, dup, snap, daemon-pack, daemon, daemon-seq
+e mmaprace superate. Kernel di debug (KASAN, lockdep): packed, snap, seq, daemon-pack, mmaprace superate. Matrice dei crash: 6
+configurazioni, 0 stati incoerenti. `posix` al primo giro ha superato il limite di 900 s dello script (log perso); rilanciata con
+limite 1800 s è passata in 931 s. Non ho misurato quanto durava senza la prova di 72 ore.
+
+**Limiti.** Il criterio di accettazione di R-F46 (due decodifiche sovrapposte per un solo lettore) non è soddisfatto né tentato.
+Le referenze a sequenze non vengono anticipate. `packed_locate` resta una scansione lineare. Misure da ripetere a macchina ferma.
+
+**Prossimo passo consigliato.** Ripetere la misura dopo la prova di 72 ore; poi ridurre il costo di ricerca nel B-tree e di
+`packed_locate`.

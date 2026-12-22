@@ -8,6 +8,7 @@
  * di cio' che riceve: ogni chunk, anche quello che esiste gia', viene confrontato byte per byte con il file.
  * Tutte le modifiche di una archiviazione/ripristino avvengono in UNA transazione.
  */
+#include <linux/sort.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/bio.h>
@@ -1460,6 +1461,118 @@ int hfs_packed_read_folio(struct inode *inode, struct folio *folio)
 	return ret;
 }
 
+/* ---- lettura anticipata di un'intera finestra (R-F46) ---- */
+static bool packed_prefetch = true;
+module_param(packed_prefetch, bool, 0644);
+MODULE_PARM_DESC(packed_prefetch, "lettura PACKED: anticipa in blocco le voci d'indice e i dati dei chunk della finestra");
+
+#define HFS_PF_MAX	1024u		/* chunk per finestra */
+#define HFS_PF_MIN_BYTES	(64u << 10)	/* sotto, la coda letta oltre il chunk basta: l'anticipo costa e non rende */
+
+static int pf_cmp(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * Raccoglie gli id dei chunk che coprono [start, end). Le sequenze (riferimenti di secondo livello) si saltano: le
+ * legge il percorso normale. tree_lock in lettura.
+ */
+static u32 pf_collect(struct super_block *sb, u64 ino, u64 start, u64 end, u64 *ids)
+{
+	struct hfs_cursor c;
+	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, start);
+	u32 nids = 0, len, n, i;
+	const void *data;
+	int ret;
+
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_le(&c, &want);
+	while (!ret && nids < HFS_PF_MAX) {
+		const struct hfs_packed_extent *pe;
+		u64 acc;
+
+		if (hfs_cursor_item(&c, &key, &data, &len))
+			break;
+		if (le64_to_cpu(key.objectid) != ino || key.type != HFS_FILE_EXTENT_ITEM)
+			break;
+		pe = data;
+		n = len >= sizeof(*pe) ? le32_to_cpu(pe->nrefs) : 0;
+		if (!n || pe->kind != HFS_EXT_PACKED || len != sizeof(*pe) + (u64)n * sizeof(struct hfs_packed_ref))
+			break;
+		acc = le64_to_cpu(key.offset);
+		for (i = 0; i < n && acc < end && nids < HFS_PF_MAX; i++) {
+			const struct hfs_packed_ref *r = (const void *)((const u8 *)data + sizeof(*pe) + i * sizeof(*r));
+			u32 l = ref_len(r);
+
+			if (acc + l > start && !ref_seq(r))
+				ids[nids++] = le64_to_cpu(r->id);
+			acc += l;
+		}
+		if (acc >= end)
+			break;
+		ret = hfs_cursor_next(&c);
+	}
+	hfs_cursor_release(&c);
+	return nids;
+}
+
+/*
+ * Senza, ogni chunk costa due letture sincrone in fila (foglia dell'indice, poi dati). Qui si mandano tutte insieme:
+ * prima le foglie dell'indice (in ordine di chiave), poi i blocchi dei dati. E' solo un anticipo nella cache dei
+ * buffer: nessun dato viene usato da qui, i controlli restano nel percorso normale.
+ */
+static void packed_prefetch_window(struct inode *inode, u64 start, u64 end)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_chunk_item ci;
+	struct blk_plug plug;
+	u32 n, i;
+	u64 *ids;
+
+	ids = kvmalloc_array(HFS_PF_MAX, sizeof(*ids), GFP_NOFS | __GFP_NOWARN);
+	if (!ids)
+		return;
+	down_read(&sbi->tree_lock);
+	if (HFS_I(inode)->leaf_type != HFS_LEAF_PACKED)
+		goto out;
+	n = pf_collect(sb, inode->i_ino, start, end, ids);
+	sort(ids, n, sizeof(*ids), pf_cmp, NULL);
+	blk_start_plug(&plug);
+	for (i = 0; i < n; i++) {
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_CHUNK_ITEM, ids[i]);
+
+		hfs_leaf_readahead(sb, &k);
+	}
+	blk_finish_plug(&plug);
+	blk_start_plug(&plug);
+	for (i = 0; i < n; i++) {
+		u64 seg, first, nb, b;
+		u32 off, comp;
+
+		if (chunk_get(sb, ids[i], &ci))
+			continue;
+		seg = le64_to_cpu(ci.seg_start);
+		off = le32_to_cpu(ci.seg_off);
+		comp = le32_to_cpu(ci.comp_len);
+		if (!comp || comp > HFS_MAX_CHUNK || off >= HFS_SEG_MAX_BLOCKS * HFS_BLOCK_SIZE)
+			continue;
+		first = seg + (off >> HFS_BLOCK_SHIFT);
+		nb = ((off & (HFS_BLOCK_SIZE - 1)) + comp + HFS_BLOCK_SIZE - 1) >> HFS_BLOCK_SHIFT;
+		if (first < HFS_FIRST_DATA_BLOCK || first + nb > sbi->total_blocks)
+			continue;
+		for (b = 0; b < nb; b++)
+			sb_breadahead(sb, first + b);
+	}
+	blk_finish_plug(&plug);
+out:
+	up_read(&sbi->tree_lock);
+	kvfree(ids);
+}
+
 void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac)
 {
 	struct folio *folio;
@@ -1469,6 +1582,8 @@ void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac)
 		pcache_free(&pc);
 		return;
 	}
+	if (READ_ONCE(packed_prefetch) && readahead_length(rac) >= HFS_PF_MIN_BYTES)
+		packed_prefetch_window(inode, readahead_pos(rac), readahead_pos(rac) + readahead_length(rac));
 	while ((folio = readahead_folio(rac))) {
 		packed_fill(inode, &pc, folio);
 		folio_unlock(folio);

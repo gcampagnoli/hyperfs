@@ -284,6 +284,7 @@ void hfs_snap_mount_add(struct hfs_sb_info *sbi);
 void hfs_snap_mount_del(struct hfs_sb_info *sbi);
 int hfs_commit_locked(struct super_block *sb);			/* commit con tree_lock gia' preso in scrittura */
 int hfs_trim_fs(struct super_block *sb, void __user *arg);	/* FITRIM */
+void hfs_leaf_readahead(struct super_block *sb, const struct hfs_key *key);
 void hfs_breadahead_range(struct super_block *sb, u64 start, u32 n);	/* legge in anticipo n blocchi contigui (una sola richiesta) */
 void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac);
 int hfs_unpack_inode(struct inode *inode);		/* PACKED -> PLAIN; nessun lock tenuto dal chiamante tranne inode_lock */

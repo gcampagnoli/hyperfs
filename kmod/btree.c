@@ -248,6 +248,40 @@ static int seek_leaf(struct hfs_cursor *c, const struct hfs_key *key)
 	return 0;
 }
 
+/*
+ * Lancia la lettura della foglia che conterrebbe 'key', senza aspettarla: i nodi interni (pochi, quasi sempre in cache)
+ * si leggono normalmente. Solo un anticipo: gli errori si ignorano, li segnalera' la lettura vera. tree_lock tenuto.
+ */
+void hfs_leaf_readahead(struct super_block *sb, const struct hfs_key *key)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 blocknr = sbi->root_blocknr;
+	int level = -1;
+
+	for (;;) {
+		struct buffer_head *bh = hfs_read_node(sb, blocknr, level);
+		u64 child;
+
+		if (IS_ERR(bh))
+			return;
+		level = node_level(bh);
+		if (!level) {
+			brelse(bh);
+			return;
+		}
+		child = le64_to_cpu(node_ptr(bh, node_find_child(bh, key))->blocknr);
+		brelse(bh);
+		if (level == 1) {
+			child = HFS_BREF_BLK(child);
+			if (child >= HFS_FIRST_DATA_BLOCK && child < sbi->total_blocks)
+				sb_breadahead(sb, child);
+			return;
+		}
+		blocknr = child;
+		level--;
+	}
+}
+
 int hfs_cursor_seek_ge(struct hfs_cursor *c, const struct hfs_key *key)
 {
 	int ret = seek_leaf(c, key);
