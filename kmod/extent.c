@@ -154,6 +154,89 @@ out:
 	return ret;
 }
 
+/*
+ * Come hfs_map_block per 'n' blocchi logici consecutivi su blocchi fisici consecutivi (writeback a lotti): un solo
+ * aggiornamento per estensione invece di uno per blocco. 'crc' ha n elementi.
+ */
+int hfs_map_blocks(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 n, u32 *crc)
+{
+	u64 ino = inode->i_ino;
+	struct ext e;
+	bool inl;
+	int ret = 0;
+
+	e.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!e.cs)
+		return -ENOMEM;
+	while (n) {
+		u32 k = min_t(u32, n, HFS_MAX_EXTENT_BLOCKS), j;
+
+		/* l'ultima estensione che inizia entro [lblk, lblk+k): se inizia dopo lblk, ci si ferma prima di lei */
+		for (;;) {
+			ret = get_ext_le(sb, ino, (lblk + k - 1) << HFS_BLOCK_SHIFT, &e, &inl);
+			if (ret && ret != -ENOENT)
+				goto out;
+			if (ret || inl || e.lblk <= lblk)
+				break;
+			k = e.lblk - lblk;
+		}
+		if (!ret && inl) {
+			ret = -EUCLEAN;
+			goto out;
+		}
+		if (!ret && lblk < e.lblk + e.nblk) {
+			/* sovrascrittura: sinistra, parte nuova, destra */
+			u64 i = lblk - e.lblk, old = e.phys + i, r;
+			struct ext l = e, m, rt;
+
+			k = min_t(u64, k, e.nblk - i);
+			r = e.nblk - i - k;
+			ret = del_ext(sb, ino, e.lblk);
+			if (ret)
+				goto out;
+			m = (struct ext){ .lblk = lblk, .nblk = k, .phys = phys, .cs = crc };
+			if (i) {
+				l.nblk = i;
+				ret = put_ext(sb, ino, &l);
+				if (ret)
+					goto out;
+			}
+			ret = put_ext(sb, ino, &m);
+			if (ret)
+				goto out;
+			if (r) {
+				rt = (struct ext){ .lblk = lblk + k, .nblk = r, .phys = old + k, .cs = e.cs + i + k };
+				ret = put_ext(sb, ino, &rt);
+				if (ret)
+					goto out;
+			}
+			for (j = 0; j < k; j++)
+				hfs_free_block(sb, old + j);
+		} else {
+			if (!ret && e.lblk + e.nblk == lblk && e.phys + e.nblk == phys && e.nblk < HFS_MAX_EXTENT_BLOCKS) {
+				k = min_t(u32, k, HFS_MAX_EXTENT_BLOCKS - e.nblk);
+				memcpy(e.cs + e.nblk, crc, k * sizeof(u32));
+				e.nblk += k;
+				ret = put_ext(sb, ino, &e);
+			} else {
+				struct ext m = { .lblk = lblk, .nblk = k, .phys = phys, .cs = crc };
+
+				ret = put_ext(sb, ino, &m);
+			}
+			if (ret)
+				goto out;
+			inode->i_blocks += (u64)k * (HFS_BLOCK_SIZE >> 9);
+		}
+		lblk += k;
+		phys += k;
+		crc += k;
+		n -= k;
+	}
+out:
+	kfree(e.cs);
+	return ret;
+}
+
 /* Elimina i blocchi con indice >= first. Restituisce quanti blocchi ha liberato. */
 int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed)
 {
@@ -242,6 +325,35 @@ int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *
 		}
 	}
 	kfree(buf);
+	return ret;
+}
+
+/*
+ * Tratto contiguo a partire da lblk: fino a 'max' blocchi fisici consecutivi con i loro checksum, un solo lookup.
+ * -ENOENT = lblk e' un buco. tree_lock in lettura.
+ */
+int hfs_lookup_run(struct super_block *sb, u64 ino, u64 lblk, u32 max, u64 *phys, u32 *crc, u32 *n)
+{
+	struct ext e;
+	bool inl;
+	int ret;
+
+	e.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!e.cs)
+		return -ENOMEM;
+	ret = get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl);
+	if (!ret && (inl || lblk >= e.lblk + e.nblk))
+		ret = -ENOENT;
+	if (!ret) {
+		if (e.phys < HFS_FIRST_DATA_BLOCK || e.phys + e.nblk > HFS_SB(sb)->total_blocks) {
+			ret = -EUCLEAN;
+		} else {
+			*n = min_t(u64, max, e.lblk + e.nblk - lblk);
+			*phys = e.phys + (lblk - e.lblk);
+			memcpy(crc, e.cs + (lblk - e.lblk), *n * sizeof(u32));
+		}
+	}
+	kfree(e.cs);
 	return ret;
 }
 

@@ -268,12 +268,77 @@ struct hfs_packed_ref {
 #define HFS_SEQ_FLAG		0x80000000u
 #define HFS_SEQ_MAX_DEPTH	4u
 #define HFS_SEQ_MAX_REFS	89u	/* 24 + 89 x 12 <= HFS_MAX_ITEM_DATA */
+/*
+ * Nodo con codec (enc != 0): i figli (solo chunk, 1..HFS_SEQ_MAX_REFS, depth 1) sono il contenuto DECODIFICATO; `len` e'
+ * la lunghezza codificata, cioe' i byte che il nodo occupa nel file, ed e' calcolabile dai figli. Base64: righe di `width`
+ * caratteri (l'ultima anche piu' corta, con '='), ciascuna chiusa da LF (eol 1) o CRLF (eol 2). Richiede HFS_INCOMPAT_CODEC.
+ */
+#define HFS_ENC_NONE		0u
+#define HFS_ENC_BASE64		1u
+#define HFS_ENC_MAX_DECODED	(88u * 1024)	/* per nodo: con chunk di almeno 1 KiB i figli stanno in HFS_SEQ_MAX_REFS */
+#define HFS_ENC_MAX		(128u * 1024)	/* lunghezza codificata massima di un nodo */
+#define HFS_B64_MIN_WIDTH	60u
+#define HFS_B64_MAX_WIDTH	4096u
+
+static inline int hfs_b64_valid(unsigned int width, unsigned int eol)
+{
+	return width >= HFS_B64_MIN_WIDTH && width <= HFS_B64_MAX_WIDTH && !(width % 4) && (eol == 1 || eol == 2);
+}
+
+/* Lunghezza codificata di n byte (n <= HFS_ENC_MAX_DECODED). */
+static inline unsigned int hfs_b64_len(unsigned int n, unsigned int width, unsigned int eol)
+{
+	unsigned int e = (n + 2) / 3 * 4;
+
+	return e + (e + width - 1) / width * eol;
+}
+
+/* Codifica in out (almeno hfs_b64_len byte); ritorna la lunghezza. */
+static inline unsigned int hfs_b64_encode(const unsigned char *d, unsigned int n, unsigned int width, unsigned int eol,
+					  unsigned char *out)
+{
+	static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	unsigned int i, k, o = 0, col = 0;
+
+	for (i = 0; i < n; i += 3) {
+		unsigned int v = (unsigned int)d[i] << 16;
+		char q[4];
+
+		if (i + 1 < n)
+			v |= (unsigned int)d[i + 1] << 8;
+		if (i + 2 < n)
+			v |= d[i + 2];
+		q[0] = abc[v >> 18];
+		q[1] = abc[(v >> 12) & 63];
+		q[2] = i + 1 < n ? abc[(v >> 6) & 63] : '=';
+		q[3] = i + 2 < n ? abc[v & 63] : '=';
+		for (k = 0; k < 4; k++)
+			out[o++] = q[k];
+		col += 4;		/* width e' multiplo di 4 */
+		if (col == width) {
+			if (eol == 2)
+				out[o++] = '\r';
+			out[o++] = '\n';
+			col = 0;
+		}
+	}
+	if (col) {
+		if (eol == 2)
+			out[o++] = '\r';
+		out[o++] = '\n';
+	}
+	return o;
+}
 struct hfs_seq_item {
 	hfs_le32 refs;
 	hfs_le32 nrefs;
 	hfs_le64 len;		/* byte decompressi coperti (< 2 GiB) */
 	hfs_u8   depth;
-	hfs_u8   pad[7];
+	hfs_u8   enc;		/* HFS_ENC_* */
+	hfs_u8   eol;
+	hfs_u8   pad0;
+	hfs_le16 width;
+	hfs_u8   pad[2];
 	/* nrefs x hfs_packed_ref */
 } __attribute__((packed));			/* 24 byte */
 
@@ -294,7 +359,9 @@ struct hfs_device_profile {
 	hfs_le32 discard_granularity;
 	hfs_le32 rand_read_ns;
 	hfs_le32 seq_read_ns;
-	hfs_le32 reserved[9];
+	hfs_le32 min_io_size;		/* byte; 0 = non noto */
+	hfs_le32 io_window;		/* finestre apprese: byte 0 lettura, byte 1 scrittura, (log2 blocchi)+1; 0 = mai */
+	hfs_le32 reserved[7];
 } __attribute__((packed));
 
 struct hfs_super_block {
@@ -331,7 +398,8 @@ struct hfs_super_block {
 #define HFS_INCOMPAT_SEQ	(1u << 2)	/* il volume ha (o ha avuto) nodi di sequenza condivisi nei riferimenti PACKED */
 #define HFS_INCOMPAT_QUOTA	(1u << 3)	/* il volume ha (o ha avuto) limiti di quota */
 #define HFS_INCOMPAT_DUPMETA	(1u << 4)	/* ogni nodo del B-tree (e la tabella snapshot) ha una copia: puntatori "bref" */
-#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA | HFS_INCOMPAT_DUPMETA)
+#define HFS_INCOMPAT_CODEC	(1u << 5)	/* il volume ha (o ha avuto) nodi di sequenza con codec */
+#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_CODEC | HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA | HFS_INCOMPAT_DUPMETA)
 
 /* bref: blocco del nodo (bit 0-31) e della sua copia (bit 32-63, 0 = nessuna). Senza DUPMETA e' il blocco e basta. */
 #define HFS_BREF(blk, mirror)	((uint64_t)(blk) | ((uint64_t)(mirror) << 32))

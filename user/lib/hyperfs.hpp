@@ -57,6 +57,8 @@ public:
     Image& operator=(const Image&) = delete;
 
     u64 size_blocks() const { return size_blocks_; }
+    // dimensioni di I/O dichiarate dal dispositivo; tutto a zero per un file immagine
+    hfs_device_profile device_profile() const;
     void read_block(u64 blocknr, void* buf) const;
     void write_block(u64 blocknr, const void* buf);
     void read_bytes(u64 off, void* buf, size_t len) const;
@@ -123,6 +125,7 @@ struct VolumeOptions {
     u64 slack_blocks = 4096;    // blocchi liberi lasciati in coda (16 MiB)
     bool dup_meta = false;      // due copie di ogni nodo (bit DUPMETA)
     u64 gen = 1;
+    u64 io_min = 0, io_opt = 0; // byte; 0 = si rileva dal dispositivo (su immagine: non noto)
 };
 
 // Costruisce un volume da zero (B+tree impacchettato in un colpo solo).

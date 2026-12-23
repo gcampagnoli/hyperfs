@@ -153,10 +153,18 @@ struct hfs_pack_chunk {
 	__u32 raw_len;
 	__u32 comp_len;
 	__u8  codec;		/* enum hfs_codec (stesso valore del formato su disco) */
-	__u8  pad0;
+	__u8  enc;		/* HFS_ENC_*: il chunk e' contenuto decodificato di un gruppo; 0 = byte del file */
 	__u16 dict_id;		/* 0 = nessun dizionario; richiede codec ZSTD e un dizionario esistente (ENOENT altrimenti) */
-	__u8  pad[4];
+	__u8  enc_first;	/* 1 sul primo chunk di ogni gruppo */
+	__u8  enc_eol;
+	__u16 enc_width;	/* uguali in tutti i chunk del gruppo */
 };
+/*
+ * Un gruppo (chunk consecutivi con enc != 0 a partire da enc_first) e' un tratto codificato del file: i raw_len sono del
+ * contenuto decodificato (in tutto al piu' HFS_ENC_MAX_DECODED, al piu' HFS_SEQ_MAX_REFS chunk). Il kernel li decodifica,
+ * ricodifica e confronta con il file; poi crea un nodo di sequenza con codec. La somma delle lunghezze della campata
+ * conta per ogni gruppo la lunghezza CODIFICATA.
+ */
 
 struct hfs_ioc_pack {
 	__u64 ino;
@@ -247,6 +255,7 @@ struct hfs_ioc_file_chunks { __u64 ino; __u64 skip; __u64 buf; __u32 max; __u32 
 struct hfs_ref_info { __u64 id; __u32 len; __u8 kind; __u8 depth; __u16 pad; __u32 refs; __u32 pad2; };
 #define HFS_REF_CHUNK	0
 #define HFS_REF_SEQ	1
+#define HFS_REF_ENC	2	/* nodo con codec: opaco per la deduplicazione */
 struct hfs_seq_op { __u32 start, count, seq_id, out_id; };
 struct hfs_ioc_seq_apply { __u64 ino; __u64 expect_gen; __u64 ops; __u32 nops; __u32 done; __u64 nrefs_after; };
 #define HFS_SEQ_OPS_MAX	4096u

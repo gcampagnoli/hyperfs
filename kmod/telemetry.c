@@ -167,12 +167,17 @@ static int do_info(struct super_block *sb, void __user *arg)
 	i.rd_chunks = sbi->st_rd_chunks;
 	i.rd_seeks = sbi->st_rd_seeks;
 	i.rd_seek_blocks = sbi->st_rd_seek_blocks;
-	mutex_lock(&sbi->cclock);
-	i.cc_bytes = sbi->cc_bytes;
-	i.cc_hits = sbi->cc_hits;
-	i.cc_miss = sbi->cc_miss;
-	i.cc_evict = sbi->cc_evict;
-	mutex_unlock(&sbi->cclock);
+	i.cc_bytes = i.cc_hits = i.cc_miss = i.cc_evict = 0;
+	for (unsigned int s = 0; s < HFS_CC_SHARDS; s++) {
+		struct hfs_ccshard *cc = &sbi->cc[s];
+
+		mutex_lock(&cc->lock);
+		i.cc_bytes += cc->bytes;
+		i.cc_hits += cc->hits;
+		i.cc_miss += cc->miss;
+		i.cc_evict += cc->evict;
+		mutex_unlock(&cc->lock);
+	}
 	up_read(&sbi->tree_lock);
 	i.block_size = HFS_BLOCK_SIZE;
 	i.telemetry = READ_ONCE(sbi->tele_on);

@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
+#include "base64.hpp"
 #include "fastcdc.hpp"
 #include "hyperfs_ctl.hpp"
 extern "C" {
@@ -109,33 +110,73 @@ inline double dict_gain_pct(const std::vector<uint8_t>& dict, const std::vector<
     return plain ? 100.0 * (1.0 - (double)with / (double)plain) : 0.0;
 }
 
-inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, double min_gain = 0.05, const DictSet* ds = nullptr, bool raw_only = false) {
+// Tratto base64 del contenuto tagliato in gruppi di righe intere (contenuto decodificato <= HFS_ENC_MAX_DECODED per gruppo).
+struct EncGroup { uint64_t off, len; std::vector<uint8_t> dec; uint16_t width; uint8_t eol; };
+
+inline std::vector<EncGroup> base64_groups(std::span<const uint8_t> content) {
+    struct Ctx { std::span<const uint8_t> in; std::vector<EncGroup> out; } x{content, {}};
+    fmt::b64::split(content.data(), content.size(), [](void* v, const hfs_fmt_part* p) {
+        auto& x = *static_cast<Ctx*>(v);
+        uint32_t width = p->recipe[0], eol = p->recipe[1];
+        if (!hfs_b64_valid(width, eol)) return;
+        size_t line = width / 4 * 3, step = HFS_ENC_MAX_DECODED / line * line;    // gruppi di righe piene
+        uint64_t at = p->off;
+        for (size_t d = 0; d < p->data_len; d += step) {
+            size_t n = std::min(step, p->data_len - d);
+            uint32_t elen = hfs_b64_len(n, width, eol);
+            std::vector<uint8_t> enc(elen);
+            hfs_b64_encode(p->data + d, n, width, eol, enc.data());
+            // solo cio' che si ricostruisce identico (es. bit di riempimento non nulli restano byte del file)
+            if (elen <= HFS_ENC_MAX && at + elen <= x.in.size() && !std::memcmp(enc.data(), x.in.data() + at, elen))
+                x.out.push_back({at, elen, {p->data + d, p->data + d + n}, (uint16_t)width, (uint8_t)eol});
+            at += elen;
+        }
+    }, &x);
+    return std::move(x.out);
+}
+
+inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, double min_gain = 0.05, const DictSet* ds = nullptr,
+                               bool raw_only = false, bool base64 = false) {
     PackPlan p;
     p.file_bytes = content.size();
     std::unordered_set<uint64_t> seen;
-    for (auto c : cdc::split(content)) {
-        auto piece = content.subspan(c.off, c.len);
+    auto add = [&](std::span<const uint8_t> piece, const EncGroup* g, bool first) {
         hfs_pack_chunk pc{};
         blake3_hasher h; blake3_hasher_init(&h);
         blake3_hasher_update(&h, piece.data(), piece.size());
         blake3_hasher_finalize(&h, pc.hash, 32);
-        pc.raw_len = (uint32_t)c.len;
+        pc.raw_len = (uint32_t)piece.size();
+        if (g) { pc.enc = HFS_ENC_BASE64; pc.enc_first = first; pc.enc_eol = g->eol; pc.enc_width = g->width; }
         uint64_t id; std::memcpy(&id, pc.hash, 8);
         if (seen.insert(id).second) {
             uint16_t used = 0;
             auto z = raw_only ? std::vector<uint8_t>() : zstd_best(piece, level, ds, &used);     // incomprimibile: si salta il tentativo
             size_t n = z.size();
-            if (n && n <= (size_t)(c.len * (1.0 - min_gain))) {
+            if (n && n <= (size_t)(piece.size() * (1.0 - min_gain))) {
                 pc.codec = HFS_CODEC_ZSTD; pc.comp_len = (uint32_t)n; pc.dict_id = used;
                 p.data.insert(p.data.end(), z.begin(), z.end());
             } else {
-                pc.codec = HFS_CODEC_RAW; pc.comp_len = (uint32_t)c.len;
+                pc.codec = HFS_CODEC_RAW; pc.comp_len = (uint32_t)piece.size();
                 p.data.insert(p.data.end(), piece.begin(), piece.end());
             }
             p.data_bytes += pc.comp_len;
         }
         p.chunks.push_back(pc);
-    }
+    };
+    auto plain = [&](uint64_t from, uint64_t to) {
+        auto part = content.subspan(from, to - from);
+        for (auto c : cdc::split(part)) add(part.subspan(c.off, c.len), nullptr, false);
+    };
+    uint64_t done = 0;
+    if (base64)
+        for (auto& g : base64_groups(content)) {
+            if (g.off > done) plain(done, g.off);
+            std::span<const uint8_t> dec(g.dec);
+            bool first = true;
+            for (auto c : cdc::split(dec)) add(dec.subspan(c.off, c.len), &g, first), first = false;
+            done = g.off + g.len;
+        }
+    if (done < content.size()) plain(done, content.size());
     return p;
 }
 
@@ -220,7 +261,8 @@ struct PackFileResult { uint64_t file_bytes = 0, stored_bytes = 0; size_t chunks
 // memoria c'e' una campata alla volta. Il file non deve essere aperto. Se una campata fallisce la parte gia' archiviata
 // viene scartata. `first_gen` e' la generazione da controllare (0 = leggila dopo la prima lettura, che aggiorna l'atime).
 inline PackFileResult pack_file(const Control& c, const std::string& path, uint64_t ino, const DictSet* ds, uint64_t span = 16u << 20,
-                                int level = 3, double min_gain = 0.05, const std::function<void()>& tick = {}, bool raw_only = false) {
+                                int level = 3, double min_gain = 0.05, const std::function<void()>& tick = {}, bool raw_only = false,
+                                bool base64 = false) {
     PackFileResult R;
     uint64_t size = file_size(path);
     span = std::clamp<uint64_t>(span, 1u << 20, 64u << 20);
@@ -232,7 +274,7 @@ inline PackFileResult pack_file(const Control& c, const std::string& path, uint6
             uint64_t len = std::min(span, size - off);
             auto content = read_range(path, off, len);
             if (content.size() != len) throw CtlError(EAGAIN, "il file e' cambiato durante la lettura");
-            auto plan = make_pack_plan(content, level, min_gain, ds, raw_only);
+            auto plan = make_pack_plan(content, level, min_gain, ds, raw_only, base64);
             bool last = off + len == size;
             uint64_t gen = off == 0 ? c.stats(ino).gen : 0;       // la lettura aggiorna l'atime: la generazione si legge dopo
             auto r = off == 0 && last ? c.pack(ino, gen, plan.chunks, plan.data) : c.pack_span(ino, gen, off, !last, plan.chunks, plan.data);

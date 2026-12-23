@@ -39,7 +39,7 @@ for i in $(seq 1 "$ROUNDS"); do
   while read -r _ name sha; do
     got=$(sha256sum < "$W/out/durable/$name" 2>/dev/null | cut -d' ' -f1)
     [ -n "$got" ] && [ "$got" = "$sha" ] || { echo "giro $i: $name perso o diverso"; miss=1; }
-  done < "$W/durable.txt"
+  done < <(awk '{last[$2]=$0} END {for (n in last) print last[n]}' "$W/durable.txt")
   [ $miss = 0 ] || { fail=1; break; }
   echo "giro $i: morta dopo ${T}s, $nd file durevoli nuovi, $(wc -l < "$W/durable.txt") totali, fsck $(echo "$out" | tail -1)"
 done

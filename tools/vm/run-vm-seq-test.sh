@@ -12,7 +12,7 @@ import os, random, sys
 d = sys.argv[1]; R = random.Random(11)
 words = ["alfa","beta","gamma","delta","omega","sigma","kappa","lambda","teta","rho","zeta","csi","pi","mu","nu","eta"]
 def text(n): return " ".join(R.choice(words) + str(R.randrange(100000)) for _ in range(n)).encode()
-base = text(380000)[:2_600_000]          # compressibile e con ~700 chunk
+base = text(760000)[:5_200_000]          # compressibile e con ~600 chunk da 8 KiB di media
 for n in ("B1","B2","B3","B4","B5"): open(os.path.join(d, n), "wb").write(base)
 open(os.path.join(d, "U1"), "wb").write(text(60000))
 PY

@@ -13,7 +13,7 @@ insmod /hyperfs.ko && mount -t hyperfs /dev/vda /mnt || fail mount
 
 mkdir -p /mnt/Maildir/cur
 i=0; while [ $i -lt 40 ]; do
-  { echo "Return-Path: <u$i@example.org>"; echo "Subject: prova $i"; echo; n=0; while [ $n -lt 60 ]; do echo "riga $n del messaggio $i con un po' di testo ripetuto per riempire la posta"; n=$((n+1)); done; head -c 300 /dev/urandom | od -An -tx1; } > /mnt/Maildir/cur/m$i
+  { echo "Return-Path: <u$i@example.org>"; echo "Subject: prova $i"; echo; n=0; while [ $n -lt 60 ]; do echo "riga $n del messaggio $i con un po' di testo ripetuto per riempire la posta"; n=$((n+1)); done; head -c 900 /dev/urandom; } > /mnt/Maildir/cur/m$i
   cp /mnt/Maildir/cur/m$i /tmp/ref/m$i
   i=$((i+1))
 done

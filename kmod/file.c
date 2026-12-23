@@ -193,6 +193,148 @@ static int hfs_read_folio(struct file *file, struct folio *folio)
 	return hfs_read_block_folio(inode, folio);
 }
 
+/*
+ * Lettura a finestra (adaptive_window): un lookup per estensione e un bio per tratto contiguo; la finestra e' finita
+ * quando e' finito l'ultimo bio, e il tempo va al regolatore.
+ */
+struct hfs_rwin {
+	struct hfs_tuner *t;
+	refcount_t left;
+	u32 blocks;
+	bool full;
+};
+
+struct hfs_rbio {
+	struct hfs_rwin *w;		/* puo' mancare: niente misura */
+	struct inode *inode;
+	u32 crc[];
+};
+
+static void hfs_rwin_put(struct hfs_rwin *w)
+{
+	if (w && refcount_dec_and_test(&w->left)) {
+		hfs_win_done(w->t, w->blocks, w->full);
+		kfree(w);
+	}
+}
+
+static void hfs_end_read_run(struct bio *bio)
+{
+	struct hfs_rbio *rb = bio->bi_private;
+	struct folio_iter fi;
+	u32 i = 0;
+
+	bio_for_each_folio_all(fi, bio) {
+		struct folio *folio = fi.folio;
+		bool ok = !bio->bi_status;
+
+		if (ok) {
+			void *addr = kmap_local_folio(folio, 0);
+			u32 got = crc32c(~0u, addr, HFS_BLOCK_SIZE);
+
+			kunmap_local(addr);
+			if (got != rb->crc[i]) {
+				ok = false;
+				pr_err_ratelimited("hyperfs: CHECKSUM DATI ERRATO inode %lu pagina %lu (atteso %08x, letto %08x)\n",
+						   rb->inode->i_ino, folio->index, rb->crc[i], got);
+			}
+		} else {
+			pr_err_ratelimited("hyperfs: errore di lettura, inode %lu pagina %lu\n", rb->inode->i_ino, folio->index);
+		}
+		folio_end_read(folio, ok);
+		i++;
+	}
+	hfs_rwin_put(rb->w);
+	kfree(rb);
+	bio_put(bio);
+}
+
+/* Pagine non ancora prese: readahead_count() conta anche quella (folio) gia' presa per ultima. */
+static u32 hfs_ra_left(struct readahead_control *rac)
+{
+	return readahead_count(rac) - readahead_batch_length(rac) / HFS_BLOCK_SIZE;
+}
+
+static void hfs_readahead_window(struct inode *inode, struct readahead_control *rac)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u32 win = hfs_win_blocks(&sbi->rd_win);
+	struct folio **fv;
+	struct blk_plug plug;
+	u32 *crc;
+
+	/* la finestra di anticipo del kernel: dal prossimo giro chiede al piu' 'win' blocchi */
+	if (rac->ra)
+		rac->ra->ra_pages = win;
+	fv = kmalloc_array(BIO_MAX_VECS, sizeof(*fv), GFP_NOFS);
+	crc = kmalloc_array(BIO_MAX_VECS, sizeof(*crc), GFP_NOFS);
+	if (!fv || !crc)
+		goto out;		/* le pagine non prese le rilegge read_folio */
+	blk_start_plug(&plug);
+	while (hfs_ra_left(rac)) {
+		u32 take = min_t(u32, win, hfs_ra_left(rac)), done = 0;
+		struct hfs_rwin *w = kmalloc(sizeof(*w), GFP_NOFS);
+
+		if (w) {
+			w->t = &sbi->rd_win;
+			w->blocks = take;
+			w->full = take == win;
+			refcount_set(&w->left, 1);
+			hfs_win_start(w->t);
+		}
+		while (done < take) {
+			u32 n = min_t(u32, take - done, BIO_MAX_VECS), run = 0, got, i;
+			u64 first = readahead_index(rac) + readahead_batch_length(rac) / HFS_BLOCK_SIZE, phys;
+			struct folio *folio;
+			struct hfs_rbio *rb;
+			struct bio *bio;
+			int ret;
+
+			down_read(&sbi->tree_lock);
+			ret = hfs_lookup_run(sb, inode->i_ino, first, n, &phys, crc, &run);
+			up_read(&sbi->tree_lock);
+			got = ret ? 1 : run;
+			for (i = 0; i < got; i++)
+				fv[i] = readahead_folio(rac);
+			done += got;
+			if (ret == -ENOENT) {		/* buco: zeri */
+				folio_zero_range(fv[0], 0, HFS_BLOCK_SIZE);
+				folio_mark_uptodate(fv[0]);
+				folio_unlock(fv[0]);
+				continue;
+			}
+			rb = ret ? NULL : kmalloc(struct_size(rb, crc, got), GFP_NOFS);
+			if (!rb) {
+				for (i = 0; i < got; i++) {
+					folio = fv[i];
+					folio_unlock(folio);
+				}
+				continue;
+			}
+			rb->w = w;
+			rb->inode = inode;
+			memcpy(rb->crc, crc, got * sizeof(u32));
+			bio = bio_alloc(sb->s_bdev, got, REQ_OP_READ | REQ_RAHEAD, GFP_NOFS);
+			bio->bi_iter.bi_sector = phys << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+			bio->bi_end_io = hfs_end_read_run;
+			bio->bi_private = rb;
+			for (i = 0; i < got; i++)
+				bio_add_folio_nofail(bio, fv[i], HFS_BLOCK_SIZE, 0);
+			if (w)
+				refcount_inc(&w->left);
+			hfs_stat_add(inode, ST_DISK_READS, got);
+			hfs_tele(inode, HFS_EV_READAHEAD, folio_pos(fv[0]), (u64)got * HFS_BLOCK_SIZE);
+			submit_bio(bio);
+		}
+		hfs_rwin_put(w);
+	}
+	blk_finish_plug(&plug);
+out:
+	kfree(crc);
+	kfree(fv);
+}
+
 static void hfs_readahead(struct readahead_control *rac)
 {
 	struct inode *inode = rac->mapping->host;
@@ -208,6 +350,10 @@ static void hfs_readahead(struct readahead_control *rac)
 	}
 	struct blk_plug plug;
 
+	if (READ_ONCE(hfs_adaptive_window)) {
+		hfs_readahead_window(inode, rac);
+		return;
+	}
 	if (HFS_SB(inode->i_sb)->media == HFS_MEDIA_HDD && rac->ra->ra_pages < HFS_HDD_RA_PAGES)
 		rac->ra->ra_pages = HFS_HDD_RA_PAGES;	/* su disco rotante conviene leggere a finestre grandi */
 	blk_start_plug(&plug);			/* i blocchi contigui diventano una sola richiesta */
@@ -234,7 +380,8 @@ static int __hfs_write_begin(const struct kiocb *iocb, struct address_space *map
 
 	if (sb_rdonly(sb) || sbi->aborted)
 		return -EROFS;
-	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS)
+	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS &&
+	    !(hfs_reclaim_drain(sbi) && !hfs_commit(sb) && hfs_avail_blocks(sbi) >= HFS_RESERVE_BLOCKS))
 		return -ENOSPC;
 	ret = hfs_pack_discard_stage(inode);	/* una scrittura invalida l'archiviazione a campate in corso */
 	if (ret)
@@ -462,6 +609,298 @@ static bool hfs_release_folio(struct folio *folio, gfp_t gfp)
 	return folio_buffers(folio) ? try_to_free_buffers(folio) : true;
 }
 
+/*
+ * Writeback a lotti (parametro wb_batch, spento di default): fino a wb_batch pagine di un file PLAIN entrano in una sola
+ * transazione, con una sola scrittura dell'inode e una per estensione. Vale solo con spazio abbondante; altrimenti, e
+ * per ogni caso particolare, si passa dal percorso di sempre, una pagina alla volta.
+ */
+#define HFS_WB_MAX	256u
+#define HFS_WB_MARGIN	4096u		/* blocchi disponibili minimi per lavorare a lotti */
+static unsigned int wb_batch;
+module_param(wb_batch, uint, 0644);
+MODULE_PARM_DESC(wb_batch, "pagine per transazione nel writeback, 0 = una alla volta (predefinito), massimo 256");
+
+struct hfs_wb {
+	unsigned int n, cap;
+	unsigned int limit;		/* pagine di questo lotto (la finestra corrente, o wb_batch) */
+	bool window;			/* finestra adattiva: run contigue e misura del tempo */
+	u64 *phys;
+	u32 *crc;
+	struct folio *folio[];
+};
+
+static struct hfs_wb *hfs_wb_alloc(unsigned int cap, bool window)
+{
+	struct hfs_wb *b = kvmalloc(struct_size(b, folio, cap) + cap * (sizeof(u64) + sizeof(u32)), GFP_NOFS | __GFP_NOWARN);
+
+	if (!b)
+		return NULL;
+	b->n = 0;
+	b->cap = cap;
+	b->window = window;
+	b->phys = (u64 *)&b->folio[cap];
+	b->crc = (u32 *)&b->phys[cap];
+	return b;
+}
+
+/* Una finestra di scrittura in volo. */
+struct hfs_wwin {
+	struct hfs_tuner *t;
+	refcount_t left;
+	u32 blocks;
+	bool full;
+};
+
+struct hfs_wbio {
+	struct hfs_io *io;
+	struct hfs_wwin *w;
+};
+
+static void hfs_wwin_put(struct hfs_wwin *w)
+{
+	if (w && refcount_dec_and_test(&w->left)) {
+		hfs_win_done(w->t, w->blocks, w->full);
+		kfree(w);
+	}
+}
+
+static void hfs_end_write_run(struct bio *bio)
+{
+	struct hfs_wbio *wb = bio->bi_private;
+	struct hfs_io *io = wb->io;
+	struct folio_iter fi;
+	int done = 0;
+
+	bio_for_each_folio_all(fi, bio) {
+		if (bio->bi_status) {
+			mapping_set_error(fi.folio->mapping, -EIO);
+			atomic_set(&HFS_SB(fi.folio->mapping->host->i_sb)->io_error, 1);
+		}
+		folio_end_writeback(fi.folio);
+		done++;
+	}
+	hfs_wwin_put(wb->w);
+	kfree(wb);
+	bio_put(bio);
+	if (atomic_sub_and_test(done, &io->inflight))
+		wake_up_all(&io->wq);
+	while (done--)
+		hfs_io_put(io);
+}
+
+/*
+ * Alloca i blocchi del lotto a finestre contigue di 2^n: se una finestra intera non sta in nessun buco libero si dimezza
+ * (... 16, 8, 4, 2, 1). 0, oppure -ENOSPC senza aver allocato nulla.
+ */
+static int hfs_alloc_windows(struct super_block *sb, u64 *phys, u32 n, u32 win)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u32 off = 0, i;
+
+	while (off < n) {
+		u32 want = rounddown_pow_of_two(min(win, n - off)), k = min(want, sbi->wr_fit), got = 0;
+		u64 start = 0;
+
+		while (k && !(start = hfs_alloc_run(sb, k, k, &got)))
+			k >>= 1;
+		if (!start) {
+			while (off--)
+				hfs_free_block(sb, phys[off]);
+			return -ENOSPC;
+		}
+		if (k < want) {
+			if (k < sbi->wr_fit)
+				pr_info("hyperfs: finestra di scrittura ridotta da %u a %u blocchi (spazio contiguo)\n", want, k);
+			sbi->wr_fit = k;
+		}
+		for (i = 0; i < got; i++)
+			phys[off + i] = start + i;
+		off += got;
+	}
+	return 0;
+}
+
+/* Invia il lotto gia' mappato: un bio per tratto contiguo (file e disco); la finestra finisce con l'ultimo bio. */
+static void hfs_wb_submit(struct super_block *sb, struct hfs_wb *b, struct writeback_control *wbc, u32 n,
+			  struct hfs_wwin *w)
+{
+	struct hfs_io *io = HFS_SB(sb)->io;
+	u32 i, j, k;
+
+	for (i = 0; i < n; i = j) {
+		struct hfs_wbio *wb = kmalloc(sizeof(*wb), GFP_NOFS | __GFP_NOFAIL);
+		struct bio *bio;
+
+		for (j = i + 1; j < n && j - i < BIO_MAX_VECS && b->folio[j]->index == b->folio[j - 1]->index + 1 &&
+		     b->phys[j] == b->phys[j - 1] + 1; j++)
+			;
+		wb->io = io;
+		wb->w = w;
+		bio = bio_alloc(sb->s_bdev, j - i, REQ_OP_WRITE | wbc_to_write_flags(wbc), GFP_NOFS);
+		bio->bi_iter.bi_sector = b->phys[i] << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+		bio->bi_end_io = hfs_end_write_run;
+		bio->bi_private = wb;
+		for (k = i; k < j; k++) {
+			folio_unlock(b->folio[k]);
+			bio_add_folio_nofail(bio, b->folio[k], HFS_BLOCK_SIZE, 0);
+		}
+		if (w)
+			refcount_inc(&w->left);
+		submit_bio(bio);
+	}
+	hfs_wwin_put(w);
+}
+
+static int hfs_wb_one_by_one(struct hfs_wb *b, struct writeback_control *wbc)
+{
+	unsigned int i;
+	int ret = 0, r;
+
+	for (i = 0; i < b->n; i++) {
+		r = hfs_write_folio(b->folio[i], wbc);
+		if (r && !ret)
+			ret = r;
+	}
+	b->n = 0;
+	return ret;
+}
+
+static void hfs_wb_redirty(struct hfs_wb *b, struct writeback_control *wbc)
+{
+	unsigned int i;
+
+	for (i = 0; i < b->n; i++) {
+		folio_redirty_for_writepage(wbc, b->folio[i]);
+		folio_unlock(b->folio[i]);
+	}
+	b->n = 0;
+}
+
+/* Le pagine del lotto sono bloccate, in ordine crescente. Al ritorno sono tutte sbloccate. */
+static int hfs_wb_flush(struct inode *inode, struct hfs_wb *b, struct writeback_control *wbc)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	loff_t isize = i_size_read(inode);
+	bool reserved = true;
+	unsigned int i, j, n = 0;
+	u64 margin = b->window ? HFS_RESERVE_BLOCKS + 64 : HFS_WB_MARGIN;	/* a finestre si va fin quasi al pieno */
+	u32 win = b->window ? b->limit : 0;
+	struct hfs_wwin *w = NULL;
+	struct hfs_io *io;
+	int ret;
+
+	for (i = 0; i < b->n; i++) {
+		struct folio *folio = b->folio[i];
+		loff_t pos = folio_pos(folio);
+		void *addr;
+
+		if (pos >= isize) {			/* troncata nel frattempo */
+			hfs_resv_release(folio);
+			folio_unlock(folio);
+			continue;
+		}
+		if (isize - pos < HFS_BLOCK_SIZE)
+			folio_zero_segment(folio, isize - pos, HFS_BLOCK_SIZE);
+		if (folio_buffers(folio))
+			try_to_free_buffers(folio);
+		addr = kmap_local_folio(folio, 0);
+		b->crc[n] = crc32c(~0u, addr, HFS_BLOCK_SIZE);
+		kunmap_local(addr);
+		reserved &= folio_test_checked(folio);
+		b->folio[n++] = folio;
+	}
+	b->n = n;
+	if (!n)
+		return 0;
+	if (hfs_avail_blocks(sbi) < margin)
+		return hfs_wb_one_by_one(b, wbc);
+	/* il tempo di una finestra comprende transazione e allocazione, non solo il disco */
+	if (b->window && (w = kmalloc(sizeof(*w), GFP_NOFS))) {
+		w->t = &sbi->wr_win;
+		w->blocks = n;
+		w->full = n == win;
+		refcount_set(&w->left, 1);
+		hfs_win_start(w->t);
+	}
+	ret = reserved ? hfs_begin_wb(sb) : hfs_begin(sb);
+	if (ret) {
+		hfs_wb_redirty(b, wbc);
+		goto drop;
+	}
+	if (HFS_I(inode)->leaf_type != HFS_LEAF_PLAIN || hfs_avail_blocks(sbi) < margin)
+		goto fallback;
+	if (b->window) {
+		if (hfs_alloc_windows(sb, b->phys, n, win))
+			goto fallback;
+	}
+	for (i = 0; !b->window && i < n; i++) {
+		b->phys[i] = hfs_alloc_block(sb);
+		if (!b->phys[i]) {
+			while (i--)
+				hfs_free_block(sb, b->phys[i]);
+			goto fallback;
+		}
+	}
+	for (i = 0; i < n; i = j) {		/* tratti consecutivi sia nel file sia sul disco */
+		for (j = i + 1; j < n && b->folio[j]->index == b->folio[j - 1]->index + 1 &&
+		     b->phys[j] == b->phys[j - 1] + 1; j++)
+			;
+		ret = hfs_map_blocks(sb, inode, b->folio[i]->index, b->phys[i], j - i, &b->crc[i]);
+		if (ret)
+			goto abort;
+	}
+	ret = hfs_update_inode(inode);
+	if (ret)
+		goto abort;
+	io = sbi->io;
+	for (i = 0; i < n; i++) {
+		hfs_resv_release(b->folio[i]);
+		refcount_inc(&io->ref);
+		atomic_inc(&io->inflight);		/* il commit aspettera' questo bio */
+		folio_start_writeback(b->folio[i]);
+	}
+	hfs_end(sb);
+	if (b->window) {
+		hfs_wb_submit(sb, b, wbc, n, w);
+		b->n = 0;
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		struct bio *bio;
+
+		folio_unlock(b->folio[i]);
+		bio = bio_alloc(sb->s_bdev, 1, REQ_OP_WRITE | wbc_to_write_flags(wbc), GFP_NOFS);
+		bio->bi_iter.bi_sector = b->phys[i] << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+		bio->bi_end_io = hfs_end_write_bio;
+		bio->bi_private = io;
+		bio_add_folio_nofail(bio, b->folio[i], HFS_BLOCK_SIZE, 0);
+		submit_bio(bio);
+	}
+	b->n = 0;
+	return 0;
+fallback:
+	hfs_end(sb);
+	if (w) {			/* niente finestra: non entra nella misura */
+		w->blocks = 0;
+		w->full = false;
+		hfs_wwin_put(w);
+	}
+	return hfs_wb_one_by_one(b, wbc);
+abort:
+	pr_crit("hyperfs: mappatura a lotti: inode %lu, errore %d\n", inode->i_ino, ret);
+	hfs_abort(sb, "mappatura blocco", ret);
+	hfs_end(sb);
+	hfs_wb_redirty(b, wbc);
+drop:
+	if (w) {
+		w->blocks = 0;
+		w->full = false;
+		hfs_wwin_put(w);
+	}
+	return ret;
+}
+
 static int hfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
 	struct folio *folio = NULL;
@@ -469,10 +908,34 @@ static int hfs_writepages(struct address_space *mapping, struct writeback_contro
 
 	struct blk_plug plug;
 
+	struct inode *inode = mapping->host;
+	bool window = READ_ONCE(hfs_adaptive_window);
+	unsigned int batch = window ? 1u << HFS_WIN_MAX_LOG : min(READ_ONCE(wb_batch), HFS_WB_MAX);
+	struct hfs_wb *b = NULL;
+
+	if ((window || batch > 1) && HFS_I(inode)->leaf_type == HFS_LEAF_PLAIN)
+		b = hfs_wb_alloc(batch, window);		/* senza memoria: una pagina alla volta */
+
 	blk_start_plug(&plug);			/* i blocchi allocati di seguito si fondono in poche scritture grandi */
-	while ((folio = writeback_iter(mapping, wbc, folio, &error)))
-		error = hfs_write_folio(folio, wbc);
+	while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
+		if (!b) {
+			error = hfs_write_folio(folio, wbc);
+			continue;
+		}
+		if (!b->n)			/* il regolatore puo' cambiare finestra durante una stessa chiamata */
+			b->limit = window ? hfs_win_blocks(&HFS_SB(inode->i_sb)->wr_win) : batch;
+		b->folio[b->n++] = folio;	/* resta bloccata: l'iteratore procede per indici crescenti */
+		if (b->n == b->limit)
+			error = hfs_wb_flush(inode, b, wbc);
+	}
+	if (b && b->n) {
+		int ret = hfs_wb_flush(inode, b, wbc);
+
+		if (!error)
+			error = ret;
+	}
 	blk_finish_plug(&plug);
+	kvfree(b);
 	return error;
 }
 

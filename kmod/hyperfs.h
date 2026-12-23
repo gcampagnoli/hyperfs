@@ -2,6 +2,7 @@
 #ifndef HYPERFS_KERN_H
 #define HYPERFS_KERN_H
 
+#include <linux/llist.h>
 #include <linux/fs.h>
 #include <linux/buffer_head.h>
 #include <linux/crc32c.h>
@@ -32,13 +33,41 @@ static inline void hfs_io_put(struct hfs_io *io)
 		kfree(io);
 }
 
+#define HFS_WIN_MAX_LOG	11		/* finestra massima: 2048 blocchi (8 MiB) */
+
+/* Finestra adattiva di una direzione (window.c). */
+#define HFS_WIN_SAMPLES	5		/* misure per gradino: si usa la mediana */
+struct hfs_tuner {
+	spinlock_t lock;
+	u8 cur, prev, state;			/* log2 dei blocchi */
+	bool up;
+	u32 inflight, epochs, blocks, full_blocks;
+	u64 busy_since, busy_ns, ref, activity;
+	u64 smp[2][HFS_WIN_SAMPLES];		/* [0] finestra di partenza, [1] quella in prova */
+	u8 n;
+};
+
+#define HFS_CC_SHARDS 32
+
+struct hfs_ccshard {
+	struct mutex lock;
+	struct xarray chunks;			/* id -> struct hfs_cchunk */
+	struct list_head lru;
+	u64 bytes, hits, miss, evict;		/* sotto lock */
+} ____cacheline_aligned_in_smp;
+
 struct hfs_sb_info {
+	struct hfs_tuner rd_win, wr_win;
+	struct delayed_work win_work;		/* salva le finestre quando il volume e' fermo */
+	u64 win_seen;
+	u32 wr_fit;				/* run contigua massima trovata dopo una riduzione; torna al massimo al commit */
 	struct super_block *sb;
 	struct hfs_super_block disk;		/* ultimo superblocco scritto/letto */
 	u64 total_blocks;
 	u64 root_blocknr;
 	u64 gen;				/* generazione committata */
 	u64 cur_gen;				/* generazione della transazione in corso */
+	struct mutex commit_lock;		/* un solo fsync alla volta fa il commit (group_commit) */
 	u64 next_ino;
 
 	struct rw_semaphore tree_lock;		/* scrittura: modifiche e commit; lettura: ricerche */
@@ -51,6 +80,10 @@ struct hfs_sb_info {
 	bool txn_dirty;
 	bool aborted;
 	bool drop_steps;			/* cancellazione a passi (inode orfani): commit fra un passo e l'altro; con tree_lock */
+	/* cancellazione differita, vedi reclaim.c */
+	struct llist_head reclaim_list;
+	struct delayed_work reclaim_work;
+	atomic_t reclaim_pending;
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
@@ -67,10 +100,10 @@ struct hfs_sb_info {
 	u64 zp_waits;				/* volte che una decompressione ha dovuto aspettare */
 	size_t zws_size;
 	atomic64_t st_decomp;			/* decompressioni zstd eseguite */
-	struct mutex cclock;			/* cache dei chunk decompressi */
-	struct xarray cchunks;			/* id -> struct hfs_cchunk */
-	struct list_head cc_lru;
-	u64 cc_bytes, cc_hits, cc_miss, cc_evict;
+	/* cache dei chunk decompressi, divisa per id: un lock solo per tutto il volume si contendeva fra i lettori */
+	struct hfs_ccshard cc[HFS_CC_SHARDS];
+	unsigned int cc_bits;			/* parti in uso = 1 << cc_bits, fissate al montaggio */
+	u32 *cc_seen;				/* chunk chiesti di recente e non ancora ammessi; allocato al primo uso */
 	struct hfs_oseg {			/* segmento aperto: esiste solo dentro una transazione */
 		bool open;
 		u64 start;
@@ -91,6 +124,8 @@ struct hfs_sb_info {
 	bool dup;				/* metadati doppi (F29) */
 	struct xarray mirrors;			/* blocco primario -> copia */
 	struct xarray dup_new;			/* nodi nuovi della transazione: copie da scrivere al commit */
+	struct xarray unsealed;			/* lazy_seal: nodi col checksum da calcolare al commit */
+	u32 nunsealed;
 	u64 snap_table_m;			/* copia della tabella snapshot (0 = nessuna) */
 	atomic64_t st_repaired;			/* nodi riparati dalla copia */
 	u64 st_scrub_errors;			/* errori trovati dallo scrub dal montaggio */
@@ -141,6 +176,7 @@ struct hfs_inode_info {
 	atomic_t st_dirty;
 	unsigned long st_persisted;		/* jiffies dell'ultima scrittura su disco */
 	struct inode vfs_inode;
+	u64 trunc_keep;				/* truncate in corso: dimensione da tenere su disco, 0 = nessuno */
 };
 
 static inline struct hfs_sb_info *HFS_SB(struct super_block *sb) { return sb->s_fs_info; }
@@ -164,6 +200,7 @@ struct hfs_cursor {
 };
 
 /* ---- btree.c: lettura (tree_lock in lettura o scrittura) ---- */
+void hfs_cc_init(struct hfs_sb_info *sbi);
 int hfs_leaf_at(struct hfs_cursor *c, const struct hfs_key *from, u64 *blk, struct hfs_key *last, bool *cur);
 int hfs_leaf_touch(struct hfs_cursor *c, const struct hfs_key *key);
 long hfs_tree_ioctl(struct super_block *sb, void __user *arg);
@@ -195,6 +232,7 @@ int hfs_cursor_next(struct hfs_cursor *c);
 int hfs_cursor_item(struct hfs_cursor *c, struct hfs_key *key, const void **data, u32 *len);
 /* Copia i dati dell'elemento con chiave esatta. -ENOENT se manca, -EOVERFLOW se > bufsz. */
 int hfs_item_get(struct super_block *sb, const struct hfs_key *key, void *buf, u32 bufsz, u32 *len);
+void hfs_seal_flush(struct super_block *sb, bool csum);
 struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_level);
 
 /* ---- btree.c: modifica (tree_lock in scrittura) ---- */
@@ -214,6 +252,7 @@ void hfs_unalloc_run(struct super_block *sb, u64 start, u32 n);
 void hfs_free_block(struct super_block *sb, u64 blocknr);
 int hfs_prepare_rw(struct super_block *sb);
 int hfs_commit(struct super_block *sb);
+int hfs_commit_group(struct super_block *sb);
 void hfs_abort(struct super_block *sb, const char *why, int err);
 /* Blocchi liberi non prenotati dalle pagine sporche. */
 /*
@@ -298,6 +337,16 @@ struct inode *hfs_get_reg(struct super_block *sb, u64 ino);
 
 /* ---- extent.c (tree_lock in scrittura) ---- */
 /* Mappa di un blocco logico (tree_lock in lettura): -ENOENT se e' un buco. */
+/* ---- window.c ---- */
+extern bool hfs_adaptive_window;
+u32 hfs_win_blocks(struct hfs_tuner *t);
+void hfs_win_new(struct hfs_sb_info *sbi);
+void hfs_win_mount(struct hfs_sb_info *sbi);
+void hfs_win_save(struct super_block *sb);
+void hfs_win_start(struct hfs_tuner *t);
+void hfs_win_done(struct hfs_tuner *t, u32 blocks, bool full);
+int hfs_lookup_run(struct super_block *sb, u64 ino, u64 lblk, u32 max, u64 *phys, u32 *crc, u32 *n);
+int hfs_map_blocks(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 n, u32 *crc);
 int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phys, u32 crc);
 /* Elimina i blocchi con indice logico >= first (e l'eventuale estensione inline). Restituisce i blocchi liberati in *freed. */
 /* Scambia tutte le estensioni (e i checksum) dei due inode. tree_lock in scrittura. */
@@ -309,6 +358,11 @@ struct inode *hfs_iget(struct super_block *sb, u64 ino);
 struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev);
 int hfs_update_inode(struct inode *inode);		/* tree_lock in scrittura */
 void hfs_evict_inode(struct inode *inode);
+int hfs_destroy_inode_items(struct super_block *sb, u64 ino);
+bool hfs_reclaim_queue(struct super_block *sb, u64 ino);
+bool hfs_reclaim_drain(struct hfs_sb_info *sbi);
+void hfs_reclaim_init(struct hfs_sb_info *sbi);
+void hfs_reclaim_exit(struct hfs_sb_info *sbi);
 int hfs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int hfs_inline_to_plain(struct inode *inode);
 int hfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr);

@@ -15,6 +15,9 @@
 #include "policy.hpp"
 #include "resources.hpp"
 #include "dicttrain.hpp"
+#include "cluster.hpp"
+#include "registry.hpp"
+#include "mp3.hpp"
 #include "seqdedup.hpp"
 #include "filetable.hpp"
 
@@ -40,14 +43,14 @@ static void test_cdc() {
     auto ch = cdc::split(d);
     size_t sum = 0;
     for (size_t i = 0; i < ch.size(); i++) {
-        CHECK(ch[i].len <= 32768, "chunk > max");
-        if (i + 1 < ch.size()) CHECK(ch[i].len >= 512, "chunk < min (%zu)", ch[i].len);
+        CHECK(ch[i].len <= 65536, "chunk > max");
+        if (i + 1 < ch.size()) CHECK(ch[i].len >= 1024, "chunk < min (%zu)", ch[i].len);
         CHECK(ch[i].off == sum, "contiguita'");
         sum += ch[i].len;
     }
     CHECK(sum == d.size(), "copertura");
     double avg = (double)d.size() / ch.size();
-    CHECK(avg > 2500 && avg < 7000, "dimensione media %.0f fuori da [2500,7000]", avg);
+    CHECK(avg > 5000 && avg < 14000, "dimensione media %.0f fuori da [5000,14000]", avg);
     CHECK(cdc::split(d).size() == ch.size(), "determinismo");
     // resistenza allo scorrimento: 100 byte inseriti all'inizio cambiano solo i primi chunk
     std::vector<uint8_t> d2 = rnd(100, 2);
@@ -58,7 +61,7 @@ static void test_cdc() {
     for (auto c : cdc::split(d2)) { tot++; if (a.count(blake3(std::span<const uint8_t>(d2).subspan(c.off, c.len)))) shared++; }
     CHECK(shared * 100 >= tot * 95, "solo %zu/%zu chunk condivisi dopo un inserimento", shared, tot);
     std::vector<uint8_t> z(200000, 0);
-    for (auto c : cdc::split(z)) CHECK(c.len == 32768 || c.off + c.len == z.size(), "zeri: chunk %zu", c.len);
+    for (auto c : cdc::split(z)) CHECK(c.len == 65536 || c.off + c.len == z.size(), "zeri: chunk %zu", c.len);
     CHECK(cdc::split({}).empty(), "vuoto");
 }
 
@@ -693,7 +696,90 @@ static void test_numa_assign() {
     std::vector<Trained> one(2); assign_nodes(one, 1);
     CHECK(one[0].node == -1, "con un solo nodo nessun suggerimento");
 }
+// Due famiglie di file con vocabolari diversi e la stessa estensione: il tipo non le distingue, il contenuto si'.
+static void test_cluster() {
+    std::vector<std::vector<uint8_t>> data;
+    std::mt19937 g(5);
+    std::vector<std::string> vocab[2];
+    for (auto& v : vocab)
+        for (int i = 0; i < 400; i++) { std::string w; for (int j = 0; j < 8; j++) w += (char)('a' + g() % 26); v.push_back(w + " "); }
+    for (int f = 0; f < 400; f++) {
+        std::string s;
+        while (s.size() < 6000) s += vocab[(f / 7) % 2][g() % 400];
+        data.emplace_back(s.begin(), s.end());
+    }
+    std::vector<std::string_view> views;
+    std::vector<std::string> keys;
+    std::vector<uint64_t> sizes;
+    for (auto& d : data) { views.emplace_back((const char*)d.data(), d.size()); keys.push_back("eml"); sizes.push_back(d.size()); }
+    auto co = clu::make_corpus(views);
+    CHECK(clu::enough(co), "corpus di prova troppo piccolo");
+    std::vector<int> one(co.cs.size(), 0);
+    auto km = clu::kmeans(co.cs, co.train);
+    CHECK(km == clu::kmeans(co.cs, co.train), "k-means non ripetibile");
+    auto best = clu::refine(co, km);
+    uint64_t plain = clu::eval_test(co, clu::Dicts{}, nullptr);
+    uint64_t single = clu::eval_test(co, clu::train_dicts(co.cs, co.train, one, 1), nullptr);
+    auto ds = clu::train_dicts(co.cs, co.train, best, clu::K);
+    uint64_t grouped = clu::eval_test(co, ds, nullptr);
+    CHECK(ds.bytes > 0 && ds.bytes <= clu::BUDGET, "dizionari %zu byte", ds.bytes);
+    CHECK(single < plain && grouped < plain, "nessun guadagno: %llu %llu %llu", (unsigned long long)plain, (unsigned long long)single, (unsigned long long)grouped);
+    fprintf(stderr, "raggruppamento: senza %llu, uno %llu, gruppi %llu byte\n", (unsigned long long)plain, (unsigned long long)single, (unsigned long long)grouped);
+}
+
+// base64: ricostruzione identica per larghezze, fine riga e resti diversi; cio' che non e' canonico non si tocca.
+static void test_formats() {
+    fmt::Registry reg;
+    int found = 0;
+    for (size_t n : {1u, 2000u, 2001u, 2002u, 57000u})
+        for (uint32_t width : {60u, 76u})
+            for (uint32_t eol : {1u, 2u}) {
+                auto bin = rnd(n, (unsigned)(n + width + eol));
+                uint32_t recipe[2] = {width, eol};
+                std::vector<uint8_t> enc(fmt::b64::encoded_size(n, width, eol));
+                CHECK(fmt::b64::join(bin.data(), n, recipe, enc.data(), enc.size()) == enc.size(), "lunghezza codificata");
+                std::string mail = "Subject: x\r\n\r\n" + std::string(enc.begin(), enc.end()) + "--fine\n";
+                reg.verified_parts((const uint8_t*)mail.data(), mail.size(), [&](const hfs_fmt_part& p) {
+                    found++;
+                    CHECK(p.data_len == n && !memcmp(p.data, bin.data(), n), "contenuto decodificato diverso (%zu %u %u)", n, width, eol);
+                });
+            }
+    CHECK(found == 16, "tratti riconosciuti %d, attesi 16", found);
+    std::string bad(76, 'A');
+    std::string text;
+    for (int i = 0; i < 40; i++) text += bad + "\n";
+    text += "QR==\n";                          // bit di riempimento non nulli: la ricodifica darebbe "QQ=="
+    int parts = 0;
+    reg.verified_parts((const uint8_t*)text.data(), text.size(), [&](const hfs_fmt_part&) { parts++; });
+    CHECK(parts == 0, "un tratto non canonico e' stato accettato");
+    CHECK(reg.identify((const uint8_t*)"ciao mondo\n", 11) == "testo", "testo non riconosciuto");
+}
+
+// MP3: frame coerenti si', firma isolata, ID3 davanti ad altro e dati casuali no.
+static void test_mp3() {
+    std::vector<uint8_t> f;
+    for (int i = 0; i < 4; i++) { std::vector<uint8_t> x(417); x[0] = 0xff, x[1] = 0xfb, x[2] = 0x90; f.insert(f.end(), x.begin(), x.end()); }
+    const char* t = nullptr;
+    CHECK(fmt::mp3::probe(f.data(), f.size(), &t) == 85, "frame mp3 non riconosciuti");
+    CHECK(!fmt::mp3::probe(f.data(), 500, &t), "due soli frame accettati");
+    std::vector<uint8_t> tag = {'I', 'D', '3', 3, 0, 0, 0, 0, 0, 20};
+    tag.resize(30);
+    auto g = tag;
+    g.insert(g.end(), f.begin(), f.end());
+    CHECK(fmt::mp3::probe(g.data(), g.size(), &t) == 95, "ID3 piu' frame non riconosciuti");
+    tag.insert(tag.end(), {'f', 'L', 'a', 'C', 0, 0});
+    CHECK(!fmt::mp3::probe(tag.data(), tag.size(), &t), "ID3 davanti a FLAC preso per mp3");
+    for (unsigned seed = 1; seed <= 2000; seed++) {
+        auto r = rnd(4096, seed);
+        r[0] = 0xff, r[1] = 0xfb;
+        CHECK(!fmt::mp3::probe(r.data(), r.size(), &t), "dati casuali presi per mp3 (seme %u)", seed);
+    }
+}
+
 int main() {
+    test_mp3();
+    test_formats();
+    test_cluster();
     test_seqdedup(); test_seqrun_dryrun(); test_layout_deferred(); test_store_cap(); test_seq_resume(); test_filetable(); test_seq_emptied(); test_seqdedup_scale(); test_numa_assign(); test_cdc(); test_store(); test_policy(); test_groups(); test_launch();
     if (failures) { fprintf(stderr, "%d controlli falliti\n", failures); return 1; }
     test_partition();

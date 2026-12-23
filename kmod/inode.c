@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* HyperFS: inode (lettura, creazione, aggiornamento, eliminazione, setattr/truncate). */
+#include <linux/version.h>
 #include <linux/slab.h>
 #include <linux/pagemap.h>
 #include <linux/writeback.h>
@@ -169,9 +170,16 @@ struct inode *hfs_iget(struct super_block *sb, u64 ino)
 
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	if (!(inode_state_read_once(inode) & I_NEW))
+#else
 	if (!(inode->i_state & I_NEW))
+#endif
 		return inode;
 	ret = hfs_fill_inode(inode);
+	/* senza nomi e non in memoria: e' un orfano in attesa di eliminazione, non va riaperto */
+	if (!ret && !inode->i_nlink && ino != HFS_ROOT_INO && HFS_SB(sb)->rw_ready)
+		ret = -ESTALE;
 	if (ret) {
 		iget_failed(inode);
 		return ERR_PTR(ret);
@@ -226,7 +234,8 @@ static void inode_to_item(struct inode *inode, struct hfs_inode_item *d)
 	if (HFS_I(inode)->gen < sbi->cur_gen)
 		HFS_I(inode)->gen = sbi->cur_gen;
 	d->gen = cpu_to_le64(HFS_I(inode)->gen);
-	d->size = cpu_to_le64(i_size_read(inode));
+	/* troncamento in corso: i blocchi ci sono ancora, su disco resta la dimensione di prima (vedi hfs_truncate) */
+	d->size = cpu_to_le64(max_t(u64, i_size_read(inode), READ_ONCE(HFS_I(inode)->trunc_keep)));
 	d->nbytes = cpu_to_le64((u64)inode->i_blocks << 9);
 	d->atime_ns = ts_to_le_ns(inode_get_atime(inode));
 	d->mtime_ns = ts_to_le_ns(inode_get_mtime(inode));
@@ -282,24 +291,11 @@ void hfs_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	if (!inode->i_nlink && !is_bad_inode(inode) && !sb_rdonly(sb) && HFS_SB(sb)->rw_ready) {
-		struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_INODE_ITEM, 0);
-		u64 freed;
+		if (hfs_reclaim_queue(sb, inode->i_ino)) {
+			hfs_quota_release(inode);	/* il resto lo fa il lavoro in background */
+		} else if (!hfs_begin_free(sb)) {
+			int ret = hfs_destroy_inode_items(sb, inode->i_ino);
 
-		if (!hfs_begin_free(sb)) {
-			int ret;
-
-			HFS_SB(sb)->drop_steps = true;
-			ret = hfs_stage_drop(sb, inode->i_ino);		/* archiviazione a campate lasciata a meta' */
-			if (!ret)
-				ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);
-
-			if (!ret)
-				ret = hfs_make_room(sb, 4 * (u64)READ_ONCE(HFS_SB(sb)->tree_height) + 8);
-			if (!ret)
-				ret = hfs_drop_aux_items(sb, inode->i_ino);
-			if (!ret)
-				ret = hfs_item_delete(sb, &key);
-			HFS_SB(sb)->drop_steps = false;
 			if (!ret)
 				hfs_quota_release(inode);
 			if (ret == -ENOSPC)		/* fra due passi: l'albero e' coerente, l'inode resta orfano (recupero al prossimo montaggio) */
@@ -431,14 +427,22 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * truncate_setsize cambia i_size fuori da tree_lock e i blocchi si liberano solo dopo: se nel frattempo qualcuno
+	 * riscrive l'inode (writeback) e passa un commit, su disco resterebbero la dimensione nuova e i blocchi vecchi.
+	 */
+	WRITE_ONCE(HFS_I(inode)->trunc_keep, newsize < old ? old : 0);
+	smp_wmb();
 	truncate_setsize(inode, newsize);
 	/* estendere non alloca blocchi: basta aggiornare l'inode. Se la transazione non si apre, la dimensione torna quella
 	 * di prima: un truncate che riporta un errore non deve aver cambiato il file */
 	ret = newsize < old ? hfs_begin_free(sb) : hfs_begin_meta(sb);
 	if (ret) {
 		truncate_setsize(inode, old);
+		WRITE_ONCE(HFS_I(inode)->trunc_keep, 0);
 		return ret;
 	}
+	WRITE_ONCE(HFS_I(inode)->trunc_keep, 0);	/* da qui dimensione e blocchi cambiano nella stessa transazione */
 	if (newsize < old) {
 		ret = hfs_truncate_extents(sb, inode->i_ino, DIV_ROUND_UP_ULL(newsize, HFS_BLOCK_SIZE), &freed);
 		if (!ret)
@@ -512,5 +516,5 @@ int hfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	ret = sync_inode_metadata(inode, 1);
 	if (ret)
 		return ret;
-	return hfs_commit(inode->i_sb);
+	return hfs_commit_group(inode->i_sb);
 }

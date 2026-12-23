@@ -11,6 +11,7 @@
  *   4. libera i blocchi in attesa.
  * La mappa dei blocchi usati non e' su disco: si ricostruisce al montaggio visitando l'albero.
  */
+#include <linux/log2.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/blkdev.h>
@@ -190,15 +191,58 @@ u64 hfs_alloc_block_far(struct super_block *sb, u64 from)
 	return b;
 }
 
+/*
+ * Parametro align_runs (spento di default): le run lunghe almeno quanto l'I/O minimo del supporto (profilo scritto da
+ * mkfs) iniziano su un suo multiplo. Se non c'e' spazio allineato si cerca come sempre: mai ENOSPC per l'allineamento.
+ */
+static bool align_runs;
+module_param(align_runs, bool, 0644);
+MODULE_PARM_DESC(align_runs, "allinea le run di blocchi all'I/O minimo del supporto (predefinito: no)");
+
+static u32 run_align(struct hfs_sb_info *sbi)
+{
+	u32 a = le32_to_cpu(sbi->disk.profile.min_io_size) >> HFS_BLOCK_SHIFT;
+
+	return READ_ONCE(align_runs) && a > 1 && a <= 256 && is_power_of_2(a) ? a : 1;
+}
+
+/* Prima run libera di almeno 'need' blocchi che inizia su un multiplo di 'al', da 'cur' in avanti. 0 = non c'e'. */
+static u64 find_aligned_run(struct hfs_sb_info *sbi, u64 cur, u32 need, u32 max, u32 al, u64 *end)
+{
+	while (cur < sbi->total_blocks) {
+		u64 start = find_next_zero_bit(sbi->used_map, sbi->total_blocks, cur);
+
+		start = round_up(start, al);
+		if (start >= sbi->total_blocks)
+			break;
+		*end = find_next_bit(sbi->used_map, min_t(u64, sbi->total_blocks, start + max), start);
+		if (*end - start >= need)
+			return start;
+		cur = *end + 1;
+	}
+	return 0;
+}
+
 u64 hfs_alloc_run(struct super_block *sb, u32 min, u32 max, u32 *got)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	u64 pos, start = 0, end;
+	u32 al, n, i;
 	int pass;
 
 	if (!sbi->rw_ready || !min || min > max || sbi->free_blocks < min)
 		return 0;
 	pos = max_t(u64, sbi->alloc_hint, HFS_FIRST_DATA_BLOCK);
+	al = run_align(sbi);
+	if (al > 1 && max >= al) {
+		u32 need = max_t(u32, min, al);
+
+		start = find_aligned_run(sbi, pos, need, max, al, &end);
+		if (!start)
+			start = find_aligned_run(sbi, HFS_FIRST_DATA_BLOCK, need, max, al, &end);
+		if (start)
+			goto take;
+	}
 	for (pass = 0; pass < 2; pass++) {
 		u64 stop = sbi->total_blocks;
 		u64 cur = pass ? HFS_FIRST_DATA_BLOCK : pos;
@@ -207,23 +251,23 @@ u64 hfs_alloc_run(struct super_block *sb, u32 min, u32 max, u32 *got)
 			start = find_next_zero_bit(sbi->used_map, stop, cur);
 			if (start >= stop)
 				break;
-			end = find_next_bit(sbi->used_map, sbi->total_blocks, start);
-			if (end - start >= min) {
-				u32 n = min_t(u64, end - start, max);
-				u32 i;
-
-				for (i = 0; i < n; i++)
-					__set_bit(start + i, sbi->used_map);
-				sbi->free_blocks -= n;
-				sbi->alloc_hint = start + n;
-				sbi->txn_dirty = true;
-				*got = n;
-				return start;
-			}
+			/* non oltre 'max': su un volume vuoto la scansione fino in fondo costerebbe a ogni chiamata */
+			end = find_next_bit(sbi->used_map, min_t(u64, sbi->total_blocks, start + max), start);
+			if (end - start >= min)
+				goto take;
 			cur = end;
 		}
 	}
 	return 0;
+take:
+	n = min_t(u64, end - start, max);
+	for (i = 0; i < n; i++)
+		__set_bit(start + i, sbi->used_map);
+	sbi->free_blocks -= n;
+	sbi->alloc_hint = start + n;
+	sbi->txn_dirty = true;
+	*got = n;
+	return start;
 }
 
 void hfs_unalloc_run(struct super_block *sb, u64 start, u32 n)
@@ -384,10 +428,11 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 
 				if (in->leaf_type == HFS_LEAF_PACKED)
 					sbi->st_packed_files++;
-				hfs_quota_account(x->sb, le32_to_cpu(in->uid), le32_to_cpu(in->gid),
-						  S_ISREG(le32_to_cpu(in->mode)) ? DIV_ROUND_UP_ULL(le64_to_cpu(in->size), HFS_BLOCK_SIZE) : 0, 1);
 				if (!le32_to_cpu(in->nlink) && le64_to_cpu(it[i].key.objectid) != HFS_ROOT_INO)
 					ret = add_orphan(sbi, le64_to_cpu(it[i].key.objectid));
+				else
+					hfs_quota_account(x->sb, le32_to_cpu(in->uid), le32_to_cpu(in->gid),
+							  S_ISREG(le32_to_cpu(in->mode)) ? DIV_ROUND_UP_ULL(le64_to_cpu(in->size), HFS_BLOCK_SIZE) : 0, 1);
 			}
 		}
 	}
@@ -557,7 +602,11 @@ int hfs_make_room(struct super_block *sb, u64 blocks)
 
 int hfs_begin(struct super_block *sb)
 {
-	return begin(sb, BEGIN_NORMAL);
+	int ret = begin(sb, BEGIN_NORMAL);
+
+	if (ret == -ENOSPC && hfs_reclaim_drain(HFS_SB(sb)))
+		ret = begin(sb, BEGIN_NORMAL);
+	return ret;
 }
 
 int hfs_begin_free(struct super_block *sb)
@@ -595,6 +644,7 @@ int hfs_resv_folio(struct folio *folio, bool force)
 		/* i blocchi liberati nella transazione corrente tornano disponibili con un commit: si prova una volta */
 		u64 rr;
 
+		hfs_reclaim_drain(sbi);		/* i file cancellati ma non ancora eliminati */
 		if (READ_ONCE(sbi->pending_count) && !hfs_commit(sb) &&
 		    (rr = atomic64_read(&sbi->resv_blocks), (u64)READ_ONCE(sbi->free_blocks) >= rr + hfs_meta_resv(sbi, rr) + HFS_RESERVE_BLOCKS))
 			goto ok;
@@ -654,6 +704,7 @@ static int do_commit(struct super_block *sb)
 		hfs_abort(sb, "errore di scrittura dei dati", -EIO);
 		return -EIO;
 	}
+	hfs_seal_flush(sb, true);		/* prima delle copie: copiano il nodo col suo checksum */
 	ret = hfs_dup_flush(sb);		/* le copie dei nodi nuovi, prima di portare tutto su disco */
 	if (ret) {
 		hfs_abort(sb, "copie dei metadati", ret);
@@ -715,8 +766,9 @@ static int do_commit(struct super_block *sb)
 	sbi->free_blocks += sbi->commit_released;
 	bitmap_zero(sbi->pending_map, sbi->total_blocks);
 	sbi->pending_count = 0;
-	sbi->gen = sbi->cur_gen;
-	sbi->cur_gen++;
+	sbi->wr_fit = 1u << HFS_WIN_MAX_LOG;	/* i blocchi liberati possono aver riaperto run lunghe */
+	smp_store_release(&sbi->gen, sbi->cur_gen);	/* letto senza lock da hfs_commit_group */
+	WRITE_ONCE(sbi->cur_gen, sbi->cur_gen + 1);
 	sbi->txn_dirty = false;
 	return 0;
 }
@@ -734,6 +786,32 @@ int hfs_commit(struct super_block *sb)
 	down_write(&sbi->tree_lock);
 	ret = do_commit(sb);
 	up_write(&sbi->tree_lock);
+	return ret;
+}
+
+/*
+ * Commit di gruppo per fsync (parametro group_commit, spento di default). Le modifiche del chiamante sono gia' nella
+ * transazione cur_gen o in una precedente: se intanto un altro ha reso durevole quella generazione non c'e' nulla da
+ * fare. I chiamanti aspettano su commit_lock, non su tree_lock, cosi' gli scrittori avanzano e il commit ne raccoglie
+ * di piu'.
+ */
+static bool group_commit;
+module_param(group_commit, bool, 0644);
+MODULE_PARM_DESC(group_commit, "fsync concorrenti condividono un commit (predefinito: no)");
+
+int hfs_commit_group(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 want;
+	int ret = 0;
+
+	if (!READ_ONCE(group_commit))
+		return hfs_commit(sb);
+	want = READ_ONCE(sbi->cur_gen);
+	mutex_lock(&sbi->commit_lock);
+	if (smp_load_acquire(&sbi->gen) < want)
+		ret = hfs_commit(sb);
+	mutex_unlock(&sbi->commit_lock);
 	return ret;
 }
 

@@ -26,6 +26,7 @@ static struct inode *hfs_alloc_inode(struct super_block *sb)
 	hi->leaf_type = HFS_LEAF_PLAIN;
 	hi->hflags = 0;
 	hi->gen = 0;
+	hi->trunc_keep = 0;
 	hi->class_id = 0;
 	hi->q_counted = false;
 	atomic_set(&hi->opens, 0);
@@ -73,6 +74,7 @@ static int hfs_sync_fs(struct super_block *sb, int wait)
 {
 	if (sb_rdonly(sb) || !wait)
 		return 0;
+	hfs_reclaim_drain(HFS_SB(sb));
 	return hfs_commit(sb);
 }
 
@@ -82,6 +84,8 @@ static void hfs_free_sbi(struct super_block *sb)
 
 	if (!sbi)
 		return;
+	hfs_reclaim_exit(sbi);
+	cancel_delayed_work_sync(&sbi->win_work);
 	cancel_delayed_work_sync(&sbi->commit_work);
 	kvfree(sbi->used_map);
 	kvfree(sbi->pending_map);
@@ -102,6 +106,12 @@ static void hfs_free_sbi(struct super_block *sb)
 
 static void hfs_put_super(struct super_block *sb)
 {
+	/* inode cancellati durante lo smontaggio, dopo l'ultimo sync */
+	if (!sb_rdonly(sb) && hfs_reclaim_drain(HFS_SB(sb)))
+		hfs_commit(sb);
+	cancel_delayed_work_sync(&HFS_SB(sb)->win_work);
+	hfs_win_save(sb);			/* lo smontaggio e' l'ultimo momento di riposo */
+	hfs_seal_flush(sb, false);		/* resta qualcosa solo dopo un abort: si sganciano i buffer */
 	hfs_free_sbi(sb);
 }
 
@@ -119,6 +129,8 @@ static void hfs_kill_sb(struct super_block *sb)
 		}
 		free_anon_bdev(dev);
 	} else {
+		if (sbi && !sb->s_root)		/* montaggio fallito: put_super non passera' */
+			hfs_seal_flush(sb, false);
 		kill_block_super(sb);
 	}
 	hfs_free_sbi(sb);	/* montaggio fallito: put_super non e' stato chiamato */
@@ -171,9 +183,7 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 		kfree(sbi);
 		return NULL;
 	}
-	mutex_init(&sbi->cclock);
-	xa_init(&sbi->cchunks);
-	INIT_LIST_HEAD(&sbi->cc_lru);
+	hfs_cc_init(sbi);
 	spin_lock_init(&sbi->zp_lock);
 	INIT_LIST_HEAD(&sbi->zp_free);
 	init_waitqueue_head(&sbi->zp_wq);
@@ -181,7 +191,9 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	xa_init(&sbi->ddicts);
 	xa_init(&sbi->mirrors);
 	xa_init(&sbi->dup_new);
+	xa_init(&sbi->unsealed);
 	mutex_init(&sbi->qlock);
+	mutex_init(&sbi->commit_lock);
 	xa_init(&sbi->quotas);
 	init_rwsem(&sbi->tree_lock);
 	spin_lock_init(&sbi->ev_lock);
@@ -189,6 +201,8 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	refcount_set(&sbi->io->ref, 1);
 	atomic_set(&sbi->io_error, 0);
 	INIT_DELAYED_WORK(&sbi->commit_work, hfs_commit_work);
+	hfs_win_new(sbi);
+	hfs_reclaim_init(sbi);
 	INIT_LIST_HEAD(&sbi->snap_node);
 	return sbi;
 }
@@ -281,6 +295,7 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			return ret;
 		}
 	}
+	hfs_win_mount(sbi);
 	root = hfs_iget(sb, HFS_ROOT_INO);
 	if (IS_ERR(root))
 		return PTR_ERR(root);

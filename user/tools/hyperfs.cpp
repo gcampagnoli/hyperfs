@@ -47,23 +47,43 @@ static hfs_inode_item new_inode(u32 mode, u32 uid, u32 gid, u32 nlink) {
 }
 
 static int cmd_mkfs(std::vector<std::string> a) {
-    std::string label; u64 size_mb = 64; bool dup = false;
+    std::string label; u64 size_mb = 64, io_min = 0, io_opt = 0; bool dup = false;
+    auto io_size = [](const std::string& s) {     // byte, con suffisso K o M
+        size_t n = 0;
+        u64 v = std::stoull(s, &n);
+        std::string x = s.substr(n);
+        if (x == "K" || x == "k") v <<= 10;
+        else if (x == "M" || x == "m") v <<= 20;
+        else if (!x.empty()) throw Error("dimensione non valida: " + s);
+        if (v < HFS_BLOCK_SIZE || v > (1u << 30) || (v & (v - 1))) throw Error("dimensione di I/O non valida (potenza di 2, da 4K a 1024M): " + s);
+        return v;
+    };
     std::vector<std::string> pos;
     for (size_t i = 0; i < a.size(); i++) {
         if (a[i] == "--dup-meta") dup = true;
         else if (a[i] == "-L" && i + 1 < a.size()) label = a[++i];
         else if (a[i] == "-s" && i + 1 < a.size()) size_mb = std::stoull(a[++i]);
+        else if (a[i] == "--io-min" && i + 1 < a.size()) io_min = io_size(a[++i]);
+        else if (a[i] == "--io-opt" && i + 1 < a.size()) io_opt = io_size(a[++i]);
         else pos.push_back(a[i]);
     }
-    if (pos.size() != 1) { fprintf(stderr, "uso: mkfs.hyperfs [--dup-meta] [-L etichetta] [-s MiB] <immagine|dispositivo>\n"); return 2; }
+    if (io_min && io_opt && io_min > io_opt) throw Error("--io-min supera --io-opt");
+    if (pos.size() != 1) { fprintf(stderr, "uso: mkfs.hyperfs [--dup-meta] [-L etichetta] [-s MiB] [--io-min N] [--io-opt N] <immagine|dispositivo>\n"); return 2; }
     // sicurezza: su un dispositivo a blocchi l'utente deve passarlo esplicitamente e non deve essere montato
     create_image(pos[0], size_mb << 20);
     Image img(pos[0], true);
-    VolumeOptions o; o.label = label; o.slack_blocks = 0; o.dup_meta = dup;
+    VolumeOptions o; o.label = label; o.slack_blocks = 0; o.dup_meta = dup; o.io_min = io_min; o.io_opt = io_opt;
     Builder b(img, o);
     b.put_inode(HFS_ROOT_INO, new_inode(S_IFDIR | 0755, 0, 0, 2));
     b.finish();
     printf("creato volume HyperFS: %llu blocchi da 4 KiB\n", (unsigned long long)img.size_blocks());
+    hfs_super_block sb;
+    img.read_bytes(0, &sb, sizeof sb);
+    if (sb.profile.min_io_size || sb.profile.optimal_io_size)
+        printf("I/O del supporto: minimo %u byte, ottimale %u byte\n", unsigned(sb.profile.min_io_size), unsigned(sb.profile.optimal_io_size));
+    if (unsigned w = unsigned(sb.profile.io_window))
+        printf("finestre apprese: lettura %u blocchi, scrittura %u blocchi (0 = mai misurata)\n",
+               (w & 0xff) ? 1u << ((w & 0xff) - 1) : 0u, ((w >> 8) & 0xff) ? 1u << (((w >> 8) & 0xff) - 1) : 0u);
     return 0;
 }
 
@@ -431,9 +451,9 @@ struct Fsck {
                 if (pe.kind != HFS_EXT_PACKED || !pe.nrefs || pe.nrefs > HFS_PACKED_MAX_REFS || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) { err("elemento STAGE di " + std::to_string(k.objectid) + ": lunghezza errata"); break; }
                 std::vector<hfs_packed_ref> v(pe.nrefs);
                 std::memcpy(v.data(), d.data() + sizeof pe, pe.nrefs * sizeof(hfs_packed_ref));
-                u64 sum = 0; for (auto& r : v) { sum += r.len; if (r.len & HFS_SEQ_FLAG) err("elemento STAGE di " + std::to_string(k.objectid) + ": contiene una sequenza"); }
+                u64 sum = 0; for (auto& r : v) { sum += r.len & ~HFS_SEQ_FLAG; }
                 if (sum != pe.len) err("elemento STAGE di " + std::to_string(k.objectid) + ": len diversa dalla somma dei chunk");
-                for (auto& r : v) chunk_refs[r.id]++;
+                for (auto& r : v) { if (r.len & HFS_SEQ_FLAG) seq_cnt[r.id]++; else chunk_refs[r.id]++; }
                 staged[k.objectid].push_back({k.offset, std::move(v)});
                 break;
             }
@@ -453,7 +473,7 @@ struct Fsck {
             case HFS_SEQ_ITEM: {
                 if (k.objectid != HFS_CHUNK_OBJ || !k.offset || d.size() < sizeof(hfs_seq_item)) { err("elemento SEQ malformato"); break; }
                 Seq sq; std::memcpy(&sq.h, d.data(), sizeof sq.h);
-                if (sq.h.nrefs < 2 || sq.h.nrefs > HFS_SEQ_MAX_REFS || d.size() != sizeof sq.h + u64(sq.h.nrefs) * sizeof(hfs_packed_ref)) { err("sequenza " + std::to_string(k.offset) + ": lunghezza errata"); break; }
+                if (sq.h.nrefs < (sq.h.enc ? 1u : 2u) || sq.h.nrefs > HFS_SEQ_MAX_REFS || d.size() != sizeof sq.h + u64(sq.h.nrefs) * sizeof(hfs_packed_ref)) { err("sequenza " + std::to_string(k.offset) + ": lunghezza errata"); break; }
                 sq.refs.resize(sq.h.nrefs);
                 std::memcpy(sq.refs.data(), d.data() + sizeof sq.h, sq.h.nrefs * sizeof(hfs_packed_ref));
                 for (auto& r : sq.refs) { if (r.len & HFS_SEQ_FLAG) seq_cnt[r.id]++; else chunk_refs[r.id]++; }
@@ -526,7 +546,12 @@ struct Fsck {
                     for (auto& [off, refs] : staged[ino]) {
                         if (off != pos) err(w + ": elementi STAGE non contigui (offset " + std::to_string(off) + " invece di " + std::to_string(pos) + ")");
                         for (auto& r : refs) {
-                            pos += r.len;
+                            pos += r.len & ~HFS_SEQ_FLAG;
+                            if (r.len & HFS_SEQ_FLAG) {
+                                auto q = seqs.find(r.id);
+                                if (q == seqs.end() || !q->second.h.enc || q->second.h.len != (r.len & ~HFS_SEQ_FLAG)) err(w + ": STAGE: nodo con codec errato " + std::to_string(r.id));
+                                continue;
+                            }
                             auto c = chunks.find(r.id);
                             if (c == chunks.end()) { err(w + ": STAGE: riferimento a un chunk inesistente " + std::to_string(r.id)); continue; }
                             if (c->second.raw_len != r.len) err(w + ": STAGE: lunghezza del riferimento diversa da quella del chunk " + std::to_string(r.id));
@@ -629,6 +654,11 @@ struct Fsck {
                         if (c == chunks.end()) { err(w + ": figlio chunk inesistente " + std::to_string(r.id)); continue; }
                         if (c->second.raw_len != r.len) err(w + ": lunghezza del figlio chunk " + std::to_string(r.id) + " diversa");
                     }
+                }
+                if (sq.h.enc) {
+                    if (!(sb.feat_incompat & HFS_INCOMPAT_CODEC)) err(w + ": nodo con codec ma il volume non dichiara la feature");
+                    if (sq.h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(sq.h.width, sq.h.eol) || sum > HFS_ENC_MAX_DECODED || depth) err(w + ": nodo con codec non valido");
+                    else sum = hfs_b64_len(sum, sq.h.width, sq.h.eol);
                 }
                 if (sum != sq.h.len) err(w + ": len " + std::to_string(sq.h.len) + " diversa dalla somma dei figli " + std::to_string(sum));
                 if (sq.h.depth != depth + 1 || sq.h.depth > HFS_SEQ_MAX_DEPTH) err(w + ": profondita' " + std::to_string(sq.h.depth) + " invece di " + std::to_string(depth + 1));
@@ -800,6 +830,7 @@ static int cmd_dump(std::vector<std::string> a) {
         } else if (k.type == HFS_SEQ_ITEM && d.size() >= sizeof(hfs_seq_item)) {
             hfs_seq_item h; std::memcpy(&h, d.data(), sizeof h);
             printf("  SEQ refs=%u figli=%u len=%llu profondita'=%u", h.refs, h.nrefs, (unsigned long long)h.len, h.depth);
+            if (h.enc) printf(" codec=%u riga=%u fine_riga=%u", h.enc, h.width, h.eol);
         } else if (k.type == HFS_STAGE_ITEM && d.size() >= 16) {
             hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
             printf("  STAGE (archiviazione a campate) len=%llu chunk=%u", (unsigned long long)pe.len, pe.nrefs);

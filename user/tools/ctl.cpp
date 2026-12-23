@@ -30,7 +30,7 @@ static int usage() {
         "uso: hyperfs-ctl <punto-di-montaggio> <comando> ...\n"
         "  info | telemetry on|off | events [da] | stats <file> | class <file> <n>\n"
         "  swap <file> <file-appoggio> | promote <file> | drop-cache <file>\n"
-        "  pack [--no-dict] <file> | unpack <file>     archiviazione/ripristino (foglia PACKED)\n"
+        "  pack [--no-dict] [--base64] <file> | unpack <file>  archiviazione/ripristino (foglia PACKED)\n"
         "  refs <file> [-v] | seq-factor <file> <inizio> <n> [seq]   riferimenti di primo livello / fattorizzazione in sequenza\n"
         "  dict-train <etichetta> <file>...   addestra e registra un dizionario (campioni a misura di chunk)\n"
         "  scrub [--snapshot <id>] [--step <blocchi>]\n        quota-set user|group <id> <blk-soft> <blk-hard> <ino-soft> <ino-hard> | quota-get user|group <id> | quota-report\n        tree-layout [--apply [--batch N]]   frammentazione delle foglie del B-tree / riordino fisico\n        dict-add <file-dizionario> [etichetta] [nodo-numa] | dict-list | dict-del <id> | dict-get <id> <file>\n"
@@ -94,14 +94,20 @@ int main(int argc, char** argv) try {
         auto ino = Control::ino_of(path(3));
         c.swap_leaf(ino, c.stats(ino).gen, Control::ino_of(path(4)));
     } else if (cmd == "pack") {
-        bool nodict = path(3) == "--no-dict";
-        std::string f = path(nodict ? 4 : 3);
+        int at = 3;
+        bool nodict = false, base64 = false;
+        for (;; at++) {
+            if (path(at) == "--no-dict") nodict = true;
+            else if (path(at) == "--base64") base64 = true;
+            else break;
+        }
+        std::string f = path(at);
         std::unique_ptr<DictSet> ds;
         if (!nodict) ds = DictSet::load(c);
         uint64_t span = 16u << 20;
         if (const char* e = getenv("HYPERFS_PACK_SPAN_KB")) span = strtoull(e, nullptr, 0) << 10;     // prove: campate piccole
         auto ino = Control::ino_of(f);
-        auto r = pack_file(c, f, ino, ds.get(), span);
+        auto r = pack_file(c, f, ino, ds.get(), span, 3, 0.05, {}, false, base64);
         printf("archiviato: %zu chunk (%u nuovi, %u gia' presenti), %llu byte di file, %llu byte nuovi memorizzati, %u campate\n", r.chunks,
                r.new_chunks, r.dedup_chunks, (unsigned long long)r.file_bytes, (unsigned long long)r.stored_bytes, r.spans);
     } else if (cmd == "snap-create") {

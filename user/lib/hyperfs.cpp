@@ -1,4 +1,6 @@
 #include "hyperfs.hpp"
+#include <cstdio>
+#include <sys/sysmacros.h>
 #include <zstd.h>
 #include <blake3.h>
 
@@ -63,6 +65,28 @@ Image::Image(const std::string& path, bool writable) {
     } else {
         size_blocks_ = u64(st.st_size) / HFS_BLOCK_SIZE;
     }
+}
+hfs_device_profile Image::device_profile() const {
+    hfs_device_profile p{};
+    struct stat st{};
+    if (fstat(fd_, &st) < 0 || !S_ISBLK(st.st_mode)) return p;
+    unsigned int v = 0;
+    unsigned short rot = 0;
+    if (ioctl(fd_, BLKIOMIN, &v) == 0) p.min_io_size = v;
+    if (ioctl(fd_, BLKIOOPT, &v) == 0) p.optimal_io_size = v;
+    if (ioctl(fd_, BLKPBSZGET, &v) == 0) p.physical_block_size = v;
+    if (ioctl(fd_, BLKROTATIONAL, &rot) == 0) p.rotational = rot;
+    // la granularita' di discard non ha un ioctl: si legge da sysfs (le partizioni usano la coda del disco)
+    std::string dev = "/sys/dev/block/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
+    for (const char* q : {"/queue/discard_granularity", "/../queue/discard_granularity"}) {
+        if (FILE* f = fopen((dev + q).c_str(), "r")) {
+            unsigned long long g = 0;
+            if (fscanf(f, "%llu", &g) == 1) p.discard_granularity = u32(g);
+            fclose(f);
+            break;
+        }
+    }
+    return p;
 }
 Image::~Image() { if (fd_ >= 0) ::close(fd_); }
 
@@ -332,8 +356,22 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                     auto sd = get(Key{HFS_CHUNK_OBJ, HFS_SEQ_ITEM, r.id});
                     if (!sd || sd->size() < sizeof(hfs_seq_item)) throw Error("sequenza " + std::to_string(r.id) + " mancante");
                     hfs_seq_item h; std::memcpy(&h, sd->data(), sizeof h);
-                    if (h.nrefs < 2 || sd->size() != sizeof h + u64(h.nrefs) * sizeof(hfs_packed_ref) || h.len != len) throw Error("sequenza " + std::to_string(r.id) + " incoerente");
+                    if (h.nrefs < (h.enc ? 1u : 2u) || sd->size() != sizeof h + u64(h.nrefs) * sizeof(hfs_packed_ref) || h.len != len) throw Error("sequenza " + std::to_string(r.id) + " incoerente");
                     u64 start = pos;
+                    if (h.enc) {                        // contenuto decodificato dei figli, poi ricodifica
+                        if (h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(h.width, h.eol)) throw Error("sequenza " + std::to_string(r.id) + ": codec sconosciuto");
+                        Bytes dec;
+                        for (u32 j = 0; j < h.nrefs; j++) {
+                            hfs_packed_ref c; std::memcpy(&c, sd->data() + sizeof h + j * sizeof c, sizeof c);
+                            Bytes raw = read_chunk(c.id);
+                            if (raw.size() != c.len || dec.size() + raw.size() > HFS_ENC_MAX_DECODED) throw Error("sequenza " + std::to_string(r.id) + ": figlio errato");
+                            dec.insert(dec.end(), raw.begin(), raw.end());
+                        }
+                        if (hfs_b64_len(dec.size(), h.width, h.eol) != len) throw Error("sequenza " + std::to_string(r.id) + ": lunghezza codificata errata");
+                        hfs_b64_encode(dec.data(), dec.size(), h.width, h.eol, out.data() + pos);
+                        pos += len;
+                        return;
+                    }
                     for (u32 j = 0; j < h.nrefs; j++) {
                         hfs_packed_ref c; std::memcpy(&c, sd->data() + sizeof h + j * sizeof c, sizeof c);
                         put(c, depth + 1);
@@ -605,6 +643,13 @@ void Builder::finish() {
     sb.total_blocks = total; sb.used_blocks = next_block_ + mirrors_; sb.gen = gen;
     if (opt_.dup_meta) sb.feat_incompat |= HFS_INCOMPAT_DUPMETA;
     sb.root_blocknr = level[0].blocknr; sb.root_gen = gen; sb.next_ino = next_ino_; sb.ctime_ns = now_ns();
+    sb.profile = img_.device_profile();
+    if (opt_.io_min) sb.profile.min_io_size = u32(opt_.io_min);
+    if (opt_.io_opt) sb.profile.optimal_io_size = u32(opt_.io_opt);
+    // valori incoerenti (non potenze di 2, sotto il blocco, ottimale sotto il minimo): si registrano come non noti
+    auto usable = [](u32 v) { return v >= HFS_BLOCK_SIZE && !(v & (v - 1)); };
+    if (!usable(sb.profile.min_io_size)) sb.profile.min_io_size = 0;
+    if (!usable(sb.profile.optimal_io_size) || sb.profile.optimal_io_size < sb.profile.min_io_size) sb.profile.optimal_io_size = 0;
     std::memcpy(sb.uuid, uuid_, 16);
     std::memcpy(sb.label, opt_.label.data(), std::min<size_t>(opt_.label.size(), sizeof sb.label - 1));
     Bytes raw(HFS_BLOCK_SIZE, 0);

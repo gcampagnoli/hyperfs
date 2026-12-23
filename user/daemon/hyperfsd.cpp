@@ -26,6 +26,8 @@
 #include "policy.hpp"
 #include "throttle.hpp"
 #include "dicttrain.hpp"
+#include "cluster.hpp"
+#include "registry.hpp"
 #include "packer.hpp"
 #include "resources.hpp"
 #include "membudget.hpp"
@@ -77,6 +79,9 @@ struct Config {
     std::string numa = "off";       // off | auto | <nodo>
     bool numa_dicts = false;        // dizionari partizionati per nodo NUMA (con numa_replicas del modulo > 0)
     Mode dict_train = Mode::Sim;    // addestramento automatico dei dizionari (apply: li crea nel volume)
+    bool base64 = false;            // archiviazione: i tratti base64 si memorizzano decodificati
+    std::string identify;           // cartella dei plugin di formato: con un valore si classifica il contenuto dei file inattivi
+    Mode dict_cluster = Mode::Off;  // dizionari da k-means + zstd iterativo (sim: solo confronto nel log; apply: li crea se conviene)
     unsigned dict_partitions = 4, dict_max = 16;
     uint64_t dict_min_bytes = 1 << 20;        // candidati minimi per addestrare
     uint64_t dict_retrain_bytes = 256ull << 20;  // dati archiviati dall'ultimo addestramento prima di ripeterlo
@@ -238,6 +243,9 @@ private:
     Config cfg_;
     Control ctl_;
     std::unique_ptr<DictSet> dicts_;
+    std::unique_ptr<fmt::Registry> formats_;
+    std::set<uint64_t> identified_;
+    fmt::Totals fmt_files_, fmt_parts_;
     uint64_t since_train_ = UINT64_MAX;     // byte archiviati dall'ultimo addestramento (MAX = mai addestrato)
     size_t dicts_sig_ = 0;
     Throttle th_;
@@ -411,7 +419,7 @@ private:
             log("SIMULA dedup di %s: incomprimibile, %.0f%% dei %llu byte esiste gia' o in altri file: si archivierebbe a chunk RAW", t.path.c_str(), pct, (unsigned long long)total);
             return false;
         }
-        auto r = pack_file(ctl_, t.path, ino, nullptr, span, 3, 0.05, [&] { th_.checkpoint(); }, true);
+        auto r = pack_file(ctl_, t.path, ino, nullptr, span, 3, 0.05, [&] { th_.checkpoint(); }, true, cfg_.base64);
         for (uint64_t id : d.ids) known_ids_.insert(id);
         dd_.erase(ino); dd_ver_++;
         log("DEDUP %s [incomprimibile]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati (chunk RAW)", t.path.c_str(),
@@ -451,7 +459,7 @@ private:
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
             // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
             // pack_file la rilegge dopo la prima campata. Se un'applicazione scrive nel frattempo il kernel lo vede (EILSEQ/ESTALE).
-            auto r = pack_file(ctl_, t.path, ino, dicts(), span, 3, 0.05, [&] { th_.checkpoint(); });
+            auto r = pack_file(ctl_, t.path, ino, dicts(), span, 3, 0.05, [&] { th_.checkpoint(); }, false, cfg_.base64);
             if (since_train_ != UINT64_MAX) since_train_ += r.file_bytes;
             log("ARCHIVIATO %s [%s]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati%s", t.path.c_str(),
                 kind_name(t.st.kind), (unsigned long long)r.file_bytes, r.chunks, r.new_chunks, r.dedup_chunks,
@@ -499,6 +507,9 @@ private:
                 tot += s.size;
             });
             if (tot < cfg_.dict_min_bytes) return;
+            uint64_t cluster_budget = TrainCfg{}.budget;
+            if (cfg_.max_mem_mb) cluster_budget = std::min<uint64_t>(cluster_budget, ((uint64_t)cfg_.max_mem_mb << 20) / 4);
+            if (cfg_.dict_cluster != Mode::Off && cluster_train(items, cluster_budget, limit - have)) { since_train_ = 0; return; }
             TrainCfg tc; unsigned nn = cfg_.numa_dicts ? (unsigned)res::numa_node_count() : 1;
             tc.partitions = (unsigned)std::min<size_t>(std::max(cfg_.dict_partitions, nn), limit - have); tc.cap = cap; tc.min_gain = cfg_.dict_min_gain;
             if (cfg_.max_mem_mb) tc.budget = std::min<uint64_t>(tc.budget, ((uint64_t)cfg_.max_mem_mb << 20) / 4);
@@ -515,6 +526,65 @@ private:
             }
             since_train_ = 0;
         } catch (const std::exception& e) { log("addestramento dei dizionari non riuscito: %s", e.what()); since_train_ = 0; }
+    }
+
+    // Raggruppamento dei chunk (cluster.hpp) sui candidati dell'addestramento, confrontato con le partizioni di oggi sugli
+    // stessi chunk di verifica. Con apply crea i dizionari, e dice di si', solo se il risparmio atteso su tutti i candidati
+    // supera i byte di dizionario in piu' e se c'e' posto per tutti: altrimenti si addestra come sempre.
+    bool cluster_train(std::vector<res::PartItem> items, uint64_t budget, size_t room) {
+        std::sort(items.begin(), items.end(), [](auto& a, auto& b) { return a.path < b.path; });
+        uint64_t tot = 0;
+        for (auto& i : items) tot += i.size;
+        size_t stride = tot > budget ? (size_t)(tot / budget) + 1 : 1;
+        std::vector<std::vector<uint8_t>> data;
+        std::vector<std::string> keys;
+        std::vector<uint64_t> sizes;
+        auto tick = [&] { th_.checkpoint(); };
+        for (size_t k = 0; k < items.size(); k += stride) {
+            tick();
+            std::vector<uint8_t> c;
+            try { c = read_whole(items[k].path); } catch (const std::exception&) { continue; }
+            if (c.empty()) continue;
+            keys.push_back(items[k].key);
+            sizes.push_back(c.size());
+            data.push_back(std::move(c));
+        }
+        std::vector<std::string_view> views;
+        for (auto& f : data) views.emplace_back((const char*)f.data(), f.size());
+        clu::Corpus co = clu::make_corpus(views, tick);
+        if (!clu::enough(co)) { log("raggruppamento: saltato (%zu chunk di addestramento, %zu di verifica: troppo pochi)", co.train.size(), co.test.size()); return false; }
+        std::vector<int> one(co.cs.size(), 0);
+        auto eval = [&](const clu::Dicts& ds) { tick(); return (unsigned long long)clu::eval_test(co, ds, nullptr, tick); };
+        auto train = [&](const std::vector<int>& lab, int groups) { tick(); return clu::train_dicts(co.cs, co.train, lab, groups); };
+        const int parts = (int)std::clamp<unsigned>(cfg_.dict_partitions, 1, clu::K);
+        auto plain = eval(clu::Dicts{});
+        auto single = eval(train(one, 1));
+        auto today_ds = train(clu::labels_by_file(co, keys, sizes, parts), parts);
+        auto today = eval(today_ds);
+        auto km = clu::kmeans(co.cs, co.train);
+        auto kmeans = eval(train(km, clu::K));
+        auto best = train(clu::refine(co, km, tick), clu::K);
+        auto iter = eval(best);
+        log("raggruppamento: %zu file, %zu chunk di verifica (%llu byte); compressi: senza dizionario %llu, uno solo %llu, "
+            "partizioni di oggi (%d, %zu byte di dizionari) %llu, k-means %llu, k-means + iterativo (%zu byte di dizionari) %llu",
+            data.size(), co.test.size(), (unsigned long long)co.test_raw, plain, single, parts, today_ds.bytes, today, kmeans, best.bytes, iter);
+        if (cfg_.dict_cluster != Mode::Apply || cfg_.dict_train != Mode::Apply) return false;
+        const double saved = ((double)today - (double)iter) / (double)co.test_raw * (double)tot;       // stimato su tutti i candidati
+        const double extra = (double)best.bytes - (double)today_ds.bytes;
+        if (room < (size_t)clu::K || iter >= plain || saved <= extra) {
+            log("raggruppamento non applicato: risparmio atteso %.0f byte, dizionari in piu' %.0f byte, posto per %zu dizionari", saved, extra, room);
+            return false;
+        }
+        const std::string base = "clu-" + std::to_string((long long)time(nullptr));
+        unsigned made = 0;
+        for (size_t g = 0; g < best.raw.size(); g++) {
+            if (best.raw[g].empty()) continue;
+            tick();
+            auto r = ctl_.dict_add(best.raw[g], base + "-g" + std::to_string(g + 1), -1);
+            if (!r.existed) made++;
+        }
+        log("ADDESTRATI %u dizionari da raggruppamento (risparmio atteso %.0f byte, dizionari in piu' %.0f byte)", made, saved, extra);
+        return true;
     }
 
     // Toglie lo stato dei file cancellati (e aggiorna il percorso di quelli rinominati): altrimenti cresce senza limite.
@@ -598,6 +668,7 @@ private:
         });
         if (cfg_.groups != Mode::Off) phase("gruppi", [&] { groups_report(); });
         if (cfg_.compact != Mode::Off) phase("compattamento", [&] { maybe_compact(); });
+        if (!cfg_.identify.empty()) phase("classificazione", [&] { maybe_identify(); });
         if (cfg_.relayout != Mode::Off) phase("riordino", [&] { maybe_relayout(); });
         if (cfg_.seqdedup != Mode::Off) phase("dedup-gerarchica", [&] { maybe_seqdedup(); });
         if (cfg_.treelayout != Mode::Off) maybe_treelayout();
@@ -749,6 +820,37 @@ private:
     }
 
     // Compattamento dei segmenti PACKED: a fine periodo, un po' alla volta e con la stessa cortesia delle altre operazioni.
+    // Classifica, a fette e solo tra i file inattivi, il contenuto non ancora visto: tipo dall'intestazione e tipi dei
+    // tratti codificati al suo interno. Per ora si registra soltanto: nessun file cambia.
+    void maybe_identify() {
+        if (!formats_) {
+            formats_ = std::make_unique<fmt::Registry>();
+            for (auto& n : formats_->load(cfg_.identify)) log("%s", n.c_str());
+        }
+        std::vector<std::pair<uint64_t, std::string>> todo;
+        files_.for_each([&](uint64_t ino, Tracked& t) {
+            if (todo.size() < 4096 && t.st.idle >= 1 && !t.st.cur_hits && t.st.size && t.st.size <= (16u << 20) && !identified_.count(ino)) todo.emplace_back(ino, t.path);
+        });
+        uint64_t done = 0, bytes = 0;
+        for (auto& [ino, path] : todo) {
+            th_.checkpoint();
+            if (bytes >= (256u << 20)) break;                      // tetto per periodo
+            try {
+                auto c = read_whole(path);
+                formats_->classify(c.data(), c.size(), fmt_files_, fmt_parts_);
+                bytes += c.size(), done++;
+            } catch (const std::exception&) {}
+            identified_.insert(ino);
+        }
+        if (!done) return;
+        auto line = [](const fmt::Totals& t) {
+            std::string s;
+            for (auto& [k, v] : t) s += " " + k + "=" + std::to_string(v.files) + "/" + std::to_string(v.bytes);
+            return s;
+        };
+        log("classificazione (file/byte):%s; tratti interni:%s", line(fmt_files_).c_str(), line(fmt_parts_).c_str());
+    }
+
     void maybe_compact() {
         try {
             CompactOpts o; o.min_dead = cfg_.compact_min_dead; o.max_seg = cfg_.compact_max_seg; o.dry = cfg_.compact == Mode::Sim;
@@ -897,7 +999,7 @@ static int usage() {
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
         "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB (tetto operativo, 512; 0 = nessuno)  --max-mem-file FILE (MiB riletti a ogni periodo)  --state-dir DIR (fette dello stato se non sta nel tetto, /var/tmp)  --numa off|auto|NODO  --numa-dicts on|off\n"
-        "  --dict-train off|sim|apply  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
+        "  --dict-train off|sim|apply  --dict-cluster off|sim|apply  --identify CARTELLA-PLUGIN  --base64 on|off  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
         "  --pack-span-mb MB (campata di archiviazione, predefinito 16; i file grandi si archiviano a pezzi, senza limite di dimensione)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
@@ -953,6 +1055,9 @@ int main(int argc, char** argv) try {
         else if (o == "--window") c.pol.window = (unsigned)atoi(need().c_str());
         else if (o == "--min-size") c.pol.min_size = strtoull(need().c_str(), nullptr, 0);
         else if (o == "--dict-train") c.dict_train = parse_mode(need());
+        else if (o == "--dict-cluster") c.dict_cluster = parse_mode(need());
+        else if (o == "--identify") c.identify = need();
+        else if (o == "--base64") c.base64 = std::string(need()) == "on";
         else if (o == "--dict-partitions") c.dict_partitions = (unsigned)std::max(1, atoi(need().c_str()));
         else if (o == "--dict-max") c.dict_max = (unsigned)atoi(need().c_str());
         else if (o == "--dict-min-kb") c.dict_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;

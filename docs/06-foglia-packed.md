@@ -556,3 +556,11 @@ doppi; entrambe le copie di un nodo rovinate → montaggio rifiutato senza crash
 raddoppiate (tempi non misurati). Il superblocco era già doppio.
 **Limiti.** Una sola copia in più sullo stesso disco: non copre il guasto del disco né i blocchi dati. Un nodo mai riletto resta
 rovinato su disco finché non passa lo scrub. Non si converte un volume esistente (si reimporta).
+
+## Taglio medio di 8 KiB (23 dicembre 2026)
+
+FastCDC ora usa 1 KiB / 8 KiB / 64 KiB (minimo, medio, massimo; prima 512 B / 4 KiB / 32 KiB). Il formato non cambia: i
+file archiviati col taglio vecchio si leggono, ma i loro chunk non si deduplicano con quelli nuovi. Sulla posta sintetica
+(20 000 messaggi, senza dizionari) la lettura a 8 thread passa da 78 a 69 centesimi e a 1 thread da 583 a 507, con spazio
+occupato quasi uguale. Le misure di questo documento e il raggruppamento dei dizionari (`PROTOTIPO-ottimizzazione.md`)
+precedenti a questa data usano 4 KiB e non sono state rifatte.
