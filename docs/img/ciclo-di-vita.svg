@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="400" viewBox="0 0 900 400" role="img" aria-label="Ciclo di vita di un file fra PLAIN e PACKED" font-family="Helvetica, Arial, sans-serif">
+<title>Ciclo di vita di un file fra PLAIN e PACKED</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
+<rect width="900" height="400" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Ciclo di vita di un file</text>
+<rect x="40" y="130" width="210" height="100" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="145.0" y="169.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">PLAIN</text>
+<text x="145.0" y="187.0" font-size="12" fill="#666666" text-anchor="middle">dove nasce ogni file</text>
+<text x="145.0" y="203.0" font-size="12" fill="#666666" text-anchor="middle">lettura e scrittura diretta</text>
+<rect x="345" y="130" width="210" height="100" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="450.0" y="169.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Candidato</text>
+<text x="450.0" y="187.0" font-size="12" fill="#666666" text-anchor="middle">inattivo, non aperto</text>
+<text x="450.0" y="203.0" font-size="12" fill="#666666" text-anchor="middle">non database, comprimibile</text>
+<rect x="650" y="130" width="210" height="100" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="755.0" y="169.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">PACKED</text>
+<text x="755.0" y="187.0" font-size="12" fill="#666666" text-anchor="middle">chunk zstd deduplicati</text>
+<text x="755.0" y="203.0" font-size="12" fill="#666666" text-anchor="middle">base64 decodificato</text>
+<path d="M250 180 L343 180" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="297" y="172" font-size="12" fill="#666666" text-anchor="middle">tempo in idle</text>
+<path d="M555 180 L648 180" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="602" y="172" font-size="12" fill="#666666" text-anchor="middle">verifica ok</text>
+<path d="M755 130 L755 82 L145 82 L145 128" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="450" y="74" font-size="12" fill="#666666" text-anchor="middle">scrittura, truncate, mmap scrivibile: il modulo ripristina subito</text>
+<path d="M720 230 L720 290 L180 290 L180 232" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="450" y="282" font-size="12" fill="#666666" text-anchor="middle">file letto di nuovo spesso: il demone ripristina</text>
+<rect x="345" y="312" width="210" height="56" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="450.0" y="337.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">INLINE</text>
+<text x="450.0" y="355.0" font-size="12" fill="#666666" text-anchor="middle">file piccolissimi, nell'albero</text>
+<text x="450" y="392" font-size="13" fill="#191919" text-anchor="middle">La foglia cambia le prestazioni, mai la semantica: ogni operazione funziona su ogni foglia.</text>
+</svg>

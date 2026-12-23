@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="332" viewBox="0 0 900 332" role="img" aria-label="Posta sintetica: confronto fra file system (file PLAIN)" font-family="Helvetica, Arial, sans-serif">
+<title>Posta sintetica: confronto fra file system (file PLAIN)</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
+<rect width="900" height="332" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
+<text x="24" y="32" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Posta sintetica: confronto fra file system (file PLAIN)</text>
+<text x="24" y="52" font-size="12" fill="#666666" text-anchor="start">20.000 messaggi, VM con 32 CPU; messaggi al secondo, più alto è meglio; ogni riquadro ha la sua scala</text>
+<rect x="24" y="66" width="12" height="12" rx="3" fill="#257de0" stroke="none"/>
+<text x="42" y="77" font-size="12" fill="#191919" text-anchor="start">HyperFS</text>
+<rect x="114.4" y="66" width="12" height="12" rx="3" fill="#f47230" stroke="none"/>
+<text x="132.4" y="77" font-size="12" fill="#191919" text-anchor="start">ext4</text>
+<rect x="183.2" y="66" width="12" height="12" rx="3" fill="#00b894" stroke="none"/>
+<text x="201.2" y="77" font-size="12" fill="#191919" text-anchor="start">XFS</text>
+<rect x="244.79999999999998" y="66" width="12" height="12" rx="3" fill="#f2a600" stroke="none"/>
+<text x="262.79999999999995" y="77" font-size="12" fill="#191919" text-anchor="start">Btrfs</text>
+<text x="124.5" y="110" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">consegna (cp + sync)</text>
+<line x1="26.0" y1="288" x2="223.0" y2="288" stroke="#c9c9c9"/>
+<path d="M31.0 288V215.19449009858707Q31.0 211.19449009858707 35.0 211.19449009858707H71.75Q75.75 211.19449009858707 75.75 215.19449009858707V288z" fill="#257de0"><title>HyperFS, : 12k</title></path>
+<text x="53.375" y="207.19449009858707" font-size="11" fill="#191919" text-anchor="middle">12k</text>
+<path d="M77.75 288V148.86274509803923Q77.75 144.86274509803923 81.75 144.86274509803923H118.5Q122.5 144.86274509803923 122.5 148.86274509803923V288z" fill="#f47230"><title>ext4, : 23k</title></path>
+<text x="100.125" y="140.86274509803923" font-size="11" fill="#191919" text-anchor="middle">23k</text>
+<path d="M124.5 288V216.12031297316744Q124.5 212.12031297316744 128.5 212.12031297316744H165.25Q169.25 212.12031297316744 169.25 216.12031297316744V288z" fill="#00b894"><title>XFS, : 12k</title></path>
+<text x="146.875" y="208.12031297316744" font-size="11" fill="#191919" text-anchor="middle">12k</text>
+<path d="M171.25 288V177.4939749473072Q171.25 173.4939749473072 175.25 173.4939749473072H212.0Q216.0 173.4939749473072 216.0 177.4939749473072V288z" fill="#f2a600"><title>Btrfs, : 18k</title></path>
+<text x="193.625" y="169.4939749473072" font-size="11" fill="#191919" text-anchor="middle">18k</text>
+<text x="124.5" y="306" font-size="12" fill="#666666" text-anchor="middle"></text>
+<text x="341.5" y="110" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">lettura, 1 thread</text>
+<line x1="243.0" y1="288" x2="440.0" y2="288" stroke="#c9c9c9"/>
+<path d="M248.0 288V150.4232493760655Q248.0 146.4232493760655 252.0 146.4232493760655H288.75Q292.75 146.4232493760655 292.75 150.4232493760655V288z" fill="#257de0"><title>HyperFS, : 3.629</title></path>
+<text x="270.375" y="142.4232493760655" font-size="11" fill="#191919" text-anchor="middle">3.629</text>
+<path d="M294.75 288V148.86274509803923Q294.75 144.86274509803923 298.75 144.86274509803923H335.5Q339.5 144.86274509803923 339.5 148.86274509803923V288z" fill="#f47230"><title>ext4, : 3.669</title></path>
+<text x="317.125" y="140.86274509803923" font-size="11" fill="#191919" text-anchor="middle">3.669</text>
+<path d="M341.5 288V154.4025352850325Q341.5 150.4025352850325 345.5 150.4025352850325H382.25Q386.25 150.4025352850325 386.25 154.4025352850325V288z" fill="#00b894"><title>XFS, : 3.527</title></path>
+<text x="363.875" y="146.4025352850325" font-size="11" fill="#191919" text-anchor="middle">3.527</text>
+<path d="M388.25 288V164.54581309220333Q388.25 160.54581309220333 392.25 160.54581309220333H429.0Q433.0 160.54581309220333 433.0 164.54581309220333V288z" fill="#f2a600"><title>Btrfs, : 3.267</title></path>
+<text x="410.625" y="156.54581309220333" font-size="11" fill="#191919" text-anchor="middle">3.267</text>
+<text x="341.5" y="306" font-size="12" fill="#666666" text-anchor="middle"></text>
+<text x="558.5" y="110" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">lettura, 8 thread</text>
+<line x1="460.0" y1="288" x2="657.0" y2="288" stroke="#c9c9c9"/>
+<path d="M465.0 288V148.86274509803923Q465.0 144.86274509803923 469.0 144.86274509803923H505.75Q509.75 144.86274509803923 509.75 148.86274509803923V288z" fill="#257de0"><title>HyperFS, : 33k</title></path>
+<text x="487.375" y="140.86274509803923" font-size="11" fill="#191919" text-anchor="middle">33k</text>
+<path d="M511.75 288V148.86274509803923Q511.75 144.86274509803923 515.75 144.86274509803923H552.5Q556.5 144.86274509803923 556.5 148.86274509803923V288z" fill="#f47230"><title>ext4, : 33k</title></path>
+<text x="534.125" y="140.86274509803923" font-size="11" fill="#191919" text-anchor="middle">33k</text>
+<path d="M558.5 288V153.4789677308538Q558.5 149.4789677308538 562.5 149.4789677308538H599.25Q603.25 149.4789677308538 603.25 153.4789677308538V288z" fill="#00b894"><title>XFS, : 32k</title></path>
+<text x="580.875" y="145.4789677308538" font-size="11" fill="#191919" text-anchor="middle">32k</text>
+<path d="M605.25 288V153.4789677308538Q605.25 149.4789677308538 609.25 149.4789677308538H646.0Q650.0 149.4789677308538 650.0 153.4789677308538V288z" fill="#f2a600"><title>Btrfs, : 32k</title></path>
+<text x="627.625" y="145.4789677308538" font-size="11" fill="#191919" text-anchor="middle">32k</text>
+<text x="558.5" y="306" font-size="12" fill="#666666" text-anchor="middle"></text>
+<text x="775.5" y="110" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">lettura, 32 thread</text>
+<line x1="677.0" y1="288" x2="874.0" y2="288" stroke="#c9c9c9"/>
+<path d="M682.0 288V148.8627450980392Q682.0 144.8627450980392 686.0 144.8627450980392H722.75Q726.75 144.8627450980392 726.75 148.8627450980392V288z" fill="#257de0"><title>HyperFS, : 74k</title></path>
+<text x="704.375" y="140.8627450980392" font-size="11" fill="#191919" text-anchor="middle">74k</text>
+<path d="M728.75 288V158.73514614691084Q728.75 154.73514614691084 732.75 154.73514614691084H769.5Q773.5 154.73514614691084 773.5 158.73514614691084V288z" fill="#f47230"><title>ext4, : 69k</title></path>
+<text x="751.125" y="150.73514614691084" font-size="11" fill="#191919" text-anchor="middle">69k</text>
+<path d="M775.5 288V153.97575609340313Q775.5 149.97575609340313 779.5 149.97575609340313H816.25Q820.25 149.97575609340313 820.25 153.97575609340313V288z" fill="#00b894"><title>XFS, : 71k</title></path>
+<text x="797.875" y="145.97575609340313" font-size="11" fill="#191919" text-anchor="middle">71k</text>
+<path d="M822.25 288V148.8627450980392Q822.25 144.8627450980392 826.25 144.8627450980392H863.0Q867.0 144.8627450980392 867.0 148.8627450980392V288z" fill="#f2a600"><title>Btrfs, : 74k</title></path>
+<text x="844.625" y="140.8627450980392" font-size="11" fill="#191919" text-anchor="middle">74k</text>
+<text x="775.5" y="306" font-size="12" fill="#666666" text-anchor="middle"></text>
+</svg>

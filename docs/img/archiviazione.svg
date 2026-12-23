@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520" role="img" aria-label="Sequenza di archiviazione con verifica nel kernel" font-family="Helvetica, Arial, sans-serif">
+<title>Sequenza di archiviazione con verifica nel kernel</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
+<rect width="900" height="520" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Archiviazione: chi fa cosa</text>
+<rect x="120" y="56" width="220" height="44" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="230.0" y="83.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">hyperfsd / hyperfs-ctl</text>
+<rect x="560" y="56" width="220" height="44" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="670.0" y="83.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">modulo kernel</text>
+<line x1="230" y1="100" x2="230" y2="480" stroke="#c9c9c9" stroke-dasharray="4 4"/>
+<line x1="670" y1="100" x2="670" y2="480" stroke="#c9c9c9" stroke-dasharray="4 4"/>
+<rect x="40" y="118" width="380" height="40" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="230.0" y="143.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">1. taglia con FastCDC (media 8 KiB)</text>
+<rect x="40" y="166" width="380" height="40" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="230.0" y="191.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">2. impronta BLAKE3, compressione zstd</text>
+<path d="M232 232 L668 232" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="450" y="224" font-size="12" fill="#666666" text-anchor="middle">3. ioctl: chunk proposti + generazione del file</text>
+<rect x="480" y="248" width="380" height="40" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="670.0" y="273.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">4. file cambiato o aperto? rifiuta</text>
+<rect x="480" y="296" width="380" height="40" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="670.0" y="321.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">5. decomprime e confronta col file</text>
+<rect x="480" y="344" width="380" height="40" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="670.0" y="369.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">6. alloca tutte le run prima di modificare</text>
+<rect x="480" y="392" width="380" height="40" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="670.0" y="417.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">7. una sola transazione: PLAIN diventa PACKED</text>
+<path d="M668 456 L232 456" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="450" y="448" font-size="12" fill="#666666" text-anchor="middle">8. esito (in caso di errore il file resta com'era)</text>
+<text x="450" y="504" font-size="13" fill="#191919" text-anchor="middle">Un errore del demone può far rifiutare l'operazione, non corrompere un file.</text>
+</svg>

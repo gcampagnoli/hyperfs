@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520" role="img" aria-label="Formato PACKED: riferimenti, nodi di sequenza, chunk e segmenti" font-family="Helvetica, Arial, sans-serif">
+<title>Formato PACKED: riferimenti, nodi di sequenza, chunk e segmenti</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
+<rect width="900" height="520" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Come è fatto un file PACKED</text>
+<text x="24" y="66" font-size="13" fill="#666666" text-anchor="start">Il file (per esempio un messaggio con un allegato)</text>
+<rect x="24" y="76" width="210" height="40" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="129" y="101" font-size="13" fill="#191919" text-anchor="middle">intestazioni e testo</text>
+<rect x="236" y="76" width="450" height="40" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="461" y="101" font-size="13" fill="#191919" text-anchor="middle">allegato in base64</text>
+<rect x="688" y="76" width="188" height="40" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="782" y="101" font-size="13" fill="#191919" text-anchor="middle">coda</text>
+<text x="150" y="148" font-size="13" fill="#666666" text-anchor="start">Elenco di riferimenti del file (nel B-tree)</text>
+<rect x="70" y="170" width="120" height="46" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="130.0" y="198.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">rif. chunk</text>
+<rect x="394" y="170" width="134" height="46" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="461.0" y="198.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">rif. nodo</text>
+<rect x="722" y="170" width="120" height="46" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="782.0" y="198.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">rif. chunk</text>
+<path d="M129 116 L129 168" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M461 116 L461 168" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M782 116 L782 168" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="316" y="252" width="290" height="62" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="461.0" y="280.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Nodo con codec base64</text>
+<text x="461.0" y="298.0" font-size="12" fill="#666666" text-anchor="middle">larghezza riga, fine riga, lunghezza</text>
+<path d="M461 216 L461 250" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="624" y="278" font-size="12" fill="#666666" text-anchor="start">ricodifica i figli:</text>
+<text x="624" y="295" font-size="12" fill="#666666" text-anchor="start">torna identico</text>
+<rect x="250" y="352" width="134" height="46" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="317.0" y="380.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">chunk binario</text>
+<path d="M461 314 L317 350" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="394" y="352" width="134" height="46" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="461.0" y="380.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">chunk binario</text>
+<path d="M461 314 L461 350" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="538" y="352" width="134" height="46" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="605.0" y="380.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">chunk binario</text>
+<path d="M461 314 L605 350" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="40" y="352" width="150" height="46" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="115.0" y="380.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">chunk di testo</text>
+<rect x="710" y="352" width="150" height="46" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="785.0" y="380.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">chunk di testo</text>
+<path d="M115 216 L115 350" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M797 216 L797 350" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="24" y="438" width="852" height="44" rx="6" fill="#f4f4f4" stroke="#c9c9c9"/>
+<text x="450" y="465" font-size="13" fill="#191919" text-anchor="middle">Segmenti: run fino a 64 KiB in cui i chunk compressi sono accostati senza spazi</text>
+<path d="M115 398 L115 436" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M317 398 L317 436" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M461 398 L461 436" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M605 398 L605 436" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M785 398 L785 436" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="450" y="506" font-size="13" fill="#191919" text-anchor="middle">Un chunk identico in più file è memorizzato una volta sola (chiave BLAKE3, confronto byte per byte).</text>
+</svg>

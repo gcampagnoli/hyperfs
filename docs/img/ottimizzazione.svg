@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" role="img" aria-label="Livelli di ottimizzazione in idle" font-family="Helvetica, Arial, sans-serif">
+<title>Livelli di ottimizzazione in idle</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
+<rect width="900" height="330" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Cosa fa il demone quando il sistema è tranquillo</text>
+<rect x="24" y="66" width="148" height="92" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="98.0" y="101.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Classifica</text>
+<text x="98.0" y="119.0" font-size="12" fill="#666666" text-anchor="middle">tipo dalle</text>
+<text x="98.0" y="135.0" font-size="12" fill="#666666" text-anchor="middle">intestazioni</text>
+<rect x="198" y="66" width="148" height="92" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="272.0" y="101.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Decodifica</text>
+<text x="272.0" y="119.0" font-size="12" fill="#666666" text-anchor="middle">base64</text>
+<text x="272.0" y="135.0" font-size="12" fill="#666666" text-anchor="middle">(opzionale)</text>
+<path d="M172 112 L196 112" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="372" y="66" width="148" height="92" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="446.0" y="101.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Deduplica</text>
+<text x="446.0" y="119.0" font-size="12" fill="#666666" text-anchor="middle">chunk e</text>
+<text x="446.0" y="135.0" font-size="12" fill="#666666" text-anchor="middle">sequenze</text>
+<path d="M346 112 L370 112" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="546" y="66" width="148" height="92" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="620.0" y="101.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Dizionari</text>
+<text x="620.0" y="119.0" font-size="12" fill="#666666" text-anchor="middle">per gruppi di</text>
+<text x="620.0" y="135.0" font-size="12" fill="#666666" text-anchor="middle">file simili</text>
+<path d="M520 112 L544 112" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="720" y="66" width="148" height="92" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="794.0" y="101.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Riordina</text>
+<text x="794.0" y="119.0" font-size="12" fill="#666666" text-anchor="middle">compatta e avvicina</text>
+<text x="794.0" y="135.0" font-size="12" fill="#666666" text-anchor="middle">i file letti insieme</text>
+<path d="M694 112 L718 112" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="24" y="196" font-size="14" fill="#191919" text-anchor="start" font-weight="bold">Raggruppamento per i dizionari (--dict-cluster)</text>
+<rect x="24" y="212" width="188" height="66" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="118.0" y="242.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">MinHash / LSH</text>
+<text x="118.0" y="260.0" font-size="12" fill="#666666" text-anchor="middle">contenuti simili</text>
+<rect x="242" y="212" width="188" height="66" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="336.0" y="242.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">K-means sferico</text>
+<text x="336.0" y="260.0" font-size="12" fill="#666666" text-anchor="middle">gruppi statistici</text>
+<path d="M212 245 L240 245" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="460" y="212" width="188" height="66" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="554.0" y="242.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">zstd iterativo</text>
+<text x="554.0" y="260.0" font-size="12" fill="#666666" text-anchor="middle">raffina sul risparmio</text>
+<path d="M430 245 L458 245" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="678" y="212" width="188" height="66" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="772.0" y="242.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Mt-KaHyPar</text>
+<text x="772.0" y="260.0" font-size="12" fill="#666666" text-anchor="middle">località e condivisione</text>
+<path d="M648 245 L676 245" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="24" y="310" font-size="12" fill="#666666" text-anchor="start">LSH e Mt-KaHyPar per la disposizione sono nel prototipo fuori dal volume (hyperfs-layers); il demone usa k-means e zstd iterativo.</text>
+</svg>

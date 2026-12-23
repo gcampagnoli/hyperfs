@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-label="Architettura: spazio utente, modulo kernel e formato su disco" font-family="Helvetica, Arial, sans-serif">
+<title>Architettura: spazio utente, modulo kernel e formato su disco</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
+<rect width="900" height="560" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Architettura: il demone decide, il modulo verifica</text>
+<text x="876" y="58" font-size="12" fill="#666666" text-anchor="end" font-weight="bold">SPAZIO UTENTE (C++23)</text>
+<rect x="24" y="78" width="270" height="118" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="159.0" y="110.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">hyperfsd</text>
+<text x="159.0" y="128.0" font-size="12" fill="#666666" text-anchor="middle">osserva l'uso dei file</text>
+<text x="159.0" y="144.0" font-size="12" fill="#666666" text-anchor="middle">archivia, ripristina, riordina</text>
+<text x="159.0" y="160.0" font-size="12" fill="#666666" text-anchor="middle">addestra dizionari, compatta</text>
+<text x="159.0" y="176.0" font-size="12" fill="#666666" text-anchor="middle">in idle, con tetto di memoria</text>
+<rect x="315" y="78" width="270" height="118" rx="6" fill="#e9f2fd" stroke="#257de0"/>
+<text x="450.0" y="110.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Strumenti</text>
+<text x="450.0" y="128.0" font-size="12" fill="#666666" text-anchor="middle">hyperfs-ctl (volume montato)</text>
+<text x="450.0" y="144.0" font-size="12" fill="#666666" text-anchor="middle">mkfs, fsck, dump, rollback</text>
+<text x="450.0" y="160.0" font-size="12" fill="#666666" text-anchor="middle">import, export (offline)</text>
+<text x="450.0" y="176.0" font-size="12" fill="#666666" text-anchor="middle">hyperfs-formats</text>
+<rect x="606" y="78" width="270" height="118" rx="6" fill="#e3f7f2" stroke="#00b894"/>
+<text x="741.0" y="110.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Plugin di formato (.so)</text>
+<text x="741.0" y="128.0" font-size="12" fill="#666666" text-anchor="middle">riconoscono il contenuto</text>
+<text x="741.0" y="144.0" font-size="12" fill="#666666" text-anchor="middle">dalle intestazioni</text>
+<text x="741.0" y="160.0" font-size="12" fill="#666666" text-anchor="middle">headers, mp3</text>
+<text x="741.0" y="176.0" font-size="12" fill="#666666" text-anchor="middle">base64 integrato</text>
+<path d="M606 137 L590 137 L590 62 L159 62 L159 76" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)" stroke-dasharray="5 4"/>
+<path d="M130 196 L130 268" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="122" y="236" font-size="12" fill="#666666" text-anchor="end">ioctl</text>
+<path d="M190 268 L190 196" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="198" y="236" font-size="12" fill="#666666" text-anchor="start">eventi e contatori</text>
+<path d="M450 196 L450 268" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="458" y="236" font-size="12" fill="#666666" text-anchor="start">ioctl</text>
+<text x="876" y="258" font-size="12" fill="#666666" text-anchor="end" font-weight="bold">KERNEL (modulo hyperfs.ko, C)</text>
+<rect x="24" y="270" width="270" height="92" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="159.0" y="305.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">VFS</text>
+<text x="159.0" y="323.0" font-size="12" fill="#666666" text-anchor="middle">file, directory, mmap, xattr</text>
+<text x="159.0" y="339.0" font-size="12" fill="#666666" text-anchor="middle">quote, page cache</text>
+<rect x="315" y="270" width="270" height="92" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="450.0" y="305.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Foglie dei file</text>
+<text x="450.0" y="323.0" font-size="12" fill="#666666" text-anchor="middle">PLAIN (estensioni) e INLINE</text>
+<text x="450.0" y="339.0" font-size="12" fill="#666666" text-anchor="middle">PACKED (chunk zstd + base64)</text>
+<rect x="606" y="270" width="270" height="92" rx="6" fill="#fef0e8" stroke="#f47230"/>
+<text x="741.0" y="305.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Meccanismi comuni</text>
+<text x="741.0" y="323.0" font-size="12" fill="#666666" text-anchor="middle">B-tree copy-on-write, allocatore</text>
+<text x="741.0" y="339.0" font-size="12" fill="#666666" text-anchor="middle">commit, checksum, snapshot, scrub</text>
+<path d="M294 316 L313 316" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M585 316 L604 316" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M450 362 L450 418" fill="none" stroke="#666666" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="458" y="395" font-size="12" fill="#666666" text-anchor="start">blocchi da 4 KiB</text>
+<text x="876" y="408" font-size="12" fill="#666666" text-anchor="end" font-weight="bold">DISCO (formato proprio)</text>
+<rect x="24" y="420" width="164" height="80" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="106.0" y="457.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Superblocchi</text>
+<text x="106.0" y="475.0" font-size="12" fill="#666666" text-anchor="middle">due copie</text>
+<rect x="196" y="420" width="164" height="80" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="278.0" y="457.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">B-tree</text>
+<text x="278.0" y="475.0" font-size="12" fill="#666666" text-anchor="middle">inode, directory, indici</text>
+<rect x="368" y="420" width="164" height="80" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="450.0" y="457.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Dati PLAIN</text>
+<text x="450.0" y="475.0" font-size="12" fill="#666666" text-anchor="middle">con crc32c per blocco</text>
+<rect x="540" y="420" width="164" height="80" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="622.0" y="457.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Segmenti</text>
+<text x="622.0" y="475.0" font-size="12" fill="#666666" text-anchor="middle">chunk compressi</text>
+<rect x="712" y="420" width="164" height="80" rx="6" fill="#f4f4f4" stroke="#666666"/>
+<text x="794.0" y="457.0" font-size="14" fill="#191919" text-anchor="middle" font-weight="bold">Dizionari</text>
+<text x="794.0" y="475.0" font-size="12" fill="#666666" text-anchor="middle">zstd, max 32 KiB</text>
+<text x="450" y="534" font-size="13" fill="#191919" text-anchor="middle">Il modulo non si fida: ogni archiviazione proposta dal demone è ricostruita e confrontata byte per byte.</text>
+</svg>
