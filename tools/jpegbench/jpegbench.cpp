@@ -16,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -113,7 +114,7 @@ static Huff std_ac() {                              // tabella AC di luminanza s
     c.image_width = c.image_height = 8; c.input_components = 1; c.in_color_space = JCS_GRAYSCALE; jpeg_set_defaults(&c);
     Huff h; h.build(c.ac_huff_tbl_ptrs[0]->bits + 1, c.ac_huff_tbl_ptrs[0]->huffval); jpeg_destroy_compress(&c); return h;
 }
-struct Dict { bool full = false; unsigned w = 1; std::vector<Block> e; bool seq = false; std::vector<uint32_t> off; Bytes spec; };   // off: inizio voci (solo seq); spec: tabelle comuni (HS)
+struct Dict { bool full = false; unsigned w = 1; std::vector<Block> e; bool seq = false; std::vector<uint32_t> off; Bytes spec; bool romp = false; };   // off: inizio voci (solo seq); spec: tabelle comuni (HS)
 static size_t entries(const Dict& d) { return d.seq ? d.off.size() - 1 : d.e.size(); }
 static Bytes dict_bytes(const Dict& d, const Huff& std) {
     if (!d.spec.empty()) return d.spec;
@@ -241,6 +242,7 @@ static Dict build_dict(const std::vector<const std::string*>& paths, bool full, 
 
 #include "seq.hpp"
 #include "huff.hpp"
+#include "romp.hpp"
 
 static Bytes make_recipe(const Bytes& d, const Parsed& p, const Dict* dict, const Lookup* ids, bool classed, uint64_t* refs_out) {
     if (dict && dict->seq) return make_recipe_seq(d, p, *dict, *ids, refs_out);
@@ -284,7 +286,7 @@ static Bytes make_recipe(const Bytes& d, const Parsed& p, const Dict* dict, cons
 
 // ---------------------------------------------------------------- archivio
 // "JPB1" | dizionari | chunk | indice dei file | payload. Un solo file autonomo.
-enum Method : uint8_t { RAW = 0, RECIPE = 1, CHUNKS = 2, HUFF = 3 };
+enum Method : uint8_t { RAW = 0, RECIPE = 1, CHUNKS = 2, HUFF = 3, ROMP = 4 };
 struct Entry { std::string name; uint64_t size; Sha sh; uint8_t method; uint32_t dict; uint64_t off, len; };
 struct Account { uint64_t payload = 0, dicts = 0, chunk_data = 0, index = 0, total = 0, fallback_files = 0, fallback_bytes = 0, refs = 0, entries = 0, unsupported = 0, unsupported_bytes = 0; };
 
@@ -294,6 +296,7 @@ static Variant variant(const std::string& n) {
     if (n == "B1") v.kind = 1;
     else if (n == "H") v.kind = 8;
     else if (n == "HS") v.kind = 9;
+    else if (n == "R" || n == "R8") { v.kind = 10; v.block = n == "R" ? 20 : 8; }
     else if (n == "B2") v.kind = 2;
     else if (n == "B3-4k" || n == "B3-64k") { v.kind = 3; v.block = n == "B3-4k" ? 4096 : 65536; }
     else if (n == "D0") { v.kind = 4; v.scope = "none"; }
@@ -329,7 +332,7 @@ static void cmd_pack(const std::vector<Item>& items, const Variant& v, const std
     std::vector<Bytes> dictblob; std::vector<uint8_t> dictfull, dictw; std::vector<uint32_t> dictn;
     std::vector<Bytes> chunks; Account a; double t_dict = 0; std::mutex am;
 
-    auto add_dict = [&](const Dict& d) { Bytes b = dict_bytes(d, std); a.entries += entries(d); dictblob.push_back(std::move(b)); dictfull.push_back(!d.spec.empty() ? 3 : d.seq ? 2 : d.full); dictw.push_back(uint8_t(d.w)); dictn.push_back(uint32_t(entries(d))); return uint32_t(dictblob.size()); };
+    auto add_dict = [&](const Dict& d) { Bytes b = dict_bytes(d, std); a.entries += entries(d); dictblob.push_back(std::move(b)); dictfull.push_back(d.romp ? 4 : !d.spec.empty() ? 3 : d.seq ? 2 : d.full); dictw.push_back(uint8_t(d.w)); dictn.push_back(uint32_t(entries(d))); return uint32_t(dictblob.size()); };
     auto finish_file = [&](size_t i, const Bytes& d, Bytes&& r, uint32_t dict, uint64_t refs) {
         if (r.size() < d.size()) { payload[i] = std::move(r); method[i] = RECIPE; did[i] = dict; }
         else payload[i] = d;
@@ -370,6 +373,20 @@ static void cmd_pack(const std::vector<Item>& items, const Variant& v, const std
             if (r.size() >= d.size() || r == d) { payload[i] = std::move(d); return; }
             if (rebuild_huff(r.data(), r.data() + r.size(), sid ? &shared : nullptr) != d) throw std::runtime_error("ricostruzione diversa: id " + std::to_string(items[i].id));
             payload[i] = std::move(r); method[i] = HUFF; did[i] = sid;
+        });
+    } else if (v.kind == 10) {
+        std::vector<std::string> src; std::set<std::string> once;
+        if (dict_from) { for (auto& it : *dict_from) if (once.insert(it.sha).second) src.push_back(it.root + "/" + it.rel); }
+        else for (size_t i : uniq) src.push_back(path[i]);
+        auto td = Clock::now(); Dict d; d.romp = true; d.w = 0; d.spec = train_model(src, unsigned(v.block)); t_dict = secs(td);
+        auto model = load_model(d.spec.data(), d.spec.data() + d.spec.size()); uint32_t sid = add_dict(d);
+        parallel(uniq.size(), [&](size_t k, unsigned) {
+            size_t i = uniq[k]; Bytes f = read_file(path[i]); Parsed p;
+            if (!load_parsed(f, p)) { std::lock_guard g(am); a.unsupported++; a.unsupported_bytes += f.size(); payload[i] = f; return; }
+            Bytes r = make_recipe_romp(f, p, *model);
+            if (r.size() >= f.size() || r == f) { payload[i] = std::move(f); return; }
+            if (rebuild_romp(r.data(), r.data() + r.size(), *model) != f) throw std::runtime_error("ricostruzione diversa: id " + std::to_string(items[i].id));
+            payload[i] = std::move(r); method[i] = ROMP; did[i] = sid;
         });
     } else {
         // gruppi di ambito: tutta la raccolta, cartella, N MiB consecutivi o singolo file
@@ -459,7 +476,7 @@ static void cmd_pack(const std::vector<Item>& items, const Variant& v, const std
 }
 
 struct Archive {
-    int fd = -1; std::vector<Dict> dicts; std::vector<std::shared_ptr<Tables>> tables; std::vector<bool> bad; std::vector<std::pair<uint64_t, uint32_t>> chunks; std::vector<Entry> files; uint64_t base = 0, head_bytes = 0;
+    int fd = -1; std::vector<Dict> dicts; std::vector<std::shared_ptr<Tables>> tables; std::vector<std::shared_ptr<Model>> models; std::vector<bool> bad; std::vector<std::pair<uint64_t, uint32_t>> chunks; std::vector<Entry> files; uint64_t base = 0, head_bytes = 0;
     ~Archive() { if (fd >= 0) close(fd); }
     void open(const std::string& p, bool ignore_bad) {
         fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) throw std::runtime_error("archivio");
@@ -471,17 +488,21 @@ struct Archive {
     }
     void pread_all(uint8_t* b, size_t n, uint64_t off) const { while (n) { ssize_t r = pread(fd, b, n, off); if (r <= 0) throw std::runtime_error("lettura"); b += r; off += r; n -= r; } }
     void parse(const Bytes& h, bool ignore_bad) {
-        dicts.clear(); tables.clear(); bad.clear(); chunks.clear(); files.clear();
+        dicts.clear(); tables.clear(); models.clear(); bad.clear(); chunks.clear(); files.clear();
         const uint8_t* p = h.data(); const uint8_t* e = p + h.size();
         auto need = [&](size_t n) { if (size_t(e - p) < n) throw std::out_of_range("corto"); };
         auto vv = [&] { try { return get_v(p, e); } catch (const std::runtime_error&) { throw std::out_of_range("corto"); } };
         need(4); if (memcmp(p, "JPB1", 4)) throw std::runtime_error("formato"); p += 4;
         Huff std = std_ac();
         for (uint64_t n = vv(), k = 0; k < n; k++) {
-            need(2); Dict d; bool huf = p[0] == 3; d.seq = p[0] == 2; d.full = p[0] != 0; d.w = p[1]; p += 2; uint64_t ne = vv(), bl = vv(); need(bl + 32);
+            need(2); Dict d; bool huf = p[0] == 3, rom = p[0] == 4; d.seq = p[0] == 2; d.full = p[0] != 0; d.w = p[1]; p += 2; uint64_t ne = vv(), bl = vv(); need(bl + 32);
             bool ok = !memcmp(sha(p, bl).data(), p + bl, 32);
             if (!ok && !ignore_bad) throw std::runtime_error("dizionario " + std::to_string(k) + " corrotto (SHA-256)");
-            tables.emplace_back();
+            tables.emplace_back(); models.emplace_back();
+            if (rom) {
+                try { models.back() = load_model(p, p + bl); } catch (const std::exception&) { if (ok) throw; }
+                p += bl + 32; dicts.push_back(std::move(d)); bad.push_back(!ok); continue;
+            }
             if (huf) {
                 tables.back() = std::make_shared<Tables>();
                 try { load_tables(p, p + bl, *tables.back()); } catch (const std::exception&) { if (ok) throw; tables.back().reset(); }      // tabelle illeggibili: i file falliscono
@@ -513,6 +534,9 @@ struct Archive {
         else if (f.method == CHUNKS) {
             const uint8_t* p = pl.data(); const uint8_t* e = p + pl.size();
             while (p < e) { uint64_t id = get_v(p, e); if (id >= chunks.size()) throw std::runtime_error("chunk"); size_t at = o.size(); o.resize(at + chunks[id].second); pread_all(o.data() + at, chunks[id].second, head_bytes + chunks[id].first); rd += chunks[id].second; }
+        } else if (f.method == ROMP) {
+            if (!f.dict || f.dict > dicts.size() || !models[f.dict - 1]) throw std::runtime_error("modello");
+            o = rebuild_romp(pl.data(), pl.data() + pl.size(), *models[f.dict - 1]);
         } else if (f.method == HUFF) {
             if (f.dict > dicts.size() || (f.dict && !tables[f.dict - 1])) throw std::runtime_error("tabelle");
             o = rebuild_huff(pl.data(), pl.data() + pl.size(), f.dict ? tables[f.dict - 1].get() : nullptr);

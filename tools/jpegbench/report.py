@@ -5,7 +5,7 @@ import collections, csv, json, os, shutil, statistics, sys
 
 run, out = sys.argv[1], sys.argv[2]
 os.makedirs(out, exist_ok=True)
-VARIANTS = "B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-8M D3-32M D3-dqt D6 D6-file D7 H HS".split()
+VARIANTS = "B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-8M D3-32M D3-dqt D6 D6-file D7 H HS R R8".split()
 
 
 def lines(path):

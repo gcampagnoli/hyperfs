@@ -56,6 +56,7 @@ verifica), `perf.sh` (thread, NUMA, latenza, corruzione, aggiornamenti), `split.
 | D6, D6-file | dizionario di sequenze di 1–16 MCU |
 | D7 | sceglie per file il meno costoso |
 | H / HS | scansione con Huffman ottimizzato per file / tabelle comuni, riportata alle originali in lettura |
+| R / R8 | tabelle di Huffman per contesto sul modello di ROMP, 20 o 8 livelli di energia (`romp.hpp`) |
 
 ## Formato dell'archivio (`JPB1`)
 

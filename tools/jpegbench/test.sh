@@ -7,7 +7,7 @@ make -s -C "$here"; J=$here/jpegbench
 python3 "$here/fixtures.py" "$w/fix"
 $J inventory --input "$w/fix" --out "$w/fix.jsonl"
 $J selftest --manifest "$w/fix.jsonl"
-for v in B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-dqt D6 D6-file D7 H HS; do
+for v in B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-dqt D6 D6-file D7 H HS R R8; do
     $J pack --manifest "$w/fix.jsonl" --variant $v --out "$w/$v.arc" > "$w/$v.pack.json"
     $J unpack --archive "$w/$v.arc" --out "$w/r-$v" > "$w/$v.unpack.json"
     $J verify --manifest "$w/fix.jsonl" --restored "$w/r-$v" > /dev/null

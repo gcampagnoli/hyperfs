@@ -39,3 +39,15 @@
 {"variant":"HS","rep":5,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":390.033,"p95_ms":579.805,"p99_ms":639.566,"read_per_returned":0.9902}
 {"variant":"HS","cold":true,"requests":1000,"distinct":305,"reopen":false,"p50_ms":396.736,"p95_ms":585.956,"p99_ms":645.808,"read_per_returned":0.9902}
 {"variant":"HS","cold":false,"requests":100,"distinct":85,"reopen":true,"p50_ms":414.792,"p95_ms":577.215,"p99_ms":665.333,"read_per_returned":0.9935}
+{"variant":"R","rep":1,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":726.021,"p95_ms":1102.696,"p99_ms":1205.022,"read_per_returned":0.8357}
+{"variant":"R","rep":2,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":724.918,"p95_ms":1107.692,"p99_ms":1210.773,"read_per_returned":0.8357}
+{"variant":"R","rep":3,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":727.695,"p95_ms":1104.544,"p99_ms":1208.153,"read_per_returned":0.8357}
+{"variant":"R","rep":4,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":726.506,"p95_ms":1103.138,"p99_ms":1201.643,"read_per_returned":0.8357}
+{"variant":"R","rep":5,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":727.595,"p95_ms":1108.475,"p99_ms":1212.706,"read_per_returned":0.8357}
+{"variant":"R","cold":false,"requests":100,"distinct":85,"reopen":true,"p50_ms":784.575,"p95_ms":1121.429,"p99_ms":1248.238,"read_per_returned":0.9188}
+{"variant":"R8","rep":1,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":645.493,"p95_ms":959.998,"p99_ms":1053.321,"read_per_returned":0.8412}
+{"variant":"R8","rep":2,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":644.973,"p95_ms":955.775,"p99_ms":1047.317,"read_per_returned":0.8412}
+{"variant":"R8","rep":3,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":645.882,"p95_ms":959.377,"p99_ms":1050.856,"read_per_returned":0.8412}
+{"variant":"R8","rep":4,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":645.719,"p95_ms":960.063,"p99_ms":1052.682,"read_per_returned":0.8412}
+{"variant":"R8","rep":5,"cold":false,"requests":1000,"distinct":305,"reopen":false,"p50_ms":645.556,"p95_ms":958.008,"p99_ms":1050.001,"read_per_returned":0.8412}
+{"variant":"R8","cold":false,"requests":100,"distinct":85,"reopen":true,"p50_ms":670.972,"p95_ms":966.786,"p99_ms":1078.302,"read_per_returned":0.8681}
