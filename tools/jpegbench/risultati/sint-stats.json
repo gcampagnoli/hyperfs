@@ -1,0 +1,15 @@
+{
+"files_unique":96,"bytes_unique":1259525,"opaque_files":26,"opaque_bytes":51044,"blocks":38872,"dc_only_blocks":2337,"noncanonical_blocks":0,"dc_bytes":47110,"ac_bytes":968166,
+"nonzero_histogram":[1024,1313,8,117,203,300,349,602,776,602,682,637,648,585,632,393,280,240,184,158,108,203,228,280,289,324,394,427,563,515,561,585,548,677,657,716,664,764,698,842,842,784,1043,918,1010,965,1060,1031,1199,1167,1391,1371,1372,1092,1182,741,569,382,299,239,203,184,40,11,1],
+"last_zigzag_histogram":[2337,0,4,64,63,14,52,49,179,504,4,250,366,122,21,283,46,2,539,67,1799,171,38,19,1,23,19,67,438,16,10,2,2,5,90,1291,189,21,43,41,82,33,467,247,56,38,173,155,548,220,286,213,138,696,321,239,255,794,1536,1163,1733,2039,5086,13103],
+"rows_used":[1024,1504,267,1041,2811,2080,841,2996,26308],
+"cols_used":[1024,1852,543,1535,2722,1926,1107,3303,24860],
+"rank_sample":[0,4,48,15,5,0,0,1,24],
+"energy":{"dc":2.41925e+09,"ac":4.13819e+09,"ac_on_axes":2.10809e+09,"ac_off_axes":2.03011e+09},
+"full_blocks":{"occurrences":38872,"distinct":12537,"reusable":26335,"external_reuse":23855,"internal_reuse":2480,"entries_in_2plus_files":6194,"max_files_per_entry":48,"bit_share_of_repeated":0.827178,"net_gain_bound_bytes":561958},
+"ac_vectors_nonzero":{"occurrences":36535,"distinct":12485,"reusable":24050,"external_reuse":23268,"internal_reuse":782,"entries_in_2plus_files":6187,"max_files_per_entry":48,"bit_share_of_repeated":0.788214,"net_gain_bound_bytes":532451},
+"D4_masks":{"distinct":10579,"upper_bound_bytes":424302},
+"D5_columns16":{"nonzero_segments":139875,"repeated_share":0.433380},
+"D5_rows16":{"nonzero_segments":130212,"repeated_share":0.695404},
+"D6_sequences":{"2":{"repeated_candidates":6089,"nonoverlapping_reuses_with_gain":22058,"upper_bound_bytes":1114309},"4":{"repeated_candidates":5549,"nonoverlapping_reuses_with_gain":19747,"upper_bound_bytes":2070104},"8":{"repeated_candidates":5133,"nonoverlapping_reuses_with_gain":18859,"upper_bound_bytes":4030306},"16":{"repeated_candidates":4427,"nonoverlapping_reuses_with_gain":16789,"upper_bound_bytes":7414744}}
+}

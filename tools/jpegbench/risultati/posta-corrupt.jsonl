@@ -1,0 +1,5 @@
+{"variant":"D3","files":9870,"bytes":2445939321,"errors":8,"open_seconds":0.188,"extract_seconds":3.438,"sha_cpu_seconds":1.352,"mib_s":678.5,"peak_rss_mib":370,"threads":16}
+{"variant":"D6","files":9870,"bytes":2447240011,"errors":6,"open_seconds":0.350,"extract_seconds":3.968,"sha_cpu_seconds":1.355,"mib_s":588.1,"peak_rss_mib":475,"threads":16}
+{"variant":"D3-8M","files":9870,"bytes":2446123331,"errors":12,"open_seconds":0.085,"extract_seconds":3.427,"sha_cpu_seconds":1.353,"mib_s":680.7,"peak_rss_mib":337,"threads":16}
+{"variant":"D3-file","files":9870,"bytes":2450042460,"errors":5,"open_seconds":0.075,"extract_seconds":3.426,"sha_cpu_seconds":1.353,"mib_s":682.0,"peak_rss_mib":347,"threads":16}
+{"variant":"HS","files":9870,"bytes":1318697340,"errors":4095,"open_seconds":0.004,"extract_seconds":0.252,"sha_cpu_seconds":0.729,"mib_s":4999.1,"peak_rss_mib":99,"threads":16}

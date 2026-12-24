@@ -73,7 +73,7 @@ public:
     template <class F> void verified_parts(const uint8_t* d, size_t n, F&& use) const {
         for (auto* p : plugins_) {
             if (!p->split) continue;
-            struct Ctx { const hfs_fmt_plugin* p; const uint8_t* d; size_t n; uint64_t next; F* use; std::vector<uint8_t> buf; } c{p, d, n, 0, &use, {}};
+            struct Ctx { const hfs_fmt_plugin* p; const uint8_t* d; size_t n; uint64_t next; std::remove_reference_t<F>* use; std::vector<uint8_t> buf; } c{p, d, n, 0, &use, {}};
             p->split(d, n, [](void* v, const hfs_fmt_part* x) {
                 auto& c = *static_cast<Ctx*>(v);
                 if (x->off < c.next || x->off > c.n || x->len > c.n - x->off || !x->len) return;

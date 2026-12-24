@@ -74,3 +74,36 @@ Contenuto verificato con md5 su tutti i file, `fsck` pulito. Il guadagno è infe
 
 Regressioni col modulo nuovo (`work/build-layers/prove-b64.sh`): 39 prove su 40 superate, anche KASAN; `treelay` fallisce
 come prima della modifica.
+
+## Cartella di sole immagini (23 dicembre 2026): 322 JPEG, 3,0 GB, in media 9,3 MB
+
+Solo numeri aggregati; letture sul posto, temporanei in RAM e cancellati. Misure fuori dal volume.
+
+| Metodo | Byte | Guadagno | Note |
+|---|---|---|---|
+| PACKED di oggi (FastCDC + zstd) | 3 005 425 983 | 0,007 % | nessun file e nessun chunk ripetuto |
+| dizionario di blocchi DCT condiviso | ≥ 2 991 300 000 | al più 0,48 % | limite superiore; 177 milioni di blocchi, 141 milioni distinti |
+| JPEG XL senza perdita, per file (`-e 7`) | 2 479 859 514 | **17,5 %** | 322 su 322 identici byte per byte |
+
+Ricostruzione con `djxl`, un thread: circa 19 MB/s (20 file, avvio del processo compreso), cioè circa mezzo secondo per
+un'immagine da 9 MB. Compressione dell'intero insieme: 36 s con 16 processi.
+
+## Scomposizione dei PDF allegati (23 dicembre 2026)
+
+Posta reale, un messaggio su quattro (18 289), solo aggregati (`tools/misura_pdf.py`). 1 470 PDF distinti, 981 468 181 byte,
+91 cifrati. Dentro: JPEG (`DCTDecode`) 54 %, flussi Flate 24 %, fax/JBIG2/JPX 9 %, il resto struttura e altri flussi.
+
+Stessa catena di oggi (FastCDC + zstd) applicata a ciascuna forma; la ricetta è contata con 16 byte per flusso aperto.
+
+| Forma | Byte memorizzati | Rispetto a oggi |
+|---|---|---|
+| A. PDF interi (oggi) | 762 603 116 | – |
+| D. solo i JPEG ricodificati in JPEG XL | 686 547 857 | **−10,0 %** |
+| B. JPEG, più i Flate che zlib ricrea identici | 686 648 723 | −10,0 % |
+| C. limite: tutti i Flate aperti, senza i dati di correzione | 682 305 067 | −10,5 % |
+
+- zlib ricrea identici il 42 % dei byte Flate (27 % dei flussi), ma aprirli non fa guadagnare nulla: espansi sono
+  3,2 GB, che zstd a chunk di 8 KiB riporta circa alla dimensione di partenza.
+- JPEG: 481 MB ricostruibili identici su 532, ridotti a 351 MB.
+- Quindi un plugin PDF serve solo a trovare i flussi JPEG; non servono scomposizione Flate né preflate.
+- Il guadagno esiste solo con un codec JPEG XL, che non c'è: ricostruzione in spazio utente, circa 19 MB/s per core.

@@ -90,16 +90,21 @@ int main(int argc, char** argv) {
         std::ifstream f(path, std::ios::binary);
         if (!f) continue;
         std::string s{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-        reg.verified_parts((const uint8_t*)s.data(), s.size(), [&](const hfs_fmt_part& p) {
+        auto take = [&](const hfs_fmt_part& p) {
             if (p.data_len < 4 || memcmp(p.data, "\xff\xd8\xff", 3)) return;
             found++, found_bytes += p.data_len;
             if (!seen.emplace((const char*)p.data, p.data_len).second) return;
             if (!analyze(p.data, p.data_len)) { bad++; return; }
-            std::ofstream(std::string(argv[1]) + "/" + std::to_string(uniq) + ".jpg", std::ios::binary).write((const char*)p.data, p.data_len);
+            if (std::string_view(argv[1]) != "-")
+                std::ofstream(std::string(argv[1]) + "/" + std::to_string(uniq) + ".jpg", std::ios::binary).write((const char*)p.data, p.data_len);
             uniq++, uniq_bytes += p.data_len;
-        });
+        };
+        if (s.size() > 3 && !memcmp(s.data(), "\xff\xd8\xff", 3)) {      // il file e' gia' un JPEG
+            hfs_fmt_part whole{0, s.size(), (const uint8_t*)s.data(), s.size(), {0, 0}};
+            take(whole);
+        } else reg.verified_parts((const uint8_t*)s.data(), s.size(), take);
     }
-    printf("JPEG allegati %zu (%zu byte); distinti %zu (%zu byte); illeggibili %zu\n", found, found_bytes, uniq, uniq_bytes, bad);
+    printf("JPEG %zu (%zu byte); distinti %zu (%zu byte); illeggibili %zu\n", found, found_bytes, uniq, uniq_bytes, bad);
     if (!total_blocks) return 0;
     size_t shared = 0;
     for (auto& [h, e] : blocks) shared += e.n > 1;

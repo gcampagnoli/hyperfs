@@ -1,0 +1,3 @@
+{"variant":"D2","files":1974,"bytes":1048971033,"errors":0,"open_seconds":0.063,"extract_seconds":1.583,"sha_cpu_seconds":0.580,"mib_s":631.9,"peak_rss_mib":283,"threads":16}
+{"variant":"D3","files":1974,"bytes":1048971033,"errors":0,"open_seconds":0.063,"extract_seconds":1.613,"sha_cpu_seconds":0.577,"mib_s":620.1,"peak_rss_mib":284,"threads":16}
+{"variant":"D6","files":1974,"bytes":1048971033,"errors":0,"open_seconds":0.213,"extract_seconds":1.775,"sha_cpu_seconds":0.580,"mib_s":563.5,"peak_rss_mib":408,"threads":16}

@@ -1,0 +1,270 @@
+# Condividere coefficienti DCT fra JPEG: misure (24 dicembre 2026)
+
+Banco di prova in [tools/jpegbench](../tools/jpegbench/README.md), solo spazio utente. Vincolo:
+si restituiscono gli stessi JPEG byte per byte, con la loro codifica di Huffman; niente JPEG XL,
+transcodifica o altri compressori.
+
+## In breve
+
+- **La cosa che rende di più, dopo i file identici, è riottimizzare le tabelle di Huffman file per
+  file (variante H):** −4,0% sulla posta e −1,8% sulle foto rispetto a B1, con ricostruzione
+  identica e nessun dizionario comune. Batte i segmenti condivisi (B2) a ogni dimensione provata.
+- **Foto da fotocamera: lasciarle come sono**, salvo archivi freddi: con H un file passa da 1,3 a
+  circa 580 ms (p95) per guadagnare l'1,8%.
+- **JPEG della posta: paga la deduplica dei file identici (−70,8%).** Il resto è piccolo: H 4,0%,
+  il miglior dizionario (D6) 2,9%.
+- Condividere coefficienti, blocchi o tabelle fra file **non ha un vincitore stabile** e sulle foto
+  non paga. Le tabelle comuni (HS) sono peggiori di quelle per file.
+- **HyperFS:** basta la deduplica a byte; H è l'unico candidato ragionevole per dati freddi.
+- Tutti gli archivi della matrice sono stati estratti da un processo nuovo e confrontati con gli
+  originali: **zero differenze**.
+
+## Raccolte
+
+| Raccolta | File | Byte | Contenuto |
+|---|--:|--:|---|
+| posta | 9.870 (2.460 distinti) | 2.450.055.335 | allegati JPEG di una copia di posta vera; 853 progressivi, 1.858 con restart |
+| foto | 322 | 3.005.635.305 | una fotocamera, stesso giorno, 6016×4512, 4:2:0, stesse tabelle DQT e DHT |
+| sint | 123 (96 distinti) | 1.430.678 | fixture: dimensioni e campionamenti diversi, spostamenti di 1, 7, 8, 16 pixel, EXIF, ICC, coda dopo EOI, troncati |
+
+I risultati su `sint` mostrano solo che il metodo funziona su contenuti costruiti per ripetersi.
+
+## Risultati
+
+Tabella completa con tutte le colonne richieste:
+[tabella.md](../tools/jpegbench/risultati/tabella.md); valori grezzi in
+[matrice.csv](../tools/jpegbench/risultati/matrice.csv). Byte dell'archivio:
+
+| Variante | posta | Δ vs B1 | foto | Δ vs B1 |
+|---|--:|--:|--:|--:|
+| B1 file identici | 714.796.763 | — | 3.005.661.374 | — |
+| B2 segmenti originali | 709.877.193 | −0,69% | 3.005.474.838 | −0,01% |
+| B3-4k | 713.949.431 | −0,12% | 3.009.313.411 | +0,12% |
+| D0 senza dizionario | 711.476.108 | −0,46% | 2.996.404.574 | −0,31% |
+| D1 locale | 702.914.347 | −1,66% | 2.995.821.759 | −0,33% |
+| D2 comune, blocchi | 700.386.786 | −2,02% | 2.995.272.634 | −0,35% |
+| D3 DC + AC | 701.077.999 | −1,92% | 2.995.147.475 | −0,35% |
+| D6 sequenze | 694.294.955 | −2,87% | 2.996.203.077 | −0,31% |
+| D7 adattiva | 695.665.507 | −2,68% | 2.995.067.648 | −0,35% |
+| **H Huffman per file** | **685.872.755** | **−4,05%** | **2.952.625.409** | **−1,76%** |
+| HS Huffman comune | 705.733.054 | −1,27% | 2.975.383.681 | −1,01% |
+
+Più compatta: H su entrambe. Latenza più bassa: B1 (e la lettura diretta).
+
+H salva la scansione ricodificata con tabelle calcolate sul file e la riporta alle tabelle originali
+in lettura. HS usa quattro tabelle per tutta la raccolta: sulla posta il 53% dei byte distinti resta
+intero, perché con tabelle comuni verrebbe più grande dell'originale.
+
+`A` è la dimensione del file di archivio chiuso; payload, dizionari, segmenti e indice ne sono le
+parti disgiunte (l'indice è calcolato per differenza). Lo spazio allocato è in `matrice.csv`.
+
+`vantaggio_condivisione` (comune contro locale): posta D2/D1 0,36%, D3 0,41%, D6 0,23%; foto
+sotto lo 0,02%. Raggruppare per DQT o a finestre di 8 e 32 MiB non batte il dizionario unico.
+
+## Domanda 1: da dove viene il vantaggio (posta, rispetto alla somma degli originali)
+
+| Fonte | MB | Come è misurata |
+|---|--:|---|
+| file identici | 1.735,3 | S − B1 |
+| segmenti uguali (tabelle, metadati) | 4,9 | B1 − B2 |
+| riempimento tolto dalla scansione | 3,3 | B1 − D0 |
+| riuso di blocchi nello stesso file | 8,6 | D0 − D1 |
+| riuso di blocchi fra file diversi | 2,5 | D1 − D2 |
+| sequenze invece di blocchi | 6,1 | D2 − D6 |
+
+- Le righe D si sommano fra loro; quella di B2 no: le ricette D tengono intera la testata di ogni
+  file, e la combinazione B2 + D6 non è stata provata.
+- **Blocchi con AC tutti nulli** (37% nella posta, 7% nelle foto): l'analisi stima il guadagno da
+  blocchi ripetuti in 9,5 MB, 9,0 contando solo gli AC non nulli. Non sono la fonte principale. È
+  una stima, non un'ablazione (il guadagno misurato di D2 su D0 è più alto, 11,1 MB).
+- **Riuso vero fra foto distinte**: quasi assente. Nelle foto l'86% dei vettori AC non nulli è
+  distinto e il dizionario comune vale circa 1 MB su 3 GB.
+
+**Confronto incrementale** (90% → 100%, dizionario congelato contro rifatto): posta D3 701,38
+contro 701,08 MB, D6 694,41 contro 694,29; foto praticamente uguali. Congelare costa poco.
+
+## Domanda 2: chi batte B1/B2/B3 sui dati di verifica, e da quale dimensione
+
+Divisione 80/20 per gruppi (copie e scatti a meno di 30 secondi restano insieme), seme 42. Parte
+di verifica: posta 1.974 file, foto 77.
+
+| Variante | posta MB | foto MB |
+|---|--:|--:|
+| migliore fra B1, B2, B3 (B2) | 297,56 | 792,12 |
+| D0 | 296,84 | 789,52 |
+| D2 | 294,46 | 789,35 |
+| D3 | 294,63 | 789,29 |
+| D6 | **291,82** (−1,9% su B2) | 789,49 |
+| D3 con dizionario dello sviluppo, pagato tutto | 299,46 | 789,55 |
+| D6 con dizionario dello sviluppo, pagato tutto | 299,89 | 789,52 |
+| **H** | **285,51** (−4,0% su B2) | **775,08** (−2,2%) |
+| HS | 294,89 | 781,79 |
+| HS con tabelle dello sviluppo | 294,34 | 782,23 |
+
+Addebitando l'intero dizionario di sviluppo alla sola parte di verifica, sulla posta si perde
+contro B1. Se è già pagato dalla raccolta di sviluppo, il solo payload di D6 è 294,28 MB, −1,3%
+su B1.
+
+H contro il migliore fra B1 e B2, per dimensione (cartella / tempo / casuale):
+
+| File | posta | foto |
+|--:|---|---|
+| 10 | +14,9 / +13,0 / +1,1% | +4,3 / +4,3 / +1,5% |
+| 100 | +2,6 / +2,7 / +4,0% | +2,3 / +2,3 / +1,8% |
+| 1.000 | +4,0 / +3,2 / +3,9% | — |
+| tutta la raccolta | +3,4% | +1,8% |
+
+H è sempre in vantaggio su B1 e B2, senza soglia di pareggio. Non batte sempre i dizionari: con
+1.000 file della posta in ordine di tempo D2 arriva a +4,3% contro +3,2% di H.
+
+Pareggio dei dizionari per dimensione (migliore D contro migliore B, `scale.jsonl`):
+
+| File | posta (cartella / tempo / casuale) | foto |
+|--:|---|---|
+| 10 | +4,1 / +2,8 / +0,5% | +0,3…0,4% |
+| 100 | +0,0 / −1,2 / +1,6% | +0,33% |
+| 1.000 | +3,1 / +4,3 / +2,9% | — (322 file: +0,34%) |
+| 9.870 | +2,2% in tutti gli ordini | — |
+
+Sulla posta il guadagno dei dizionari è sicuro solo da circa mille file; a cento dipende da quali file capitano.
+Il punto a 10.000 coincide con l'intera raccolta (9.870).
+
+## Domanda 3: cosa lasciare intatto, e quanto costa ogni punto
+
+Da lasciare come JPEG originali: tutte le foto; i progressivi e gli altri non gestiti (10% dei
+byte distinti della posta, restano interi); qualsiasi raccolta letta a singoli file.
+
+| | B0 diretta | B1 | D3 | D6 |
+|---|--:|--:|--:|--:|
+| posta p50 / p95 / p99 ms | 0,011 / 0,095 / 0,41 | 0,008 / 0,11 / 0,42 | 1,2 / 24 / 61 | 1,3 / 28 / 79 |
+| foto p50 / p95 / p99 ms | 0,59 / 1,06 / 2,0 | 0,74 / 1,4 / 2,4 | 242 / 369 / 408 | 259 / 394 / 439 |
+| posta, riaprendo l'archivio, p50 ms | — | 2,0 | 170 | 368 |
+
+| | H | HS |
+|---|--:|--:|
+| posta p50 / p95 / p99 ms | 2,3 / 45 / 138 | 0,04 / 28 / 88 |
+| foto p50 / p95 / p99 ms | 393 / 579 / 643 | 390 / 580 / 640 |
+| posta, riaprendo l'archivio, p50 ms | 4,1 | 2,5 |
+
+H è più lenta di D3 perché in lettura ricodifica tutti i coefficienti, ma non ha dizionari da
+caricare: riaprire l'archivio costa pochi millisecondi.
+
+1.000 richieste, seme 42 (941 file distinti nella posta, 305 nelle foto), pagine in cache. La
+riapertura usa 100 richieste e rilegge da 20 a 34 byte per byte restituito (il dizionario); ad
+archivio aperto circa 1. La prova «a freddo» scarta solo le pagine dell'archivio e non è
+verificabile: i valori sono in `latency.jsonl`.
+
+Costo per punto di spazio guadagnato su B1:
+
+- posta, H: circa 11 ms di p95 e 230 MiB di RAM di estrazione per punto;
+- foto, H: circa 330 ms di p95 e 1,5 GiB di RAM per punto;
+- posta, D6: circa 10 ms di p95 e 420 MiB di RAM di estrazione per punto;
+- foto, D3: circa 1 s di p95 e 8 GiB di RAM per punto.
+
+## Domanda 4: archivio offline, modulo HyperFS o solo deduplica a byte
+
+- **HyperFS: solo deduplica a byte** (file identici; B2 aggiunge 0,7% sulla posta senza
+  ricodificare la scansione).
+- Per un archivio offline o dati freddi la scelta è **H**: 1,8–4% in più, ogni file indipendente.
+  I dizionari non giustificano la loro complessità.
+- Un modulo kernel che ricodifica Huffman a ogni lettura non è giustificato da queste misure: se
+  mai, è lavoro per il demone, su file che non vengono letti.
+
+## Lavori collegati
+
+La prima stima su Huffman, fatta con `jpegtran -optimize` (1,47% sulle foto, 4,21% sulla posta, senza
+i progressivi), concorda con H. La codifica aritmetica di `jpegtran`, solo come riferimento
+(esclusa dal mandato), darebbe il 13,0% e il 12,4%.
+
+Controllati solo tramite ricerca:
+[ROMP](https://arxiv.org/abs/1912.11145) dichiara circa il 15% con tabelle comuni scelte per
+contesto, molto più ricche delle quattro di HS (le fonti lette non dicono se il file torni identico
+byte per byte); [Koroteev et al.](https://arxiv.org/abs/2310.10517) trovano, su 18 immagini,
+correlazioni deboli fra le posizioni dei coefficienti;
+[Luo et al.](https://arxiv.org/abs/2303.02666) predicono le distribuzioni con reti neurali per la
+codifica aritmetica.
+
+## Prestazioni
+
+Macchina: 2 × AMD EPYC 7543 (64 core, 128 thread, 2 nodi NUMA), 188 GB di RAM, volume SSD su
+controller MR9560-16i, ext4, kernel 6.19.9, GCC 14.3.1, libjpeg-turbo 3.1.3, OpenSSL 3.5.5.
+
+Estrazione di tutta la raccolta, MiB/s di JPEG originali (mediana di 5 dopo un riscaldamento, senza
+scrittura su disco):
+
+| thread | 1 | 8 | 32 | 64 | 100 |
+|---|--:|--:|--:|--:|--:|
+| posta B1 | 1.493 | 10.035 | 22.797 | 25.339 | 26.263 |
+| posta D3 | 44 | 347 | 1.284 | 2.239 | 2.741 |
+| posta D6 | 38 | 301 | 1.129 | 1.942 | 2.302 |
+| foto B1 | 1.452 | 10.352 | 24.157 | 19.832 | 15.766 |
+| foto D3 | 38 | 294 | 1.076 | 1.862 | 2.237 |
+| foto D6 | 36 | 276 | 1.005 | 1.709 | 1.899 |
+| posta H | 23 | 185 | 695 | 1.236 | 1.537 |
+| posta HS | 45 | 354 | 1.354 | 2.509 | 3.136 |
+| foto H | 23 | 181 | 668 | 1.187 | 1.466 |
+| foto HS | 24 | 182 | 676 | 1.201 | 1.468 |
+
+- Creazione dell'archivio, posta D3: 158 s con 1 thread, 24 con 8, 9 con 64, 10 con 100. Foto D3:
+  90 s con 8, 29 con 100. B1 sta fra 1 e 5 s (misurato con una lettura dei file poco efficiente).
+- Creazione con H: posta 12 s con 8 thread e 4 con 100 (1,5 e 7 GiB); foto 51 e 14 s (4 e 14 GiB).
+- RAM con 100 thread: estrazione foto 4 GiB, creazione 17 GiB (25 GiB per D7).
+- NUMA (D6): con 16 thread un nodo solo è l'1–2% più veloce; con 64 l'interleave sui due nodi rende
+  il 20% (foto) e il 40% (posta) in più.
+- Il tempo di apertura, CPU, RAM di picco e il costo dello SHA-256 sono nei file JSONL. I file
+  temporanei non sono stati misurati; il limite di memoria (`--max-mem-gib`) non è stato usato.
+
+## Corruzione e aggiornamenti
+
+Un bit invertito a metà del primo dizionario viene sempre rilevato dallo SHA-256 del dizionario.
+Ignorando il controllo, i file che non tornano sono:
+
+| | D3 | D6 | D3-8M | D3-file |
+|---|--:|--:|--:|--:|
+| posta | 8 | 6 | 12 | 5 |
+| foto | 11 | 98 | 2 | 1 |
+
+I gruppi limitati contengono il danno sulle foto, non sempre sulla posta. Con le tabelle comuni di
+HS cade tutto ciò che le usa (319 file su 322 nelle foto, 4.095 nella posta); con H non c'è niente
+di condiviso. 1.600 archivi delle fixture con un bit invertito a caso (H, HS, D3, D6, controllo del
+dizionario disattivato) non hanno mai fatto cadere il lettore, dopo una correzione: con tabelle HS
+illeggibili andava in crash.
+
+Aggiunte e rimozioni riscrivono **tutto** l'archivio: non c'è aggiornamento sul posto e le voci di
+dizionario non hanno riferimenti stabili. Togliendo il 10% dei file distinti, posta D3 passa da
+701,1 a 635,4 MB (12 s), foto D3 da 2.995 a 2.696 MB (46 s); i superstiti sono stati verificati.
+
+## Correttezza
+
+`test.sh` passa. Coefficienti confrontati con libjpeg: foto 322 file, 0 diversi; posta 8.881 file,
+0 diversi, 989 non gestiti (853 progressivi, 116 per numero di intervalli, 20 scansioni anomale o
+troncate). In nessun archivio un file non gestito viene perso: resta intero.
+
+## Non fatto
+
+- D4 (maschera dei non nulli): richiede una nuova codifica delle ampiezze; l'analisi dà un tetto
+  di 32,6 MB sulla posta e 61 sulle foto, non misurato.
+- D5 (colonne): scartata, le colonne si ripetono meno delle righe (34% contro 38% nelle foto, 44%
+  contro 53% nella posta); misurati solo i segmenti da 16.
+- Huffman per file insieme ai dizionari; tabelle per contesto come in ROMP.
+- D6 a due livelli; classificazione per orientamento; D3 con DC assoluto come variante separata.
+- Raffiche vere non isolate: gli spostamenti di pochi pixel sono provati solo sulle fixture.
+- Il manifesto non assegna il gruppo di scatti: lo deriva `split.py`.
+- «Nodi visitati» non si applica: l'archivio non ha un albero.
+
+## Comandi eseguiti
+
+    ./jpegbench inventory --input <cartella> --out <raccolta>.jsonl
+    ./jpegbench analyze --manifest <raccolta>.jsonl --out stats-<raccolta>
+    sh run.sh <raccolta>.jsonl out-<raccolta> <varianti>        # --threads 100
+    sh scale.sh posta.jsonl scale-posta 10 100 1000 9870
+    sh scale.sh foto.jsonl scale-foto 10 100 322
+    sh perf.sh posta.jsonl out-posta perf-posta
+    PACK_THREADS="8 32 100" sh perf.sh foto.jsonl out-foto perf-foto
+    ./jpegbench latency --manifest <raccolta>.jsonl --n 1000 [--cold]
+    ./jpegbench selftest --manifest <raccolta>.jsonl
+    ./jpegbench report --run <cartella-prova> --out risultati
+
+La divisione sviluppo/verifica e le misure a dizionario congelato sono state rifatte dopo due
+correzioni: le foto finivano tutte in un solo gruppo, e il dizionario congelato contava le copie
+identiche come riuso. Base: commit `7c70036` più le modifiche non ancora registrate.
