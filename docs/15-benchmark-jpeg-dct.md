@@ -6,6 +6,8 @@ transcodifica o altri compressori.
 
 ## In breve
 
+- **Ammettendo JPEG XL** (prova fatta dopo), batte R: −17,5% foto e −20,7% posta; sommargli R non
+  serve ([sezione](#jpeg-xl-e-jpeg-xl-con-romp)).
 - **La cosa che rende di più, dopo i file identici, sono le tabelle di Huffman scelte per contesto
   (variante R, sul modello di ROMP):** rispetto a B1 −13,0% sulla posta e −16,5% sulle foto, con
   ricostruzione identica. Sulla parte di verifica, con il modello addestrato solo sullo sviluppo,
@@ -232,6 +234,32 @@ Controllati solo tramite ricerca: [Koroteev et al.](https://arxiv.org/abs/2310.1
 immagini, correlazioni deboli fra le posizioni dei coefficienti;
 [Luo et al.](https://arxiv.org/abs/2303.02666) predicono le distribuzioni con reti neurali per la
 codifica aritmetica.
+
+## JPEG XL, e JPEG XL con ROMP
+
+Il mandato escludeva JPEG XL; questa prova è stata chiesta dopo. `cjxl --lossless_jpeg=1 -e 7`
+(0.10.3) su ogni JPEG distinto, ritorno con `djxl` confrontato byte per byte (`jxl.py`).
+
+**ROMP non si può applicare dopo JPEG XL**: lavora sui simboli di Huffman di un JPEG, e il file
+JPEG XL è un altro formato, già codificato per contesti. Un secondo stadio generico non trova nulla
+(zstd -19 sul risultato: −0,04% sulla posta, meno di 0,001% sulle foto). Riconvertire in JPEG e poi
+applicare R equivale a R da solo. Si può invece scegliere per ogni file il più corto dei due.
+
+| Byte, JPEG distinti | foto | Δ | posta | Δ |
+|---|--:|--:|--:|--:|
+| originali | 3.005.635.305 | — | 714.173.060 | — |
+| R, modello compreso | 2.510.782.975 | −16,5% | 621.363.620 | −13,0% |
+| **JPEG XL** | **2.479.859.514** | **−17,5%** | **566.034.831** | **−20,7%** |
+| il migliore per file, modello compreso | 2.480.607.682 | −17,5% | 566.623.756 | −20,7% |
+
+- R vince su nessuna foto e su 308 file della posta, dove recupera meno di quanto pesa il modello:
+  **la combinazione non conviene**.
+- JPEG XL tratta anche i progressivi, che R lascia interi; 103 file della posta (16,0 MB) restano
+  originali perché non tornano identici o non diventano più piccoli.
+- Ricostruzione di un file con `djxl`, un thread, avvio del processo compreso, p50 / p95: foto
+  479 / 693 ms (R 727 / 1.105), posta 9,6 / 93 ms (R 4,4 / 81, dentro il processo).
+- Se JPEG XL è ammesso, per i dati freddi è la scelta migliore; R resta per chi vuole tenere la
+  codifica JPEG o non portarsi dietro un decodificatore grande.
 
 ## PDF: i JPEG dentro i documenti
 

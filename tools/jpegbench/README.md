@@ -62,6 +62,8 @@ verifica), `perf.sh` (thread, NUMA, latenza, corruzione, aggiornamenti), `split.
 
 `pdfzstd.py <manifesto>` confronta zstd -3 sul PDF intero e sul PDF scomposto (solo aggregati).
 
+`jxl.py <manifesto> <archivio R>` confronta JPEG XL senza perdita (servono `cjxl` e `djxl`) con la variante R.
+
 ## Formato dell'archivio (`JPB1`)
 
 Testata: dizionari (tipo, larghezza, voci, dati, SHA-256), tabella dei segmenti, indice dei file
