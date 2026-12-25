@@ -22,7 +22,7 @@ static inline void update(Counter& c, int bit, int limit) {
     if (c.n < limit) c.n++;
 }
 
-struct RangeCoder {                                  // codificatore a intervallo di LZMA/paq
+struct RangeCoder {                                  // codificatore aritmetico senza riporto, come in PAQ
     bool enc; uint32_t lo = 0, hi = 0xffffffffu, x = 0; Bytes out; const uint8_t* in = nullptr, * end = nullptr;
     uint8_t next() { return in < end ? *in++ : 0; }
     void start_decode(const uint8_t* p, const uint8_t* e) { in = p; end = e; for (int i = 0; i < 4; i++) x = x << 8 | next(); }
@@ -81,6 +81,8 @@ struct Coder {
 // ---------------------------------------------------------------- coefficienti
 struct History {                                   // granulo precedente dello stesso canale, per frequenza
     uint16_t mag[2][576] = {}; int gain[2] = {}; uint8_t sf[2][39] = {};
+    uint8_t signs[2][576] = {};                    // ultimi due segni della riga, in base 3 (0 assente, 1 +, 2 -)
+    uint8_t first_sign[576] = {};                  // segni del canale 0 nel granulo in corso
 };
 
 static inline int q_mag(int v) {                   // quantizzazione di una somma di grandezze
@@ -141,7 +143,7 @@ static void code_granule(Coder& k, const uint16_t* g, unsigned scfsi, int gr, in
     static const int SCALE[33] = {2048,1798,1579,1387,1218,1070,939,825,724,636,558,490,431,378,332,292,256,225,197,173,152,134,117,103,91,79,70,61,54,47,41,36,32};
     const int dg = std::clamp(int(g[GAIN]) - h.gain[c], -16, 16);
     const int sc = SCALE[dg + 16];                               // 256 = stesso guadagno
-    uint16_t mag[576] = {}, cur[580] = {};
+    uint16_t mag[576] = {}, cur[580] = {}; uint8_t sign[576] = {};
     auto prev = [&](int x) { return x < 0 || x > 575 ? 0 : std::min(8191, (h.mag[c][x] * sc + 128) >> 8); };
 
     int i = 0, a1 = 0, a2 = 0;
@@ -152,7 +154,10 @@ static void code_granule(Coder& k, const uint16_t* g, unsigned scfsi, int gr, in
         m.o = other ? other[fr] : 0; m.o1 = other && fr + step < 576 ? other[fr + step] : 0;
         m.band = i / 18; m.kind = (shortb ? 2 : 0) + (other ? 1 : 0); m.maxc = max > 15 ? 8 + std::min<int>(7, (max - 15) >> 6) : max == 15 ? 7 : max;
         int v = code_mag(k, enc ? std::abs(q.x[i]) : 0, max, m);
-        if (v) { int neg = k.bit(q.x[i] < 0, 0x200u); q.x[i] = int16_t(neg ? -v : v); } else q.x[i] = 0;
+        if (v) {                  // il segno: stessa riga nel canale 0 e nei due granuli precedenti
+            const uint32_t key = (c ? h.first_sign[fr] : 3u) + 4u * h.signs[c][fr];
+            int neg = k.bit(q.x[i] < 0, 0x1000000u + key, 127); sign[fr] = uint8_t(1 + neg); q.x[i] = int16_t(neg ? -v : v);
+        } else q.x[i] = 0;
         cur[i] = uint16_t(v); mag[fr] = uint16_t(v); a2 = a1; a1 = v; i++;
     };
     while (i < bv) {
@@ -168,6 +173,8 @@ static void code_granule(Coder& k, const uint16_t* g, unsigned scfsi, int gr, in
     if (nr > 4096) throw std::runtime_error("flusso guasto");
     q.rest.resize(nr); for (uint8_t& b : q.rest) b = uint8_t(k.bit(b, 0x500u));
 
+    for (int j = 0; j < 576; j++) h.signs[c][j] = uint8_t((h.signs[c][j] * 3 + sign[j]) % 9);
+    if (!c) memcpy(h.first_sign, sign, sizeof sign);
     memcpy(h.mag[c], mag, sizeof mag); h.gain[c] = g[GAIN];
 }
 

@@ -27,8 +27,12 @@ archivio guasto o troncato dia errore senza scrivere nulla.
   li riscrive. Un frame che riscritto non coincide bit per bit resta com'è; così pure tag, byte
   estranei e spazi nel serbatoio di bit.
 - `model.hpp`: codifica aritmetica binaria con 8 contesti mescolati (righe vicine, granulo
-  precedente corretto per il guadagno, altro canale, posizione). Solo aritmetica intera; la stessa
+  precedente corretto per il guadagno, altro canale, posizione); i segni hanno un contesto loro
+  (stessa riga nel canale 0 e nei due granuli precedenti). Solo aritmetica intera; la stessa
   funzione scrive e legge.
-- `tables.hpp`: tabelle di Huffman di ISO/IEC 11172-3, numeri estratti da packMP3.
+- `tables.hpp`: tabelle di Huffman di ISO/IEC 11172-3, numeri estratti da packMP3 (M. Stirner,
+  LGPL-3.0).
 
 Il formato `.hm3` è provvisorio: cambia a ogni ritocco del modello.
+
+Paper e crediti: in fondo a [docs/16-ricompressione-mp3.md](../../docs/16-ricompressione-mp3.md).

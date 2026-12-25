@@ -1,5 +1,7 @@
 // Tabelle di Huffman di ISO/IEC 11172-3 (tabella B.7): coppie {lunghezza, codice}.
 // I numeri sono stati estratti da huffmp3tbl.h di packMP3 (commit e61c119); indice = x*lato+y, o vwxy per A e B.
+// packMP3 © 2010-2014 Ratisbon University e Matthias Stirner, LGPL-3.0 o successiva:
+// https://github.com/packjpg/packMP3 - vedi "Crediti" in docs/16-ricompressione-mp3.md
 #pragma once
 struct HC { unsigned char len; unsigned short code; };
 static const HC htabA[16] = {{1,1},{4,5},{4,4},{5,5},{4,6},{6,5},{5,4},{6,4},{4,7},{5,3},{5,6},{6,0},{5,7},{6,2},{6,3},{6,1}};

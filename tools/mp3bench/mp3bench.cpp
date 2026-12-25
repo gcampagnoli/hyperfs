@@ -15,7 +15,7 @@
 #include "model.hpp"
 
 namespace fs = std::filesystem;
-static const char MAGIC[4] = {'H', 'M', '3', 1};
+static const char MAGIC[4] = {'H', 'M', '3', 3};
 constexpr uint8_t STORED = 2;                     // quarto byte quando il file è conservato com'è
 constexpr size_t HEAD = 4 + 8 + 32;               // sigla, lunghezza originale, SHA-256
 
