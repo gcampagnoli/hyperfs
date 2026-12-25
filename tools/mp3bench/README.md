@@ -11,7 +11,13 @@ Servono g++ con C++23 e libcrypto (OpenSSL).
     make
     ./mp3bench c brano.mp3 brano.hm3     # comprime, rilegge e solo allora scrive
     ./mp3bench d brano.hm3 brano.mp3     # ricostruisce, controllando lo SHA-256
-    ./mp3bench test cartella [thread]    # andata e ritorno in memoria, senza scrivere
+    ./mp3bench test cartella             # andata e ritorno in memoria, senza scrivere
+    ./mp3bench train cartella m.bin      # modello esterno dai brani della cartella
+    ./mp3bench r brano.hm3 40000 4096 pezzo   # solo un intervallo del file
+
+    --block KiB    blocchi indipendenti (per leggere a metà file)
+    --model m.bin  modello esterno; serve lo stesso file per rileggere
+    --threads n    per test
 
 ## Prove
 

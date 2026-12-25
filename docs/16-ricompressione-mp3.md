@@ -43,10 +43,30 @@ il costo di ogni simbolo per modello.
   sui brani di prova si muoveva di centesimi.
 - Restano circa 1,1 MB di distacco da packMP3 sulle informazioni di lato.
 - ROMP in senso stretto (tabelle di Huffman comuni scelte per contesto) non è stato provato. Qui il
-  modello è adattivo e per file, senza dizionario comune.
-- La lettura è sequenziale sull'intero file: per restituire un pezzo in mezzo bisogna decodificare
-  tutto ciò che precede. Come foglia archivio servirebbe spezzare il flusso in blocchi
-  indipendenti, pagando qualcosa in rapporto; non misurato.
+  modello è adattivo; quello esterno (sotto) ne fissa solo il punto di partenza.
+
+## Blocchi indipendenti e modello esterno
+
+Per leggere a metà file senza decodificare tutto ciò che precede, il file si spezza in blocchi
+indipendenti (`--block`). Un modello esterno (`train`, `--model`) dà a ogni blocco le statistiche dei
+contesti apprese su altri brani. Modello addestrato sui primi 2 MB di 80 brani, misure sugli altri 20
+(164,6 MB, uno ogni cinque in ordine di nome), tutti ricostruiti identici.
+
+| Blocco | Senza modello | Con modello | Lettura di 4 KiB (con modello) |
+|---|---|---|---|
+| file intero | 12,46% | 12,58% | 6,1 s |
+| 1 MiB | 12,00% | 12,39% | 0,75 s |
+| 256 KiB | 11,29% | 12,00% | 0,20 s |
+| 64 KiB | 9,75% | 10,99% | 65 ms |
+
+I tempi sono medie con 20 processi in parallelo. Il modello occupa 32 MiB (2,7 MB con zstd -19) e
+ogni blocco ne fa una copia in memoria.
+
+- Si trasferiscono solo le statistiche dei contesti: con i pesi del mescolatore il risultato
+  peggiorava rispetto a non avere alcun modello.
+- Un modello per classe di brani (k-means con 2 e 4 classi su 8 caratteristiche del segnale) non ha
+  aggiunto nulla rispetto a uno unico. Era una prova di solo conteggio, non nel repository, su una
+  sola raccolta a 320 kbps.
 
 ## Cosa non è verificato
 
