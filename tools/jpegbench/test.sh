@@ -13,6 +13,13 @@ for v in B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-dqt D6 D6-file D
     $J verify --manifest "$w/fix.jsonl" --restored "$w/r-$v" > /dev/null
     echo "$v ok $(stat -c %s "$w/$v.arc")"
 done
+$J inventory --input "$w/fix-pdf" --out "$w/pdf.jsonl"
+for v in B1 P PR PR8; do
+    $J pack --manifest "$w/pdf.jsonl" --variant $v --out "$w/pdf-$v.arc" > "$w/pdf-$v.pack.json"
+    $J unpack --archive "$w/pdf-$v.arc" --out "$w/rp-$v" > "$w/pdf-$v.unpack.json"
+    $J verify --manifest "$w/pdf.jsonl" --restored "$w/rp-$v" | grep -q '"different_or_missing":0,' || { echo "PDF $v diverso"; exit 1; }
+    echo "PDF $v ok $(stat -c %s "$w/pdf-$v.arc")"
+done
 $J analyze --manifest "$w/fix.jsonl" --out "$w/stats"
 $J latency --archive "$w/D3.arc" --n 100 > /dev/null
 # una voce condivisa danneggiata deve essere segnalata

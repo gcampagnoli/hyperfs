@@ -57,6 +57,10 @@ verifica), `perf.sh` (thread, NUMA, latenza, corruzione, aggiornamenti), `split.
 | D7 | sceglie per file il meno costoso |
 | H / HS | scansione con Huffman ottimizzato per file / tabelle comuni, riportata alle originali in lettura |
 | R / R8 | tabelle di Huffman per contesto sul modello di ROMP, 20 o 8 livelli di energia (`romp.hpp`) |
+| P | PDF scomposto: ogni flusso JPEG distinto una volta sola, il resto del file intatto (`pdf.hpp`) |
+| PR / PR8 | come P, con i flussi JPEG in variante R / R8 |
+
+`pdfzstd.py <manifesto>` confronta zstd -3 sul PDF intero e sul PDF scomposto (solo aggregati).
 
 ## Formato dell'archivio (`JPB1`)
 

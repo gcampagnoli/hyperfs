@@ -19,6 +19,9 @@ transcodifica o altri compressori.
 - Tutti gli archivi della matrice sono stati estratti da un processo nuovo e confrontati con gli
   originali: **zero differenze**.
 
+- **Nei PDF della posta** scomporre i flussi JPEG toglie l'11% rispetto a B1, e con R il 18,3%
+  ([sezione](#pdf-i-jpeg-dentro-i-documenti)).
+
 ## Raccolte
 
 | Raccolta | File | Byte | Contenuto |
@@ -229,6 +232,47 @@ Controllati solo tramite ricerca: [Koroteev et al.](https://arxiv.org/abs/2310.1
 immagini, correlazioni deboli fra le posizioni dei coefficienti;
 [Luo et al.](https://arxiv.org/abs/2303.02666) predicono le distribuzioni con reti neurali per la
 codifica aritmetica.
+
+## PDF: i JPEG dentro i documenti
+
+Allegati PDF della stessa posta: 11.446 file (8.221.679.374 byte), 2.494 distinti
+(1.651.962.691 byte), 1.198 dei quali con almeno un JPEG. Si estraggono i flussi scritti tali e quali
+(`DCTDecode` come unico filtro); il resto del PDF si conserva byte per byte. I flussi sono 23.720,
+di cui 21.164 distinti (745,6 MB). Il modello di R è addestrato su questi.
+
+| Variante | Archivio | Δ vs B1 | p95 lettura | Estrazione 100 thread |
+|---|--:|--:|--:|--:|
+| B1 PDF identici | 1.652.694.213 | — | 0,47 ms | 24.477 MiB/s |
+| P scomposto, flussi ripetuti una volta | 1.471.774.454 | −10,95% | 1,3 ms | 20.932 MiB/s |
+| **PR** (20 livelli) | **1.350.163.454** | **−18,31%** | 228 ms | 1.197 MiB/s |
+| PR8 (8 livelli) | 1.353.852.859 | −18,08% | 218 ms | 1.262 MiB/s |
+
+- Il primo guadagno (181 MB) **non richiede ricodifica**: è la stessa immagine che compare in PDF
+  diversi. FastCDC può trovarne una parte, ma qui non è stato confrontato.
+- R sui soli flussi: 745,6 → 624,0 MB, −16,3% (modello di 1,2 MB compreso). Restano originali 1.112
+  flussi (65,6 MB): non gestiti dal lettore o non più piccoli.
+- Verifica 20% (file distinti estratti a caso, seme 42): B1 355,46 MB, P 342,70, PR 312,98, PR con
+  il modello dello sviluppo 314,29. Il guadagno di R su P resta (−8,7% → −8,3%).
+- Per dimensione, PR contro B1 con file casuali: 10 file −8,5%, 100 −11,6%, 1.000 −13,6%, tutti
+  −18,3%.
+- La lettura mediana resta sotto il millisecondo (molti PDF non hanno JPEG), la coda no. PR usa fino
+  a 11 GiB di RAM in creazione.
+- Zero differenze sugli 11.446 file estratti, per tutte e quattro le varianti. 4.800 archivi delle
+  fixture con un bit invertito non hanno fatto cadere il lettore.
+
+**Confronto con zstd -3 per file** (`pdfzstd.py`, calcolato sui file distinti, senza indice):
+
+| Forma | MB | Δ |
+|---|--:|--:|
+| PDF interi compressi | 1.399,5 | — |
+| scomposti: resto e flussi distinti compressi | 1.274,4 | −8,9% |
+| scomposti: resto compresso, flussi in R | 1.223,7 | −12,6% |
+
+È il confronto da guardare per HyperFS: il banco di P e PR non comprime la parte non JPEG
+(725 MB, che zstd porta a 600). Contro flussi già passati da zstd (674,7 MB) R vale il 7,5%.
+
+Non coperti: JPEG sotto un secondo filtro (per esempio `FlateDecode` sopra `DCTDecode`), immagini in
+altri formati e PDF cifrati, che restano come sono. La quota di byte in questi casi non è misurata.
 
 ## Prestazioni
 

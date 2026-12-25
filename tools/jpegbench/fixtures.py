@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Genera le fixture JPEG sintetiche (unico punto in cui si creano nuove immagini). Uso: fixtures.py <cartella>. Serve Pillow."""
-import io, os, random, sys, shutil
+import io, os, random, sys, shutil, zlib
 from PIL import Image
 
 out = sys.argv[1]
@@ -65,3 +65,24 @@ for i in range(3):
     shutil.copy(a, os.path.join(out, f"controlli/copia{i}.jpg"))
     c = f"commento {i}".encode()
     open(os.path.join(out, f"controlli/stesso-flusso{i}.jpg"), "wb").write(data[:2] + b"\xff\xfe" + (len(c) + 2).to_bytes(2, "big") + c + data[2:])
+
+# PDF di prova, in una cartella accanto (<cartella>-pdf): non cambiano la raccolta di JPEG qui sopra.
+def pdf(rel, streams, eol=b"\r\n", tail=b"\n"):
+    d = bytearray(b"%PDF-1.7\n")
+    for i, (filtro, body) in enumerate(streams, 1):
+        d += b"%d 0 obj\n<< /Filter /%s /Length %d >>\nstream" % (i, filtro, len(body)) + eol + body + tail + b"endstream\nendobj\n"
+    open(os.path.join(out + "-pdf", rel), "wb").write(bytes(d + b"%%EOF\n"))
+
+os.makedirs(out + "-pdf", exist_ok=True)
+jp = lambda rel: open(os.path.join(out, rel), "rb").read()
+base_j, edges_j, noise_j = jp("casi/exif.jpg"), jp("estremi/edges.jpg"), jp("estremi/noise.jpg")
+prog_j = jp("casi/33x31-RGB2-p1r0o0.jpg")
+pdf("uno.pdf", [(b"DCTDecode", base_j)])
+pdf("misto.pdf", [(b"FlateDecode", zlib.compress(b"testo " * 500)), (b"DCTDecode", edges_j), (b"DCTDecode", noise_j), (b"DCTDecode", prog_j)], eol=b"\n")
+pdf("ripetuto.pdf", [(b"DCTDecode", base_j), (b"DCTDecode", base_j)], tail=b"")
+pdf("con-coda.pdf", [(b"DCTDecode", jp("casi/dopo-eoi.jpg"))])
+pdf("flate-su-jpeg.pdf", [(b"FlateDecode", zlib.compress(base_j))])
+pdf("senza-immagini.pdf", [(b"FlateDecode", zlib.compress(b"solo testo"))])
+open(os.path.join(out + "-pdf", "troncato.pdf"), "wb").write(b"%PDF-1.4\n1 0 obj\n<<>>\nstream\n" + base_j[:500])
+open(os.path.join(out + "-pdf", "copia.pdf"), "wb").write(open(os.path.join(out + "-pdf", "uno.pdf"), "rb").read())
+shutil.copy(os.path.join(out, "casi/exif.jpg"), os.path.join(out + "-pdf", "sciolto.jpg"))

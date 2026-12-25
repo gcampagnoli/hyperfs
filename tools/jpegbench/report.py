@@ -5,7 +5,7 @@ import collections, csv, json, os, shutil, statistics, sys
 
 run, out = sys.argv[1], sys.argv[2]
 os.makedirs(out, exist_ok=True)
-VARIANTS = "B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-8M D3-32M D3-dqt D6 D6-file D7 H HS R R8".split()
+VARIANTS = "B1 B2 B3-4k B3-64k D0 D1 D2 D3 D3-file D3-dir D3-1M D3-8M D3-32M D3-dqt D6 D6-file D7 H HS R R8 P PR PR8".split()
 
 
 def lines(path):
@@ -13,7 +13,8 @@ def lines(path):
 
 
 rows = []
-for c in ("sint", "posta", "foto"):
+COLL = ("sint", "posta", "foto", "pdf")
+for c in COLL:
     d = f"{run}/out-{c}"
     packs = {v: json.load(open(f"{d}/{v}.pack.json")) for v in VARIANTS if os.path.exists(f"{d}/{v}.pack.json")}
     latency = lines(f"{run}/perf-{c}/latency.jsonl")
@@ -43,7 +44,7 @@ if os.path.exists(f"{out}/matrice.csv"):
                 if k not in ("raccolta", "variante") and old[k]:
                     old[k] = float(old[k]) if "." in old[k] else int(old[k])
             rows.append(old)
-rows.sort(key=lambda r: (("sint", "posta", "foto").index(r["raccolta"]), VARIANTS.index(r["variante"])))
+rows.sort(key=lambda r: (COLL.index(r["raccolta"]), VARIANTS.index(r["variante"])))
 with open(f"{out}/matrice.csv", "w", newline="") as f:
     w = csv.DictWriter(f, rows[0].keys())
     w.writeheader()
@@ -51,7 +52,7 @@ with open(f"{out}/matrice.csv", "w", newline="") as f:
 
 with open(f"{out}/tabella.md", "w") as f:
     f.write("# Matrice completa\n\nGenerata da `report.py`. p95: estrazione di un file, archivio aperto, pagine in cache; vuoto = non misurato.\n")
-    for c in ("posta", "foto", "sint"):
+    for c in ("posta", "foto", "pdf", "sint"):
         f.write(f"\n## {c}\n\n| Variante | Gruppo | File | MiB originali | MiB archivio | MiB dizionari e indici inclusi | Δ vs B1 % "
                 "| Estrazione MiB/s | p95 ms | RAM MiB | Ripiego % byte | Errori finali |\n|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n")
         for r in rows:
@@ -59,7 +60,7 @@ with open(f"{out}/tabella.md", "w") as f:
                 f.write(f"| {r['variante']} | {c} | {r['file']} | {r['S']/2**20:.1f} | {r['A']/2**20:.1f} | {(r['dizionari']+r['indice_e_testata'])/2**20:.2f} "
                         f"| {r['delta_vs_B1_pct']:+.2f} | {r['estrazione_MiB_s_100t']:.0f} | {r['p95_ms']} | {r['ram_estrazione_MiB']} | {r['ripiego_pct_byte']} | {r['errori']} |\n")
 
-for c in ("sint", "posta", "foto"):
+for c in COLL:
     for sub, names in (("scale", ("scale", "split", "split-unpack")), ("perf", ("unpack", "pack", "numa", "latency", "corrupt", "update"))):
         for n in names:
             src = f"{run}/{sub}-{c}/{n}.jsonl"

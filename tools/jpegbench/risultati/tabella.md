@@ -54,6 +54,15 @@ Generata da `report.py`. p95: estrazione di un file, archivio aperto, pagine in 
 | R | foto | 322 | 2866.4 | 2394.5 | 0.74 | -16.46 | 797 | 1104.544 | 4036 | 0.0 | 0 |
 | R8 | foto | 322 | 2866.4 | 2409.9 | 0.23 | -15.93 | 902 | 959.377 | 3754 | 0.0 | 0 |
 
+## pdf
+
+| Variante | Gruppo | File | MiB originali | MiB archivio | MiB dizionari e indici inclusi | Δ vs B1 % | Estrazione MiB/s | p95 ms | RAM MiB | Ripiego % byte | Errori finali |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| B1 | pdf | 11446 | 7840.8 | 1576.1 | 0.70 | +0.00 | 11550 | 0.467 | 682 | 0.0 | 0 |
+| P | pdf | 11446 | 7840.8 | 1403.6 | 0.74 | -10.95 | 10978 | 1.325 | 1683 | 23.25 | 0 |
+| PR | pdf | 11446 | 7840.8 | 1287.6 | 1.88 | -18.30 | 1234 | 228.304 | 2036 | 23.25 | 0 |
+| PR8 | pdf | 11446 | 7840.8 | 1291.1 | 1.05 | -18.08 | 1252 | 217.805 | 1817 | 23.25 | 0 |
+
 ## sint
 
 | Variante | Gruppo | File | MiB originali | MiB archivio | MiB dizionari e indici inclusi | Δ vs B1 % | Estrazione MiB/s | p95 ms | RAM MiB | Ripiego % byte | Errori finali |

@@ -243,6 +243,7 @@ static Dict build_dict(const std::vector<const std::string*>& paths, bool full, 
 #include "seq.hpp"
 #include "huff.hpp"
 #include "romp.hpp"
+#include "pdf.hpp"
 
 static Bytes make_recipe(const Bytes& d, const Parsed& p, const Dict* dict, const Lookup* ids, bool classed, uint64_t* refs_out) {
     if (dict && dict->seq) return make_recipe_seq(d, p, *dict, *ids, refs_out);
@@ -286,7 +287,7 @@ static Bytes make_recipe(const Bytes& d, const Parsed& p, const Dict* dict, cons
 
 // ---------------------------------------------------------------- archivio
 // "JPB1" | dizionari | chunk | indice dei file | payload. Un solo file autonomo.
-enum Method : uint8_t { RAW = 0, RECIPE = 1, CHUNKS = 2, HUFF = 3, ROMP = 4 };
+enum Method : uint8_t { RAW = 0, RECIPE = 1, CHUNKS = 2, HUFF = 3, ROMP = 4, PDF = 5 };
 struct Entry { std::string name; uint64_t size; Sha sh; uint8_t method; uint32_t dict; uint64_t off, len; };
 struct Account { uint64_t payload = 0, dicts = 0, chunk_data = 0, index = 0, total = 0, fallback_files = 0, fallback_bytes = 0, refs = 0, entries = 0, unsupported = 0, unsupported_bytes = 0; };
 
@@ -297,6 +298,7 @@ static Variant variant(const std::string& n) {
     else if (n == "H") v.kind = 8;
     else if (n == "HS") v.kind = 9;
     else if (n == "R" || n == "R8") { v.kind = 10; v.block = n == "R" ? 20 : 8; }
+    else if (n == "P" || n == "PR" || n == "PR8") { v.kind = 11; v.block = n == "P" ? 0 : n == "PR" ? 20 : 8; }      // PDF scomposti
     else if (n == "B2") v.kind = 2;
     else if (n == "B3-4k" || n == "B3-64k") { v.kind = 3; v.block = n == "B3-4k" ? 4096 : 65536; }
     else if (n == "D0") { v.kind = 4; v.scope = "none"; }
@@ -378,7 +380,7 @@ static void cmd_pack(const std::vector<Item>& items, const Variant& v, const std
         std::vector<std::string> src; std::set<std::string> once;
         if (dict_from) { for (auto& it : *dict_from) if (once.insert(it.sha).second) src.push_back(it.root + "/" + it.rel); }
         else for (size_t i : uniq) src.push_back(path[i]);
-        auto td = Clock::now(); Dict d; d.romp = true; d.w = 0; d.spec = train_model(src, unsigned(v.block)); t_dict = secs(td);
+        auto td = Clock::now(); Dict d; d.romp = true; d.w = 0; d.spec = train_model(src.size(), [&](size_t i) { return read_file(src[i]); }, unsigned(v.block)); t_dict = secs(td);
         auto model = load_model(d.spec.data(), d.spec.data() + d.spec.size()); uint32_t sid = add_dict(d);
         parallel(uniq.size(), [&](size_t k, unsigned) {
             size_t i = uniq[k]; Bytes f = read_file(path[i]); Parsed p;
@@ -388,6 +390,53 @@ static void cmd_pack(const std::vector<Item>& items, const Variant& v, const std
             if (rebuild_romp(r.data(), r.data() + r.size(), *model) != f) throw std::runtime_error("ricostruzione diversa: id " + std::to_string(items[i].id));
             payload[i] = std::move(r); method[i] = ROMP; did[i] = sid;
         });
+    } else if (v.kind == 11) {
+        // PDF scomposto: ogni flusso JPEG distinto si tiene una volta sola (originale o in variante R) fra i segmenti
+        std::map<Sha, uint32_t> seen; std::vector<Bytes> streams;
+        std::vector<std::vector<std::pair<size_t, size_t>>> cuts(items.size()); std::vector<std::vector<uint32_t>> ref(items.size());
+        parallel(uniq.size(), [&](size_t k, unsigned) {
+            size_t i = uniq[k]; Bytes d = read_file(path[i]); cuts[i] = pdf_jpegs(d);
+            for (auto [o, n] : cuts[i]) {
+                Sha s = sha(d.data() + o, n); std::lock_guard g(am);
+                auto [it, fresh] = seen.try_emplace(s, uint32_t(streams.size()));
+                if (fresh) streams.emplace_back(d.begin() + o, d.begin() + o + n);
+                ref[i].push_back(it->second); a.refs++;
+            }
+        });
+        a.entries = streams.size();
+        std::vector<uint8_t> isr(streams.size(), 0); std::unique_ptr<Model> model; uint32_t sid = 0;
+        if (v.block && !streams.empty()) {
+            std::vector<Bytes> ext;
+            if (dict_from) { std::set<Sha> once; for (auto& it : *dict_from) { Bytes d = read_file(it.root + "/" + it.rel); for (auto [o, n] : pdf_jpegs(d)) if (once.insert(sha(d.data() + o, n)).second) ext.emplace_back(d.begin() + o, d.begin() + o + n); } }
+            const std::vector<Bytes>& src = dict_from ? ext : streams;
+            auto td = Clock::now(); Dict d; d.romp = true; d.w = 0; d.spec = train_model(src.size(), [&](size_t i) { return src[i]; }, unsigned(v.block)); t_dict = secs(td);
+            model = load_model(d.spec.data(), d.spec.data() + d.spec.size()); sid = add_dict(d); a.entries = streams.size();
+        }
+        uint64_t raw_streams = 0, raw_bytes = 0, stream_bytes = 0; for (auto& s : streams) stream_bytes += s.size();
+        parallel(streams.size(), [&](size_t k, unsigned) {
+            if (!model) return;
+            Bytes& f = streams[k]; Parsed p;
+            if (!load_parsed(f, p)) { std::lock_guard g(am); raw_streams++; raw_bytes += f.size(); return; }
+            Bytes r = make_recipe_romp(f, p, *model);
+            if (r.size() >= f.size() || r == f) { std::lock_guard g(am); raw_streams++; raw_bytes += f.size(); return; }
+            if (rebuild_romp(r.data(), r.data() + r.size(), *model) != f) throw std::runtime_error("ricostruzione diversa: flusso " + std::to_string(k));
+            f = std::move(r); isr[k] = 1;
+        });
+        a.unsupported = raw_streams; a.unsupported_bytes = raw_bytes;
+        parallel(uniq.size(), [&](size_t k, unsigned) {
+            size_t i = uniq[k]; Bytes d = read_file(path[i]);
+            if (cuts[i].empty()) { payload[i] = std::move(d); return; }
+            Bytes r; put_v(r, cuts[i].size()); size_t last = 0;
+            for (size_t j = 0; j < cuts[i].size(); j++) {
+                auto [o, n] = cuts[i][j];
+                put_b(r, d.data() + last, o - last); put_v(r, uint64_t(ref[i][j]) << 1 | isr[ref[i][j]]); last = o + n;
+            }
+            put_b(r, d.data() + last, d.size() - last);
+            payload[i] = std::move(r); method[i] = PDF; did[i] = sid;
+        });
+        chunks = std::move(streams);
+        fprintf(stderr, "{\"variant\":\"%s\",\"streams\":%zu,\"unique_streams\":%zu,\"stream_bytes\":%lu,\"raw_streams\":%lu,\"raw_stream_bytes\":%lu}\n",
+                v.name.c_str(), size_t(a.refs), chunks.size(), stream_bytes, v.block ? raw_streams : chunks.size(), v.block ? raw_bytes : stream_bytes);
     } else {
         // gruppi di ambito: tutta la raccolta, cartella, N MiB consecutivi o singolo file
         std::vector<std::vector<size_t>> groups; 
@@ -537,6 +586,20 @@ struct Archive {
         } else if (f.method == ROMP) {
             if (!f.dict || f.dict > dicts.size() || !models[f.dict - 1]) throw std::runtime_error("modello");
             o = rebuild_romp(pl.data(), pl.data() + pl.size(), *models[f.dict - 1]);
+        } else if (f.method == PDF) {
+            const uint8_t* p = pl.data(); const uint8_t* e = p + pl.size();
+            auto copy = [&] { uint64_t l = get_v(p, e); if (l > size_t(e - p)) throw std::runtime_error("ricetta PDF"); o.insert(o.end(), p, p + l); p += l; };
+            for (uint64_t n = get_v(p, e), j = 0; j < n; j++) {
+                copy(); uint64_t x = get_v(p, e), id = x >> 1; if (id >= chunks.size()) throw std::runtime_error("flusso");
+                Bytes c(chunks[id].second); pread_all(c.data(), c.size(), head_bytes + chunks[id].first); rd += c.size();
+                if (x & 1) {
+                    if (!f.dict || f.dict > dicts.size() || !models[f.dict - 1]) throw std::runtime_error("modello");
+                    c = rebuild_romp(c.data(), c.data() + c.size(), *models[f.dict - 1]);
+                }
+                o.insert(o.end(), c.begin(), c.end());
+                if (o.size() > f.size) throw std::runtime_error("ricetta PDF");
+            }
+            copy();
         } else if (f.method == HUFF) {
             if (f.dict > dicts.size() || (f.dict && !tables[f.dict - 1])) throw std::runtime_error("tabelle");
             o = rebuild_huff(pl.data(), pl.data() + pl.size(), f.dict ? tables[f.dict - 1].get() : nullptr);

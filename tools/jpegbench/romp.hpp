@@ -113,10 +113,10 @@ static std::unique_ptr<Model> load_model(const uint8_t* p, const uint8_t* e) {
 }
 
 // addestramento: due passate (taglie massime, poi conteggi per contesto); restituisce il modello serializzato
-static Bytes train_model(const std::vector<std::string>& src, unsigned L) {
+static Bytes train_model(size_t nsrc, const std::function<Bytes(size_t)>& get, unsigned L) {
     Model m; m.L = L; std::mutex mu;
-    parallel(src.size(), [&](size_t i, unsigned) {
-        Bytes d = read_file(src[i]); Parsed p; if (!load_parsed(d, p)) return;
+    parallel(nsrc, [&](size_t i, unsigned) {
+        Bytes d = get(i); Parsed p; if (!load_parsed(d, p)) return;
         std::array<std::array<uint8_t, 64>, 2> x{};
         for (size_t k = 0; k < p.s.pos.size(); k++) { int c = p.s.pos[k].comp ? 1 : 0; for (int z = 1; z < 64; z++) x[c][z] = std::max<uint8_t>(x[c][z], uint8_t(cat(p.s.coef[k][z]))); }
         std::lock_guard g(mu); for (int c = 0; c < 2; c++) for (int z = 0; z < 64; z++) m.maxs[c][z] = std::max(m.maxs[c][z], x[c][z]);
@@ -124,8 +124,8 @@ static Bytes train_model(const std::vector<std::string>& src, unsigned L) {
     for (auto& a : m.maxs) a[0] = 11;
     m.prepare();
     std::vector<std::vector<uint32_t>> per(THREADS);
-    parallel(src.size(), [&](size_t i, unsigned t) {
-        Bytes d = read_file(src[i]); Parsed p; if (!load_parsed(d, p)) return;
+    parallel(nsrc, [&](size_t i, unsigned t) {
+        Bytes d = get(i); Parsed p; if (!load_parsed(d, p)) return;
         if (per[t].empty()) per[t].assign(size_t(m.contexts()) * 256, 0);
         walk_file(m, p, [&](unsigned ctx, unsigned s, uint32_t, unsigned) { per[t][size_t(ctx) * 256 + s]++; });
     });
