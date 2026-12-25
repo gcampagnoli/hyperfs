@@ -63,6 +63,8 @@ verifica), `perf.sh` (thread, NUMA, latenza, corruzione, aggiornamenti), `split.
 `pdfzstd.py <manifesto>` confronta zstd -3 sul PDF intero e sul PDF scomposto (solo aggregati).
 
 `jxl.py <manifesto> <archivio R>` confronta JPEG XL senza perdita (servono `cjxl` e `djxl`) con la variante R.
+`jxlenc.py`, `jxlserve` (libjxl) e `pjgserve` (packJPG, sorgenti non inclusi) misurano il costo di restituire il JPEG
+originale da un archivio ricompresso; comandi in `docs/15-benchmark-jpeg-dct.md`.
 
 `omp.cpp` è una prova a parte: sparse coding (OMP e Regularized OMP) dei blocchi DCT, esito negativo nel rapporto.
 

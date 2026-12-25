@@ -8,6 +8,9 @@ transcodifica o altri compressori.
 
 - **Ammettendo JPEG XL** (prova fatta dopo), batte R: −17,5% foto e −20,7% posta; sommargli R non
   serve ([sezione](#jpeg-xl-e-jpeg-xl-con-romp)).
+- **Restituendo il JPEG originale**, JPEG XL è il miglior equilibrio; packJPG occupa circa il 4% in
+  meno di lui ma a restituire un file è circa 5 volte più lento
+  ([sezione](#servire-il-jpeg-originale-jpeg-xl-romp-e-packjpg)).
 - **La cosa che rende di più, dopo i file identici, sono le tabelle di Huffman scelte per contesto
   (variante R, sul modello di ROMP):** rispetto a B1 −13,0% sulla posta e −16,5% sulle foto, con
   ricostruzione identica. Sulla parte di verifica, con il modello addestrato solo sullo sviluppo,
@@ -256,10 +259,70 @@ applicare R equivale a R da solo. Si può invece scegliere per ogni file il più
   **la combinazione non conviene**.
 - JPEG XL tratta anche i progressivi, che R lascia interi; 103 file della posta (16,0 MB) restano
   originali perché non tornano identici o non diventano più piccoli.
-- Ricostruzione di un file con `djxl`, un thread, avvio del processo compreso, p50 / p95: foto
-  479 / 693 ms (R 727 / 1.105), posta 9,6 / 93 ms (R 4,4 / 81, dentro il processo).
+- I tempi di ricostruzione sono nella sezione che segue, misurati allo stesso modo per tutti.
 - Se JPEG XL è ammesso, per i dati freddi è la scelta migliore; R resta per chi vuole tenere la
   codifica JPEG o non portarsi dietro un decodificatore grande.
+
+## Servire il JPEG originale: JPEG XL, ROMP e packJPG
+
+Misure del 25 dicembre 2026. Il file si conserva ricompresso e a chi lo chiede si restituisce il JPEG
+originale, byte per byte. Tre modi: JPEG XL (`cjxl` 0.10.3 `-e 7`, decodifica con libjxl), ROMP
+(variante R) e [packJPG](https://github.com/packjpg/packjpg) 2.5n (commit `584297f`, LGPL-3).
+La decodifica avviene per tutti **dentro il processo** (`jpegbench`, `jxlserve`, `pjgserve`), con le
+stesse richieste (stesso seme) e lo SHA-256 controllato. In scrittura ogni file è verificato al
+ritorno. **Zero errori di rilettura.**
+
+| Spazio | foto | Δ | posta | Δ |
+|---|--:|--:|--:|--:|
+| originali distinti | 3.005.635.305 | — | 714.173.060 | — |
+| ROMP (modello e indice compresi) | 2.510.809.078 | −16,5% | 621.986.198 | −12,9% |
+| JPEG XL | 2.479.859.514 | −17,5% | 566.034.831 | −20,7% |
+| packJPG | **2.372.431.621** | **−21,1%** | **543.355.454** | **−23,9%** |
+
+JPEG XL e packJPG sono la somma dei file, senza indice. Restano in originale 103 immagini della posta
+con JPEG XL e 33 con packJPG; nessuna foto.
+
+| Scrittura, 64 in parallelo (tempo / CPU) | foto | posta |
+|---|--:|--:|
+| ROMP (addestramento compreso) | 29 s / 1.034 s | 10 s / 295 s |
+| JPEG XL | 18 s / 1.058 s | 9,5 s / 418 s |
+| packJPG | 30 s / 1.545 s | 8,7 s / 405 s |
+
+Lettura di un file alla volta, in millisecondi (p50 / p95 / p99):
+
+| | foto | posta |
+|---|--:|--:|
+| file non compresso | 1,5 / 2,8 / 4,2 | 0,02 / 0,36 / 1,0 |
+| ROMP | 730 / 1.105 / 1.209 | 4,3 / 80 / 232 |
+| JPEG XL, 1 thread | 475 / 638 / 676 | 3,8 / 65 / 195 |
+| JPEG XL, 8 thread | 230 / 287 / 298 | 4,2 / 53 / 139 |
+| packJPG | 2.336 / 3.735 / 4.268 | 18 / 325 / 631 |
+
+Sulle foto packJPG è misurato su 300 richieste invece di 1.000; ROMP e JPEG XL rimisurati sulle
+stesse 300 danno valori quasi uguali. packJPG non divide un file fra più thread.
+
+Tutti i file, richiesti in parallelo (MiB/s restituiti):
+
+| thread | 1 | 8 | 32 | 64 | 128 |
+|---|--:|--:|--:|--:|--:|
+| foto, ROMP | 12 | 95 | 355 | 642 | **895** |
+| foto, JPEG XL | 20 | 152 | 503 | 715 | 571 |
+| foto, packJPG | 3,8 | 30 | 109 | 190 | 242 |
+| posta, ROMP | 13 | 100 | 385 | 710 | **937** |
+| posta, JPEG XL | 16 | 127 | 459 | 717 | 728 |
+| posta, packJPG | 3,6 | 29 | 110 | 201 | 265 |
+
+Memoria massima a 128 thread (foto / posta): ROMP 4,5 / 1,7 GiB, JPEG XL 13 / 9,4 GiB, packJPG
+15 / 12 GiB.
+
+**Scelta.** Per i file archiviati che qualcuno può ancora aprire, JPEG XL. packJPG solo per un
+archivio quasi mai riletto: in più di JPEG XL fa risparmiare 107 MB sulle foto e 23 MB sulla posta,
+e una foto richiede oltre 2 secondi. ROMP solo se conta servire moltissimi file insieme con poca
+memoria. In tutti i casi la ricompressione ha senso solo per i file inattivi, e il decodificatore
+sta nel demone, non nel modulo.
+
+La macchina è condivisa con altri lavori: piccole differenze sui tempi non contano. Dati:
+`tools/jpegbench/risultati/serve.jsonl` e `serve-packjpg.jsonl`.
 
 ## Regularized OMP sui blocchi DCT: provato, non conviene
 
@@ -423,6 +486,10 @@ troncate). In nessun archivio un file non gestito viene perso: resta intero.
     ./jpegbench latency --manifest <raccolta>.jsonl --n 1000 [--cold]
     ./jpegbench selftest --manifest <raccolta>.jsonl
     ./jpegbench report --run <cartella-prova> --out risultati
+    make jxlserve && make pjgserve PACKJPG=<sorgenti packJPG>/source      # dopo `make lib` lì
+    python3 jxlenc.py <raccolta>.jsonl <cartella> <elenco>
+    ./jxlserve latency <elenco> 1000 1        ./jxlserve unpack <elenco> 64
+    ./pjgserve pack <sorgenti> <cartella> <elenco> 64    ./pjgserve latency <elenco> 1000
 
 La divisione sviluppo/verifica e le misure a dizionario congelato sono state rifatte dopo due
 correzioni: le foto finivano tutte in un solo gruppo, e il dizionario congelato contava le copie
