@@ -1,0 +1,11 @@
+[package]
+name = "leptonshim"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+lepton_jpeg = { path = "../lepton_jpeg_rust/lib" }
+[lib]
+crate-type = ["staticlib"]
+[profile.release]
+lto = true
+[workspace]

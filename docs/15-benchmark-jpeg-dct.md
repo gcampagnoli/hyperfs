@@ -324,6 +324,81 @@ sta nel demone, non nel modulo.
 La macchina è condivisa con altri lavori: piccole differenze sui tempi non contano. Dati:
 `tools/jpegbench/risultati/serve.jsonl` e `serve-packjpg.jsonl`.
 
+## Lepton, imDedup e Wu et al.
+
+Stesse raccolte della sezione precedente (322 foto, 3.005.635.305 byte; 2.460 JPEG distinti di posta,
+714.173.060 byte). Le foto e la posta sono dati privati: qui ci sono solo aggregati, la misura non è riproducibile
+da altri sugli stessi file. Ogni file riletto è stato confrontato con l'originale (SHA-256): nessuna differenza.
+Risultati in `tools/jpegbench/risultati/lepton.jsonl` e `imdedup-wu.jsonl`.
+
+| Metodo | Spazio risparmiato, foto / posta | p50 foto / posta | p95 foto / posta | Migliore lettura parallela, MiB/s |
+|---|---|---|---|---|
+| Lepton, 8 partizioni | 20,9 % / 22,85 % | 107 / 13 ms | 171 / 46 ms | 691 / 787 |
+| Lepton, 1 partizione | 21,18 % / 23,81 % | 764 / 10,5 ms | 1.149 / 123 ms | 600 / 664 |
+| imDedup | 0 % / 2,6 % | 1,7 / 0,03 ms | 5,7 / 24 ms | non confrontabile / 753 |
+| Wu, catene libere | 17,0 % / 18,8 % | 2,9 s / 8,7 ms | 11,7 s / 208 ms | 105 / 331 |
+| Wu, catene di 1 | 16,6 % / 18,7 % | 1,4 s / 8,7 ms | 3,1 s / 169 ms | 222 / 354 |
+
+- **Lepton**: libreria `microsoft/lepton_jpeg_rust` (commit `ce95840`, Apache-2.0) dietro un'interfaccia C minima.
+  45 JPEG di posta restano originali.
+- **imDedup** (Deng et al., ICDE 2022): Feature Map, differenze per blocchi DCT, blocchi nuovi riscritti in JPEG,
+  come nell'articolo; per le istruzioni si usa zstd invece di FSE/Huffman. Fra le 322 foto non trova immagini simili
+  e le lascia intatte: la velocità di lettura lì è quella di un file non compresso. Sulla posta 530 immagini hanno
+  una base, catena massima 4. Serve solo dove ci sono quasi-copie.
+- **Wu et al.**: è una **ricostruzione** da materiale divulgativo, non il programma degli autori, e i numeri non
+  vanno attribuiti a loro. Dello schema originale restano l'albero di predizione, l'allineamento geometrico e
+  fotometrico, la scelta intra/inter e la codifica dei residui DCT. Candidati, punti di Harris, RANSAC, blocchi
+  16×16, modi intra, ricerca al mezzo pixel, codificatore e contesti sono scelte nostre. Il guadagno viene quasi
+  tutto dalla codifica dei coefficienti: limitare le catene a 1 costa 0,4 punti sulle foto. 217 JPEG di posta
+  restano originali.
+
+I tempi di Wu con catene di 1 si sono sovrapposti in parte alla prova di `lfc`; lo spazio non ne risente.
+
+## Il salto a bassa frequenza predice i segni? (`lfc`)
+
+Ipotesi provata: un salto forte fra i DC di due blocchi adiacenti rende più probabile che i coefficienti AC
+omologhi abbiano segno opposto. Canale Y delle 322 foto (`segni`, `risultati/lfc-segni.txt`); le fasce sono
+|salto| ≤ mediana, ≤ p90, oltre.
+
+| Salto | Segno opposto, frequenze pari | Frequenze dispari |
+|---|---|---|
+| basso | 45,7 % | 52,9 % |
+| medio | 46,7 % | 51,4 % |
+| alto | 49,5 % | 50,1 % |
+
+L'ipotesi **non regge**: con il salto forte il segno è casuale. Sottrarre il coefficiente del vicino moltiplica
+l'energia del residuo per 1,69 e abbassa gli zeri dal 48,7 % al 43,2 %. I predittori di bordo invece azzeccano il
+segno nel 66 % (continuità alla Lepton) e nel 70 % dei casi (gradiente dei DC vicini).
+
+`lfc` non sottrae nulla: usa le predizioni solo come contesto di un codificatore aritmetico, con più modelli
+combinati da un mescolatore (con un contesto unico, sommare indizi peggiorava per diluizione). Tutte le varianti
+rileggono identiche al byte (`risultati/lfc.jsonl`).
+
+| Indizi oltre ai coefficienti vicini | Spazio risparmiato |
+|---|---|
+| nessuno | 19,29 % |
+| salto LF | 19,60 % |
+| DC di tutti i vicini | 19,79 % |
+| continuità sul bordo | 20,55 % |
+| i tre insieme | 20,78 % |
+| continuità sul bordo, DC codificato per ultimo | 21,45 % |
+
+La versione migliore produce un archivio dello 0,34 % più piccolo di Lepton a 1 partizione, ma legge in 3,1 s
+(p50; p95 4,9 s) contro 0,76 s, e contro 0,11 s di Lepton a 8 partizioni. **Per servire i file resta preferibile
+Lepton a 8 partizioni.**
+
+Limiti:
+
+- il tasso di apprendimento e il limite dei contatori sono regolati su 33 delle 322 foto (una ogni dieci);
+- il mescolatore è in virgola mobile: la rilettura è garantita solo con lo stesso eseguibile. Un file system
+  richiederebbe aritmetica intera;
+- non fatti: intervalli di confidenza, corpus diviso per categorie, sorgenti senza perdita, libjxl modificato,
+  geometria VarDCT (nei JPEG i blocchi sono tutti 8×8).
+
+Dalla lettura dei sorgenti di libjxl (ramo principale, tramite una sintesi, da verificare riga per riga): il formato
+permette di scegliere i contesti AC in base a soglie sui DC; la transcodifica dei JPEG le usa, la compressione
+VarDCT con perdita no.
+
 ## Regularized OMP sui blocchi DCT: provato, non conviene
 
 È un altro «ROMP»: *Regularized Orthogonal Matching Pursuit* (Needell e Vershynin), proposto per
@@ -490,6 +565,11 @@ troncate). In nessun archivio un file non gestito viene perso: resta intero.
     python3 jxlenc.py <raccolta>.jsonl <cartella> <elenco>
     ./jxlserve latency <elenco> 1000 1        ./jxlserve unpack <elenco> 64
     ./pjgserve pack <sorgenti> <cartella> <elenco> 64    ./pjgserve latency <elenco> 1000
+    make lepserve imdedup wu lfc segni
+    ./lepserve pack <sorgenti> <cartella> <elenco> 64 8   ./lepserve latency <elenco> 1000
+    ./imdedup pack <sorgenti> <cartella> 64 0             ./wu pack <sorgenti> <cartella> 64 [profondita']
+    ./lfc pack <sorgenti> <cartella> 32 12                ./lfc unpack <sorgenti> <cartella> 32 12
+    ./segni <sorgenti> 12
 
 La divisione sviluppo/verifica e le misure a dizionario congelato sono state rifatte dopo due
 correzioni: le foto finivano tutte in un solo gruppo, e il dizionario congelato contava le copie

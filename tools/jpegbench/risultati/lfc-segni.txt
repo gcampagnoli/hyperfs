@@ -1,0 +1,10 @@
+soglie |d|: p50=11 p90=138
+salto basso, frequenza pari: segno opposto 45.68% (1304305244 coppie)
+salto basso, frequenza dispari: segno opposto 52.87% (1164579977 coppie)
+salto medio, frequenza pari: segno opposto 46.66% (1357369941 coppie)
+salto medio, frequenza dispari: segno opposto 51.37% (1233538484 coppie)
+salto alto, frequenza pari: segno opposto 49.53% (404531612 coppie)
+salto alto, frequenza dispari: segno opposto 50.12% (376970809 coppie)
+zeri: originale 48.65%, dopo q-a 43.17%; energia del residuo q-a / energia di q: 1.69
+segno sbagliato dal predittore continuita' sul bordo: 33.97%
+segno sbagliato dal predittore gradiente dei DC vicini: 30.50%

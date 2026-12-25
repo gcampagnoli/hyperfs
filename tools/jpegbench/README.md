@@ -66,6 +66,10 @@ verifica), `perf.sh` (thread, NUMA, latenza, corruzione, aggiornamenti), `split.
 `jxlenc.py`, `jxlserve` (libjxl) e `pjgserve` (packJPG, sorgenti non inclusi) misurano il costo di restituire il JPEG
 originale da un archivio ricompresso; comandi in `docs/15-benchmark-jpeg-dct.md`.
 
+`lepserve` (Lepton), `imdedup`, `wu` (ricostruzione), `lfc` e `segni` confrontano altri modi di conservare un JPEG
+e rileggerlo identico. Gli ingressi sono elenchi di righe `<percorso><TAB><sha256>`; risultati e limiti in
+`docs/15-benchmark-jpeg-dct.md`.
+
 `omp.cpp` è una prova a parte: sparse coding (OMP e Regularized OMP) dei blocchi DCT, esito negativo nel rapporto.
 
 ## Formato dell'archivio (`JPB1`)
