@@ -64,6 +64,8 @@ verifica), `perf.sh` (thread, NUMA, latenza, corruzione, aggiornamenti), `split.
 
 `jxl.py <manifesto> <archivio R>` confronta JPEG XL senza perdita (servono `cjxl` e `djxl`) con la variante R.
 
+`omp.cpp` è una prova a parte: sparse coding (OMP e Regularized OMP) dei blocchi DCT, esito negativo nel rapporto.
+
 ## Formato dell'archivio (`JPB1`)
 
 Testata: dizionari (tipo, larghezza, voci, dati, SHA-256), tabella dei segmenti, indice dei file

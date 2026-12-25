@@ -261,6 +261,36 @@ applicare R equivale a R da solo. Si può invece scegliere per ogni file il più
 - Se JPEG XL è ammesso, per i dati freddi è la scelta migliore; R resta per chi vuole tenere la
   codifica JPEG o non portarsi dietro un decodificatore grande.
 
+## Regularized OMP sui blocchi DCT: provato, non conviene
+
+È un altro «ROMP»: *Regularized Orthogonal Matching Pursuit* (Needell e Vershynin), proposto per
+descrivere ogni blocco con pochi atomi di un dizionario più il resto esatto. Non ha a che fare con le
+varianti R / R8. `omp.cpp` confronta, sui 63 coefficienti AC dei blocchi non nulli, i bit del blocco
+codificato com'è con quelli di indici, pesi e resto. 60.000 blocchi di addestramento, 20.000 di
+verifica presi da file diversi (seme 42); luminanza e crominanza separate; 256 e 1.024 atomi
+(blocchi campionati o k-means); s = 1, 2, 4; f = 4.
+
+Le stime sono a favore del dizionario: entropia ideale, dizionario non contato, nessun contesto fra
+blocchi, selettore che tiene il blocco originale quando conviene.
+
+| Guadagno massimo sui bit AC | foto | posta |
+|---|--:|--:|
+| ROMP | 0,17% | 0,89% |
+| OMP | 0,74% | 1,53% |
+| ROMP con indici e pesi gratis | 18,8% | 16,1% |
+
+- ROMP usa il dizionario al più sul 9% dei blocchi nelle foto e sull'11% nella posta; OMP, che
+  sceglie meno atomi, fa sempre meglio.
+- Sul file intero il guadagno sarebbe minore: mancano DC, testate e dizionario.
+- **Decisione: non si costruisce il formato con ROMP per i JPEG.** Audio e video non sono stati
+  provati.
+- Non provati: K-SVD, più di 1.024 atomi, s maggiore di 4.
+
+Comandi (valori grezzi in `risultati/omp.jsonl`):
+
+    g++ -std=c++23 -O3 -march=native -fopenmp omp.cpp -o omp -ljpeg
+    OMP_NUM_THREADS=64 ./omp <raccolta>.jsonl
+
 ## PDF: i JPEG dentro i documenti
 
 Allegati PDF della stessa posta: 11.446 file (8.221.679.374 byte), 2.494 distinti
