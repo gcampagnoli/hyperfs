@@ -1,13 +1,14 @@
 #!/bin/bash
-# Prenotazione dello spazio per le pagine sporche: volume pieno.
-# Uso: run-vm-dict-test.sh <cartella-di-lavoro> <cartella-corpus>
+# Disposizione fisica del B-tree (TREE_LAYOUT): misura, riordino, idempotenza, snapshot, demone.
+# Uso: run-vm-treelay-test.sh <cartella-di-lavoro>
+# Volume di 64 MiB: a 24 o 32 MiB lo spazio libero e' troppo frammentato e il riordino risponde ENOSPC (zona contigua < 16 blocchi).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); TOP=$HERE/../..
 W=${1:?uso}
 KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=$TOP/user/build; BB=$(command -v busybox)
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
-"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L tl -s ${VOL_MB:-24} "$W/c.img" >/dev/null
+"$HFS/mkfs.hyperfs" ${MKFSARGS:-} -L tl -s ${VOL_MB:-64} "$W/c.img" >/dev/null
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$HFS/hyperfs-ctl" "$HFS/hyperfs-dictstat" "$HFS/hyperfsd" "$W/initrd/"
 for b in "$BB" "$HFS/hyperfs-ctl" "$HFS/hyperfs-dictstat" "$HFS/hyperfsd"; do for l in $(ldd "$b" 2>/dev/null | grep -o '/[^ ]*'); do mkdir -p "$W/initrd$(dirname "$l")" "$W/initrd/lib64"; cp -L "$l" "$W/initrd$l"; cp -L "$l" "$W/initrd/lib64/"; done; done
 install -m755 "$HERE/guest-treelay-init.sh" "$W/initrd/init"
