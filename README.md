@@ -131,6 +131,8 @@ soltanto; i codec che ricostruiscono dati sono quelli del modulo (base64, ed esa
 ## Misure
 
 Tutte in VM (QEMU/KVM) su un server AMD EPYC con NVMe. Sono indicazioni su questi carichi, non un giudizio generale.
+Il confronto coi thread e quello sui parametri sono su immagine su file, coi predefiniti attuali; posta vera e posta
+sintetica sono precedenti e non rimisurate.
 I grafici si rigenerano con `python3 docs/img/genera.py`.
 
 ### Spazio e lettura su posta vera
@@ -155,13 +157,13 @@ base64 una lettura di 4 KiB può costare la decodifica di 88 KiB. I dizionari, s
 
 In lettura HyperFS è alla pari; la consegna va circa a metà di ext4.
 
-### Dove è ancora indietro
+### Al crescere dei thread
 
 ![Scalabilità](docs/img/grafico-scalabilita.svg)
 
-Scritture, creazioni e `fsync` **scalano male coi thread**: l'albero ha un unico lock (i grafici sono precedenti ai nuovi predefiniti,
-vedi [`docs/17-limiti-risolti.md`](docs/17-limiti-risolti.md)). La lettura casuale 4K è invece
-vicina a ext4 (99k contro 121k op/s a 32 thread).
+La scrittura casuale tiene sui 22k op/s anche a 32 thread (ext4 59k). Creazioni, cancellazioni e
+`fdatasync` restano **indietro coi thread**: l'albero ha un unico lock. La lettura casuale 4K è vicina a ext4
+(72k contro 74k op/s a 32 thread). ext4 non calcola checksum sui dati, HyperFS sì.
 
 ### Effetto dei parametri opzionali
 

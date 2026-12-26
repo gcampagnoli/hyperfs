@@ -437,3 +437,64 @@ Il predefinito è poi passato a 8 KiB (1 / 8 / 64). Test unitari e prove in VM d
 parte con KASAN, tranne `treelay` (fallisce allo stesso modo col modulo e gli strumenti di prima, con questo corpus).
 Adeguate due prove: `seq` (file più grande) e `daemon-pack` (la coda casuale dei messaggi non veniva generata perché
 nella VM `od` non produce nulla).
+
+## Confronto rifatto con i predefiniti attuali (`wb_batch=256`, `group_commit`, `lazy_seal`)
+
+Modulo al commit `88dbe39`. È stato rieseguito solo HyperFS, con lo stesso carico, kernel (6.19.9) e tipo di volume (immagine su file in VM, 32 CPU,
+8 GB, 4 GiB e 64000 file) della prima tabella di questo documento; i valori di ext4 sono quelli di allora. Mediane di 3
+ripetizioni, op/s o MiB/s; 18 esecuzioni, `fsck` pulito.
+
+| prova | FS | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| scrittura sequenziale | HyperFS | 458 | 696 | 706 | 715 | 749 | 754 |
+|  | ext4 | 584 | 892 | 969 | 981 | 981 | 970 |
+| lettura sequenziale | HyperFS | 577 | 1177 | 1741 | 2117 | 2761 | 2853 |
+|  | ext4 | 1850 | 4241 | 7110 | 8786 | 7804 | 8594 |
+| lettura casuale 4K | HyperFS | 2352 | 4887 | 9904 | 20931 | 43272 | 71672 |
+|  | ext4 | 2799 | 5748 | 12259 | 21578 | 48554 | 74111 |
+| scrittura casuale 4K | HyperFS | 21299 | 22548 | 22888 | 22513 | 22137 | 22061 |
+|  | ext4 | 49556 | 54755 | 57282 | 58879 | 59450 | 59362 |
+| creazione file | HyperFS | 36187 | 33857 | 34026 | 27884 | 14892 | 15196 |
+|  | ext4 | 30897 | 41872 | 53463 | 59275 | 66794 | 63956 |
+| stat (da cache) | HyperFS | 899871 | 1578834 | 2578184 | 3727939 | 5127486 | 8084505 |
+|  | ext4 | 852773 | 1490908 | 2415651 | 3803710 | 5932169 | 9389682 |
+| lettura file piccoli | HyperFS | 2238 | 4110 | 7494 | 13497 | 20243 | 45060 |
+|  | ext4 | 3770 | 4418 | 8431 | 19242 | 42085 | 65903 |
+| cancellazione | HyperFS | 54625 | 50663 | 49405 | 47771 | 49485 | 47546 |
+|  | ext4 | 68328 | 97612 | 171451 | 264996 | 311495 | 381333 |
+| creazione, cartella comune | HyperFS | 35451 | 32863 | 30348 | 23893 | 17922 | 20045 |
+|  | ext4 | 30715 | 32352 | 33112 | 31070 | 30272 | 32332 |
+| cancellazione, cartella comune | HyperFS | 64227 | 53360 | 53260 | 50610 | 49349 | 49946 |
+|  | ext4 | 63398 | 85839 | 102611 | 99269 | 84332 | 97343 |
+| append + fdatasync | HyperFS | 300 | 266 | 353 | 485 | 340 | 300 |
+|  | ext4 | 359 | 490 | 688 | 1014 | 2004 | 3296 |
+| rilettura dopo scritture | HyperFS | 318 | 529 | 832 | 1018 | 1258 | 1273 |
+|  | ext4 | 1630 | 2599 | 3448 | 3929 | 4669 | 4647 |
+
+- La differenza da HyperFS della prima tabella **non è tutta merito dei predefiniti**: fra le due misure il modulo è
+  cambiato anche per altro. L'effetto dei soli predefiniti, a parità di codice, è in `17-limiti-risolti.md`.
+- La lettura di file piccoli a 1 thread è circa la metà di allora (2238 contro 4799 op/s). Il modulo precedente a queste
+  ultime modifiche dà lo stesso valore (circa 2200): il calo viene da prima, e la causa non è stata cercata.
+- Gli altri file system non sono stati rimisurati.
+
+### Parametri sui file PLAIN
+
+Stesse condizioni, mediane (min-max) di 3; 18 esecuzioni per `wb_batch=0` e finestra, `fsck` pulito.
+
+| prova | thread | `wb_batch=0` | `wb_batch=256` (predefinito) | 256 + `adaptive_window` |
+|---|---|---|---|---|
+| scrittura sequenziale MiB/s | 1 | 595 (587-604) | 458 (306-731) | 698 (460-772) |
+| scrittura sequenziale MiB/s | 8 | 465 (454-504) | 715 (706-732) | 721 (682-733) |
+| scrittura sequenziale MiB/s | 32 | 414 (401-460) | 754 (753-778) | 635 (511-796) |
+| lettura sequenziale MiB/s | 1 | 718 (642-742) | 577 (572-609) | 1037 (844-1105) |
+| lettura sequenziale MiB/s | 8 | 990 (926-1182) | 2117 (2089-2311) | 2409 (2407-2509) |
+| lettura sequenziale MiB/s | 32 | 1106 (1098-1234) | 2853 (2776-3316) | 2093 (1733-3092) |
+| scrittura casuale op/s | 1 | 23695 (22017-25730) | 21299 (19960-27970) | 25124 (24650-25410) |
+| scrittura casuale op/s | 8 | 11704 (11608-12845) | 22513 (21829-22600) | 23088 (21916-25057) |
+| scrittura casuale op/s | 32 | 11267 (10171-11302) | 22061 (22003-22094) | 20827 (18184-23008) |
+| creazione op/s | 1 | 36992 (35872-37064) | 36187 (32458-36511) | 36331 (36183-36392) |
+| creazione op/s | 8 | 33642 (33206-33963) | 27884 (24787-28568) | 32422 (27881-33476) |
+| creazione op/s | 32 | 16144 (15960-16849) | 15196 (14588-15629) | 17027 (16422-17674) |
+| lettura file piccoli op/s | 1 | 2299 (2195-2512) | 2238 (2152-2266) | 2396 (2252-2537) |
+| lettura file piccoli op/s | 8 | 15358 (15276-15822) | 13497 (12412-16387) | 19269 (18817-19293) |
+| lettura file piccoli op/s | 32 | 46063 (37191-56304) | 45060 (38579-51382) | 55698 (39364-58248) |

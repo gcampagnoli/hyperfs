@@ -1,79 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="602" viewBox="0 0 900 602" role="img" aria-label="Dove HyperFS è indietro: scalabilità coi thread" font-family="Helvetica, Arial, sans-serif">
-<title>Dove HyperFS è indietro: scalabilità coi thread</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="602" viewBox="0 0 900 602" role="img" aria-label="HyperFS ed ext4 al crescere dei thread" font-family="Helvetica, Arial, sans-serif">
+<title>HyperFS ed ext4 al crescere dei thread</title>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#666666"/></marker></defs>
 <rect width="900" height="602" rx="10" fill="#ffffff" stroke="#e8e8e8"/>
-<text x="24" y="32" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">Dove HyperFS è indietro: scalabilità coi thread</text>
-<text x="24" y="52" font-size="12" fill="#666666" text-anchor="start">VM su NVMe, parametri predefiniti, 22 dicembre 2026; più alto è meglio; asse orizzontale: thread</text>
+<text x="24" y="32" font-size="18" fill="#191919" text-anchor="start" font-weight="bold">HyperFS ed ext4 al crescere dei thread</text>
+<text x="24" y="52" font-size="12" fill="#666666" text-anchor="start">VM, file immagine, HyperFS coi predefiniti attuali; più alto è meglio; asse orizzontale: thread</text>
 <rect x="24" y="66" width="12" height="12" rx="3" fill="#257de0" stroke="none"/>
 <text x="42" y="77" font-size="12" fill="#191919" text-anchor="start">HyperFS</text>
 <rect x="114.4" y="66" width="12" height="12" rx="3" fill="#f47230" stroke="none"/>
 <text x="132.4" y="77" font-size="12" fill="#191919" text-anchor="start">ext4</text>
 <text x="233.0" y="110" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">lettura sequenziale, MiB/s</text>
 <line x1="26.0" y1="308" x2="440.0" y2="308" stroke="#c9c9c9"/>
-<path d="M47.0 308V274.08427373714784Q47.0 270.08427373714784 51.0 270.08427373714784H89.0Q93.0 270.08427373714784 93.0 274.08427373714784V308z" fill="#257de0"><title>HyperFS, 1: 674</title></path>
-<text x="70.0" y="266.08427373714784" font-size="11" fill="#191919" text-anchor="middle">674</text>
-<path d="M95.0 308V187.73317609103788Q95.0 183.73317609103788 99.0 183.73317609103788H137.0Q141.0 183.73317609103788 141.0 187.73317609103788V308z" fill="#f47230"><title>ext4, 1: 2.209</title></path>
-<text x="118.0" y="179.73317609103788" font-size="11" fill="#191919" text-anchor="middle">2.209</text>
+<path d="M47.0 308V301.31209633864927Q47.0 297.31209633864927 51.0 297.31209633864927H89.0Q93.0 297.31209633864927 93.0 301.31209633864927V308z" fill="#257de0"><title>HyperFS, 1: 577</title></path>
+<text x="70.0" y="293.31209633864927" font-size="11" fill="#191919" text-anchor="middle">577</text>
+<path d="M95.0 308V277.7320246559812Q95.0 273.7320246559812 99.0 273.7320246559812H137.0Q141.0 273.7320246559812 141.0 277.7320246559812V308z" fill="#f47230"><title>ext4, 1: 1.850</title></path>
+<text x="118.0" y="269.7320246559812" font-size="11" fill="#191919" text-anchor="middle">1.850</text>
 <text x="95.0" y="326" font-size="12" fill="#666666" text-anchor="middle">1</text>
-<path d="M185.0 308V245.95688036707944Q185.0 241.95688036707944 189.0 241.95688036707944H227.0Q231.0 241.95688036707944 231.0 245.95688036707944V308z" fill="#257de0"><title>HyperFS, 8: 1.174</title></path>
-<text x="208.0" y="237.95688036707944" font-size="11" fill="#191919" text-anchor="middle">1.174</text>
-<path d="M233.0 308V149.2549019607843Q233.0 145.2549019607843 237.0 145.2549019607843H275.0Q279.0 145.2549019607843 279.0 149.2549019607843V308z" fill="#f47230"><title>ext4, 8: 2.893</title></path>
-<text x="256.0" y="141.2549019607843" font-size="11" fill="#191919" text-anchor="middle">2.893</text>
+<path d="M185.0 308V272.7863222684931Q185.0 268.7863222684931 189.0 268.7863222684931H227.0Q231.0 268.7863222684931 231.0 272.7863222684931V308z" fill="#257de0"><title>HyperFS, 8: 2.117</title></path>
+<text x="208.0" y="264.7863222684931" font-size="11" fill="#191919" text-anchor="middle">2.117</text>
+<path d="M233.0 308V149.2549019607843Q233.0 145.2549019607843 237.0 145.2549019607843H275.0Q279.0 145.2549019607843 279.0 149.2549019607843V308z" fill="#f47230"><title>ext4, 8: 8.786</title></path>
+<text x="256.0" y="141.2549019607843" font-size="11" fill="#191919" text-anchor="middle">8.786</text>
 <text x="233.0" y="326" font-size="12" fill="#666666" text-anchor="middle">8</text>
-<path d="M323.0 308V239.8251086124045Q323.0 235.8251086124045 327.0 235.8251086124045H365.0Q369.0 235.8251086124045 369.0 239.8251086124045V308z" fill="#257de0"><title>HyperFS, 32: 1.283</title></path>
-<text x="346.0" y="231.8251086124045" font-size="11" fill="#191919" text-anchor="middle">1.283</text>
-<path d="M371.0 308V157.9743939055055Q371.0 153.9743939055055 375.0 153.9743939055055H413.0Q417.0 153.9743939055055 417.0 157.9743939055055V308z" fill="#f47230"><title>ext4, 32: 2.738</title></path>
-<text x="394.0" y="149.9743939055055" font-size="11" fill="#191919" text-anchor="middle">2.738</text>
+<path d="M323.0 308V259.1532250505484Q323.0 255.15322505054834 327.0 255.15322505054834H365.0Q369.0 255.15322505054834 369.0 259.1532250505484V308z" fill="#257de0"><title>HyperFS, 32: 2.853</title></path>
+<text x="346.0" y="251.15322505054834" font-size="11" fill="#191919" text-anchor="middle">2.853</text>
+<path d="M371.0 308V152.811362104596Q371.0 148.811362104596 375.0 148.811362104596H413.0Q417.0 148.811362104596 417.0 152.811362104596V308z" fill="#f47230"><title>ext4, 32: 8.594</title></path>
+<text x="394.0" y="144.811362104596" font-size="11" fill="#191919" text-anchor="middle">8.594</text>
 <text x="371.0" y="326" font-size="12" fill="#666666" text-anchor="middle">32</text>
 <text x="667.0" y="110" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">scrittura casuale 4K, op/s</text>
 <line x1="460.0" y1="308" x2="874.0" y2="308" stroke="#c9c9c9"/>
-<path d="M481.0 308V295.6522241122262Q481.0 291.6522241122262 485.0 291.6522241122262H523.0Q527.0 291.6522241122262 527.0 295.6522241122262V308z" fill="#257de0"><title>HyperFS, 1: 22k</title></path>
-<text x="504.0" y="287.6522241122262" font-size="11" fill="#191919" text-anchor="middle">22k</text>
-<path d="M529.0 308V242.60997665745853Q529.0 238.60997665745853 533.0 238.60997665745853H571.0Q575.0 238.60997665745853 575.0 242.60997665745853V308z" fill="#f47230"><title>ext4, 1: 93k</title></path>
-<text x="552.0" y="234.60997665745853" font-size="11" fill="#191919" text-anchor="middle">93k</text>
+<path d="M481.0 308V253.6072935019498Q481.0 249.6072935019498 485.0 249.6072935019498H523.0Q527.0 249.6072935019498 527.0 253.6072935019498V308z" fill="#257de0"><title>HyperFS, 1: 21k</title></path>
+<text x="504.0" y="245.6072935019498" font-size="11" fill="#191919" text-anchor="middle">21k</text>
+<path d="M529.0 308V176.13874063489484Q529.0 172.13874063489484 533.0 172.13874063489484H571.0Q575.0 172.13874063489484 575.0 176.13874063489484V308z" fill="#f47230"><title>ext4, 1: 50k</title></path>
+<text x="552.0" y="168.13874063489484" font-size="11" fill="#191919" text-anchor="middle">50k</text>
 <text x="529.0" y="326" font-size="12" fill="#666666" text-anchor="middle">1</text>
-<path d="M619.0 308V304.3482640034038Q619.0 300.3482640034038 623.0 300.3482640034038H661.0Q665.0 300.3482640034038 665.0 304.3482640034038V308z" fill="#257de0"><title>HyperFS, 8: 10k</title></path>
-<text x="642.0" y="296.3482640034038" font-size="11" fill="#191919" text-anchor="middle">10k</text>
-<path d="M667.0 308V149.2549019607843Q667.0 145.2549019607843 671.0 145.2549019607843H709.0Q713.0 145.2549019607843 713.0 149.2549019607843V308z" fill="#f47230"><title>ext4, 8: 217k</title></path>
-<text x="690.0" y="141.2549019607843" font-size="11" fill="#191919" text-anchor="middle">217k</text>
+<path d="M619.0 308V250.27902711908524Q619.0 246.27902711908524 623.0 246.27902711908524H661.0Q665.0 246.27902711908524 665.0 250.27902711908524V308z" fill="#257de0"><title>HyperFS, 8: 23k</title></path>
+<text x="642.0" y="242.27902711908524" font-size="11" fill="#191919" text-anchor="middle">23k</text>
+<path d="M667.0 308V150.57908043106735Q667.0 146.57908043106735 671.0 146.57908043106735H709.0Q713.0 146.57908043106735 713.0 150.57908043106735V308z" fill="#f47230"><title>ext4, 8: 59k</title></path>
+<text x="690.0" y="142.57908043106735" font-size="11" fill="#191919" text-anchor="middle">59k</text>
 <text x="667.0" y="326" font-size="12" fill="#666666" text-anchor="middle">8</text>
-<path d="M757.0 308V305.84954449460986Q757.0 301.84954449460986 761.0 301.84954449460986H799.0Q803.0 301.84954449460986 803.0 305.84954449460986V308z" fill="#257de0"><title>HyperFS, 32: 8.210</title></path>
-<text x="780.0" y="297.84954449460986" font-size="11" fill="#191919" text-anchor="middle">8.210</text>
-<path d="M805.0 308V155.53271159966Q805.0 151.53271159966 809.0 151.53271159966H847.0Q851.0 151.53271159966 851.0 155.53271159966V308z" fill="#f47230"><title>ext4, 32: 209k</title></path>
-<text x="828.0" y="147.53271159966" font-size="11" fill="#191919" text-anchor="middle">209k</text>
+<path d="M757.0 308V251.51821690908093Q757.0 247.51821690908093 761.0 247.51821690908093H799.0Q803.0 247.51821690908093 803.0 251.51821690908093V308z" fill="#257de0"><title>HyperFS, 32: 22k</title></path>
+<text x="780.0" y="243.51821690908093" font-size="11" fill="#191919" text-anchor="middle">22k</text>
+<path d="M805.0 308V149.2549019607843Q805.0 145.2549019607843 809.0 145.2549019607843H847.0Q851.0 145.2549019607843 851.0 149.2549019607843V308z" fill="#f47230"><title>ext4, 32: 59k</title></path>
+<text x="828.0" y="141.2549019607843" font-size="11" fill="#191919" text-anchor="middle">59k</text>
 <text x="805.0" y="326" font-size="12" fill="#666666" text-anchor="middle">32</text>
 <text x="233.0" y="360" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">creazione file, op/s</text>
 <line x1="26.0" y1="558" x2="440.0" y2="558" stroke="#c9c9c9"/>
-<path d="M47.0 558V510.3479671728905Q47.0 506.3479671728905 51.0 506.3479671728905H89.0Q93.0 506.3479671728905 93.0 510.3479671728905V558z" fill="#257de0"><title>HyperFS, 1: 27k</title></path>
-<text x="70.0" y="502.3479671728905" font-size="11" fill="#191919" text-anchor="middle">27k</text>
-<path d="M95.0 558V497.1384160347082Q95.0 493.1384160347082 99.0 493.1384160347082H137.0Q141.0 493.1384160347082 141.0 497.1384160347082V558z" fill="#f47230"><title>ext4, 1: 33k</title></path>
-<text x="118.0" y="489.1384160347082" font-size="11" fill="#191919" text-anchor="middle">33k</text>
+<path d="M47.0 558V469.9170544945729Q47.0 465.9170544945729 51.0 465.9170544945729H89.0Q93.0 465.9170544945729 93.0 469.9170544945729V558z" fill="#257de0"><title>HyperFS, 1: 36k</title></path>
+<text x="70.0" y="461.9170544945729" font-size="11" fill="#191919" text-anchor="middle">36k</text>
+<path d="M95.0 558V483.3782085477884Q95.0 479.3782085477884 99.0 479.3782085477884H137.0Q141.0 479.3782085477884 141.0 483.3782085477884V558z" fill="#f47230"><title>ext4, 1: 31k</title></path>
+<text x="118.0" y="475.3782085477884" font-size="11" fill="#191919" text-anchor="middle">31k</text>
 <text x="95.0" y="576" font-size="12" fill="#666666" text-anchor="middle">1</text>
-<path d="M185.0 558V537.9084432279303Q185.0 533.9084432279303 189.0 533.9084432279303H227.0Q231.0 533.9084432279303 231.0 537.9084432279303V558z" fill="#257de0"><title>HyperFS, 8: 12k</title></path>
-<text x="208.0" y="529.9084432279303" font-size="11" fill="#191919" text-anchor="middle">12k</text>
-<path d="M233.0 558V404.30733128140434Q233.0 400.30733128140434 237.0 400.30733128140434H275.0Q279.0 400.30733128140434 279.0 404.30733128140434V558z" fill="#f47230"><title>ext4, 8: 81k</title></path>
-<text x="256.0" y="396.30733128140434" font-size="11" fill="#191919" text-anchor="middle">81k</text>
+<path d="M185.0 558V491.04521368244593Q185.0 487.04521368244593 189.0 487.04521368244593H227.0Q231.0 487.04521368244593 231.0 491.04521368244593V558z" fill="#257de0"><title>HyperFS, 8: 28k</title></path>
+<text x="208.0" y="483.04521368244593" font-size="11" fill="#191919" text-anchor="middle">28k</text>
+<path d="M233.0 558V411.16636928084137Q233.0 407.16636928084137 237.0 407.16636928084137H275.0Q279.0 407.16636928084137 279.0 411.16636928084137V558z" fill="#f47230"><title>ext4, 8: 59k</title></path>
+<text x="256.0" y="403.16636928084137" font-size="11" fill="#191919" text-anchor="middle">59k</text>
 <text x="233.0" y="576" font-size="12" fill="#666666" text-anchor="middle">8</text>
-<path d="M323.0 558V540.3353233102328Q323.0 536.3353233102328 327.0 536.3353233102328H365.0Q369.0 536.3353233102328 369.0 540.3353233102328V558z" fill="#257de0"><title>HyperFS, 32: 11k</title></path>
-<text x="346.0" y="532.3353233102328" font-size="11" fill="#191919" text-anchor="middle">11k</text>
-<path d="M371.0 558V399.2549019607843Q371.0 395.2549019607843 375.0 395.2549019607843H413.0Q417.0 395.2549019607843 417.0 399.2549019607843V558z" fill="#f47230"><title>ext4, 32: 84k</title></path>
-<text x="394.0" y="391.2549019607843" font-size="11" fill="#191919" text-anchor="middle">84k</text>
+<path d="M323.0 558V523.3316262773794Q323.0 519.3316262773794 327.0 519.3316262773794H365.0Q369.0 519.3316262773794 369.0 523.3316262773794V558z" fill="#257de0"><title>HyperFS, 32: 15k</title></path>
+<text x="346.0" y="515.3316262773794" font-size="11" fill="#191919" text-anchor="middle">15k</text>
+<path d="M371.0 558V399.2549019607843Q371.0 395.2549019607843 375.0 395.2549019607843H413.0Q417.0 395.2549019607843 417.0 399.2549019607843V558z" fill="#f47230"><title>ext4, 32: 64k</title></path>
+<text x="394.0" y="391.2549019607843" font-size="11" fill="#191919" text-anchor="middle">64k</text>
 <text x="371.0" y="576" font-size="12" fill="#666666" text-anchor="middle">32</text>
 <text x="667.0" y="360" font-size="13" fill="#191919" text-anchor="middle" font-weight="bold">append + fsync, op/s</text>
 <line x1="460.0" y1="558" x2="874.0" y2="558" stroke="#c9c9c9"/>
-<path d="M481.0 558V552.390446227802Q481.0 548.390446227802 485.0 548.390446227802H523.0Q527.0 548.390446227802 527.0 552.390446227802V558z" fill="#257de0"><title>HyperFS, 1: 467</title></path>
-<text x="504.0" y="544.390446227802" font-size="11" fill="#191919" text-anchor="middle">467</text>
-<path d="M529.0 558V549.0157849459167Q529.0 545.0157849459167 533.0 545.0157849459167H571.0Q575.0 545.0157849459167 575.0 549.0157849459167V558z" fill="#f47230"><title>ext4, 1: 631</title></path>
-<text x="552.0" y="541.0157849459167" font-size="11" fill="#191919" text-anchor="middle">631</text>
+<path d="M481.0 558V547.1870359794403Q481.0 543.1870359794403 485.0 543.1870359794403H523.0Q527.0 543.1870359794403 527.0 547.1870359794403V558z" fill="#257de0"><title>HyperFS, 1: 300</title></path>
+<text x="504.0" y="539.1870359794403" font-size="11" fill="#191919" text-anchor="middle">300</text>
+<path d="M529.0 558V544.2738197220635Q529.0 540.2738197220635 533.0 540.2738197220635H571.0Q575.0 540.2738197220635 575.0 544.2738197220635V558z" fill="#f47230"><title>ext4, 1: 359</title></path>
+<text x="552.0" y="536.2738197220635" font-size="11" fill="#191919" text-anchor="middle">359</text>
 <text x="529.0" y="576" font-size="12" fill="#666666" text-anchor="middle">1</text>
-<path d="M619.0 558V553.1723799394584Q619.0 549.1723799394584 623.0 549.1723799394584H661.0Q665.0 549.1723799394584 665.0 553.1723799394584V558z" fill="#257de0"><title>HyperFS, 8: 429</title></path>
-<text x="642.0" y="545.1723799394584" font-size="11" fill="#191919" text-anchor="middle">429</text>
-<path d="M667.0 558V507.86137906926587Q667.0 503.86137906926587 671.0 503.86137906926587H709.0Q713.0 503.86137906926587 713.0 507.86137906926587V558z" fill="#f47230"><title>ext4, 8: 2.631</title></path>
-<text x="690.0" y="499.86137906926587" font-size="11" fill="#191919" text-anchor="middle">2.631</text>
+<path d="M619.0 558V538.0523748334285Q619.0 534.0523748334285 623.0 534.0523748334285H661.0Q665.0 534.0523748334285 665.0 538.0523748334285V558z" fill="#257de0"><title>HyperFS, 8: 485</title></path>
+<text x="642.0" y="530.0523748334285" font-size="11" fill="#191919" text-anchor="middle">485</text>
+<path d="M667.0 558V511.9321816105083Q667.0 507.9321816105083 671.0 507.9321816105083H709.0Q713.0 507.9321816105083 713.0 511.9321816105083V558z" fill="#f47230"><title>ext4, 8: 1.014</title></path>
+<text x="690.0" y="503.9321816105083" font-size="11" fill="#191919" text-anchor="middle">1.014</text>
 <text x="667.0" y="576" font-size="12" fill="#666666" text-anchor="middle">8</text>
-<path d="M757.0 558V554.8802877833394Q757.0 550.8802877833394 761.0 550.8802877833394H799.0Q803.0 550.8802877833394 803.0 554.8802877833394V558z" fill="#257de0"><title>HyperFS, 32: 346</title></path>
-<text x="780.0" y="546.8802877833394" font-size="11" fill="#191919" text-anchor="middle">346</text>
-<path d="M805.0 558V399.2549019607843Q805.0 395.2549019607843 809.0 395.2549019607843H847.0Q851.0 395.2549019607843 851.0 399.2549019607843V558z" fill="#f47230"><title>ext4, 32: 7.909</title></path>
-<text x="828.0" y="391.2549019607843" font-size="11" fill="#191919" text-anchor="middle">7.909</text>
+<path d="M757.0 558V547.1870359794403Q757.0 543.1870359794403 761.0 543.1870359794403H799.0Q803.0 543.1870359794403 803.0 547.1870359794403V558z" fill="#257de0"><title>HyperFS, 32: 300</title></path>
+<text x="780.0" y="539.1870359794403" font-size="11" fill="#191919" text-anchor="middle">300</text>
+<path d="M805.0 558V399.2549019607843Q805.0 395.2549019607843 809.0 395.2549019607843H847.0Q851.0 395.2549019607843 851.0 399.2549019607843V558z" fill="#f47230"><title>ext4, 32: 3.296</title></path>
+<text x="828.0" y="391.2549019607843" font-size="11" fill="#191919" text-anchor="middle">3.296</text>
 <text x="805.0" y="576" font-size="12" fill="#666666" text-anchor="middle">32</text>
 </svg>

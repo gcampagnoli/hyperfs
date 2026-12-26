@@ -235,18 +235,17 @@ def grafici():
             ("lettura, 32 thread", [""], [[74074], [68965], [71428], [74074]])])
     two = [("HyperFS", BLUE), ("ext4", ORANGE)]
     th = ["1", "8", "32"]
-    panels("grafico-scalabilita.svg", "Dove HyperFS è indietro: scalabilità coi thread",
-           "VM su NVMe, parametri predefiniti, 22 dicembre 2026; più alto è meglio; asse orizzontale: thread", two,
-           [("lettura sequenziale, MiB/s", th, [[674, 1174, 1283], [2209, 2893, 2738]]),
-            ("scrittura casuale 4K, op/s", th, [[21822, 10214, 8210], [92626, 217242, 208862]]),
-            ("creazione file, op/s", th, [[26519, 12369, 11123], [33301, 80962, 83556]]),
-            ("append + fsync, op/s", th, [[467, 429, 346], [631, 2631, 7909]])], cols=2, ph=250)
+    panels("grafico-scalabilita.svg", "HyperFS ed ext4 al crescere dei thread",
+           "VM, file immagine, HyperFS coi predefiniti attuali; più alto è meglio; asse orizzontale: thread", two,
+           [("lettura sequenziale, MiB/s", th, [[577, 2117, 2853], [1850, 8786, 8594]]),
+            ("scrittura casuale 4K, op/s", th, [[21299, 22513, 22061], [49556, 58879, 59362]]),
+            ("creazione file, op/s", th, [[36187, 27884, 15196], [30897, 59275, 63956]]),
+            ("append + fsync, op/s", th, [[300, 485, 300], [359, 1014, 3296]])], cols=2, ph=250)
     panels("grafico-parametri.svg", "File PLAIN: effetto di wb_batch e finestra adattiva",
-           "Parametri spenti di predefinito; MiB/s, più alto è meglio; asse orizzontale: thread",
-           [("predefinito", BLUE), ("wb_batch=256", ORANGE), ("adaptive_window", AQUA)],
-           [("scrittura sequenziale", th, [[330, 334, 315], [697, 1862, 1646], [690, 1754, 1545]]),
-            ("lettura sequenziale", th, [[640, 1263, 1328], [661, 2165, 2062], [977, 2166, 2158]])], ph=260)
-
+           "wb_batch=256 è il predefinito; MiB/s, più alto è meglio; asse orizzontale: thread",
+           [("wb_batch=0", BLUE), ("wb_batch=256", ORANGE), ("256 + adaptive_window", AQUA)],
+           [("scrittura sequenziale", th, [[595, 465, 414], [458, 715, 754], [698, 721, 635]]),
+            ("lettura sequenziale", th, [[718, 990, 1106], [577, 2117, 2853], [1037, 2409, 2093]])], ph=260)
 
 if __name__ == "__main__":
     for f in (architettura, ciclo, formato, verifica, livelli, grafici):
