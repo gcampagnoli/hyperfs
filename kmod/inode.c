@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: inode (lettura, creazione, aggiornamento, eliminazione, setattr/truncate). */
 #include <linux/version.h>
 #include <linux/slab.h>
 #include <linux/pagemap.h>
+#include <linux/posix_acl.h>
 #include <linux/writeback.h>
 #include <linux/mpage.h>
 #include "hyperfs.h"
@@ -369,7 +370,8 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 		if (ret)
 			return ret;
 	}
-	if (S_ISREG(inode->i_mode) && HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {
+	if (S_ISREG(inode->i_mode) &&
+	    (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED || (HFS_I(inode)->hflags & HFS_INO_OVERLAY))) {
 		if (newsize == 0) {
 			ret = hfs_begin_free(sb);
 			if (ret)
@@ -385,6 +387,7 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 			ret = hfs_truncate_extents(sb, inode->i_ino, 0, &freed);	/* elimina i riferimenti PACKED */
 			if (!ret) {
 				HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
+				HFS_I(inode)->hflags &= ~HFS_INO_OVERLAY;
 				inode->i_blocks = 0;
 				i_size_write(inode, 0);
 				ret = hfs_update_inode(inode);
@@ -396,7 +399,8 @@ static int hfs_do_truncate(struct inode *inode, loff_t newsize)
 				truncate_pagecache(inode, 0);
 			return ret;
 		}
-		ret = hfs_unpack_inode(inode);
+		/* accorciare butta via parte della base: si ripristina. Allungare no: oltre la base si leggono zeri */
+		ret = newsize < old ? hfs_unpack_inode(inode) : hfs_packed_to_overlay(inode);
 		if (ret)
 			return ret;
 	}
@@ -502,6 +506,8 @@ int hfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *at
 	if (ret)
 		hfs_abort(sb, "setattr", ret);
 	hfs_end(sb);
+	if (!ret && (attr->ia_valid & ATTR_MODE))
+		ret = posix_acl_chmod(idmap, dentry, inode->i_mode);
 	return ret;
 }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: modulo, montaggio e superblocco (F3: lettura e scrittura). */
 #include <linux/module.h>
 #include <linux/init.h>
@@ -11,6 +11,7 @@
 #include <linux/vmalloc.h>
 #include <linux/fs_parser.h>
 #include <linux/backing-dev.h>
+#include <linux/exportfs.h>
 #include "hyperfs.h"
 
 static struct kmem_cache *hfs_inode_cachep;
@@ -98,6 +99,9 @@ static void hfs_free_sbi(struct super_block *sb)
 	hfs_quota_free(sbi);
 	xa_destroy(&sbi->mirrors);
 	xa_destroy(&sbi->dup_new);
+	xa_destroy(&sbi->parents);
+	xa_destroy(&sbi->shared);
+	hfs_codecs_put(sbi);
 	if (sbi->io)
 		hfs_io_put(sbi->io);
 	kfree(sbi);
@@ -192,6 +196,8 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	xa_init(&sbi->mirrors);
 	xa_init(&sbi->dup_new);
 	xa_init(&sbi->unsealed);
+	xa_init(&sbi->parents);
+	xa_init(&sbi->shared);
 	mutex_init(&sbi->qlock);
 	mutex_init(&sbi->commit_lock);
 	xa_init(&sbi->quotas);
@@ -227,6 +233,8 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_magic = HFS_MAGIC;
 	sb->s_op = &hfs_sops;
 	sb->s_xattr = hfs_xattr_handlers;
+	sb->s_export_op = &hfs_export_ops;
+	sb->s_flags |= SB_POSIXACL;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_time_min = 0;
@@ -271,6 +279,11 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 	}
 	sbi->free_blocks = sbi->total_blocks - le64_to_cpu(disk.used_blocks);
+	ret = hfs_codecs_load(sb);
+	if (ret) {
+		errorf(fc, "hyperfs: manca il modulo di un codec usato dal volume");
+		return ret;
+	}
 	ret = hfs_snap_load(sb);
 	if (ret) {
 		errorf(fc, "hyperfs: tabella degli snapshot non valida (%d)", ret);

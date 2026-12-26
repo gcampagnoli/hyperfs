@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * B+tree HyperFS: lettura e modifica copy-on-write.
  * Tutto cio' che arriva dal disco e' ostile: si controlla.
@@ -40,14 +40,14 @@ static inline struct hfs_node_ptr *node_ptr(struct buffer_head *bh, u32 i)
 }
 
 /*
- * Parametro lazy_seal (spento di default): il checksum di un nodo modificato non si calcola a ogni modifica ma una volta
+ * Parametro lazy_seal (acceso di default): il checksum di un nodo modificato non si calcola a ogni modifica ma una volta
  * sola al commit. Finche' non e' calcolato il buffer resta agganciato (elenco sbi->unsealed, riferimento tenuto, quindi
  * la memoria non lo libera) e hfs_read_node non lo verifica. Il flusher puo' scriverlo col checksum vecchio: non importa,
  * e' un blocco nuovo che il superblocco su disco non raggiunge, e al commit viene riscritto.
  */
-static bool lazy_seal;
+static bool lazy_seal = true;
 module_param(lazy_seal, bool, 0644);
-MODULE_PARM_DESC(lazy_seal, "checksum dei nodi calcolato al commit invece che a ogni modifica (predefinito: no)");
+MODULE_PARM_DESC(lazy_seal, "checksum dei nodi calcolato al commit invece che a ogni modifica (predefinito: si)");
 
 #define HFS_MAX_UNSEALED	65536u		/* oltre si calcola subito: la memoria agganciata resta limitata */
 

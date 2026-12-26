@@ -1,16 +1,17 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: mappa offset logico -> blocchi fisici (estensioni PLAIN + checksum per blocco). */
 #include <linux/slab.h>
 #include "hyperfs.h"
 
 struct ext {
 	u64 lblk, nblk, phys;
-	u32 *cs;			/* nblk checksum */
+	u32 *cs;			/* nblk checksum (nessuno se pre) */
+	bool pre;			/* PREALLOC */
 };
 
 static int put_ext(struct super_block *sb, u64 ino, const struct ext *e)
 {
-	struct hfs_file_extent fe = { .kind = HFS_EXT_PLAIN };
+	struct hfs_file_extent fe = { .kind = e->pre ? HFS_EXT_PREALLOC : HFS_EXT_PLAIN };
 	struct hfs_key k = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, e->lblk << HFS_BLOCK_SHIFT);
 	int ret;
 
@@ -18,7 +19,7 @@ static int put_ext(struct super_block *sb, u64 ino, const struct ext *e)
 	fe.phys_block = cpu_to_le64(e->phys);
 	fe.nblocks = cpu_to_le64(e->nblk);
 	ret = hfs_item_replace(sb, &k, &fe, sizeof(fe));
-	if (ret)
+	if (ret || e->pre)
 		return ret;
 	k = hfs_mkkey(ino, HFS_CSUM_ITEM, e->lblk << HFS_BLOCK_SHIFT);
 	return hfs_item_replace(sb, &k, e->cs, e->nblk * 4);
@@ -64,7 +65,7 @@ static int get_ext_le(struct super_block *sb, u64 ino, u64 off, struct ext *e, b
 		e->nblk = 0;
 		goto out;
 	}
-	if (fe->kind != HFS_EXT_PLAIN || le64_to_cpu(fe->nblocks) == 0 ||
+	if ((fe->kind != HFS_EXT_PLAIN && fe->kind != HFS_EXT_PREALLOC) || le64_to_cpu(fe->nblocks) == 0 ||
 	    le64_to_cpu(fe->nblocks) > HFS_MAX_EXTENT_BLOCKS) {
 		pr_crit("hyperfs: estensione inattesa: inode %llu, tipo %u, blocchi %llu, offset %llu\n", (unsigned long long)ino, fe->kind,
 			(unsigned long long)le64_to_cpu(fe->nblocks), (unsigned long long)le64_to_cpu(key.offset));
@@ -74,6 +75,9 @@ static int get_ext_le(struct super_block *sb, u64 ino, u64 off, struct ext *e, b
 	e->lblk = le64_to_cpu(key.offset) >> HFS_BLOCK_SHIFT;
 	e->nblk = le64_to_cpu(fe->nblocks);
 	e->phys = le64_to_cpu(fe->phys_block);
+	e->pre = fe->kind == HFS_EXT_PREALLOC;
+	if (e->pre)
+		goto out;
 	ck = hfs_mkkey(ino, HFS_CSUM_ITEM, le64_to_cpu(key.offset));
 	hfs_cursor_release(&c);
 	ret = hfs_item_get(sb, &ck, e->cs, HFS_MAX_EXTENT_BLOCKS * 4, &clen);
@@ -82,6 +86,31 @@ static int get_ext_le(struct super_block *sb, u64 ino, u64 off, struct ext *e, b
 	return ret == -ENOENT ? -EUCLEAN : ret;
 out:
 	hfs_cursor_release(&c);
+	return ret;
+}
+
+/* Scrive n blocchi PLAIN in un tratto che non ha estensioni, unendoli all'estensione precedente se contigua. */
+static int put_merge(struct super_block *sb, u64 ino, u64 lblk, u64 phys, u32 n, u32 *crc)
+{
+	struct ext p, m = { .lblk = lblk, .nblk = n, .phys = phys, .cs = crc };
+	bool inl;
+	int ret;
+
+	if (!lblk)
+		return put_ext(sb, ino, &m);
+	p.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!p.cs)
+		return -ENOMEM;
+	ret = get_ext_le(sb, ino, (lblk - 1) << HFS_BLOCK_SHIFT, &p, &inl);
+	if (!ret && !inl && !p.pre && p.lblk + p.nblk == lblk && p.phys + p.nblk == phys &&
+	    p.nblk + n <= HFS_MAX_EXTENT_BLOCKS) {
+		memcpy(p.cs + p.nblk, crc, n * sizeof(u32));
+		p.nblk += n;
+		ret = put_ext(sb, ino, &p);
+	} else if (!ret || ret == -ENOENT) {
+		ret = put_ext(sb, ino, &m);
+	}
+	kfree(p.cs);
 	return ret;
 }
 
@@ -127,19 +156,20 @@ int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phy
 			if (ret)
 				goto out;
 		}
-		ret = put_ext(sb, ino, &m);
+		ret = e.pre ? put_merge(sb, ino, lblk, phys, 1, &crc) : put_ext(sb, ino, &m);
 		if (ret)
 			goto out;
 		if (r) {
-			rt = (struct ext){ .lblk = lblk + 1, .nblk = r, .phys = e.phys + i + 1, .cs = e.cs + i + 1 };
+			rt = (struct ext){ .lblk = lblk + 1, .nblk = r, .phys = e.phys + i + 1, .cs = e.cs + i + 1, .pre = e.pre };
 			ret = put_ext(sb, ino, &rt);
 			if (ret)
 				goto out;
 		}
-		hfs_free_block(sb, old);
+		if (old != phys)		/* uguali: scrittura in un blocco preallocato */
+			hfs_free_block(sb, old);
 		goto out;
 	}
-	if (!ret && e.lblk + e.nblk == lblk && e.phys + e.nblk == phys && e.nblk < HFS_MAX_EXTENT_BLOCKS) {
+	if (!ret && !e.pre && e.lblk + e.nblk == lblk && e.phys + e.nblk == phys && e.nblk < HFS_MAX_EXTENT_BLOCKS) {
 		e.cs[e.nblk] = crc;			/* prolunga l'estensione */
 		e.nblk++;
 		ret = put_ext(sb, ino, &e);
@@ -205,15 +235,16 @@ int hfs_map_blocks(struct super_block *sb, struct inode *inode, u64 lblk, u64 ph
 			if (ret)
 				goto out;
 			if (r) {
-				rt = (struct ext){ .lblk = lblk + k, .nblk = r, .phys = old + k, .cs = e.cs + i + k };
+				rt = (struct ext){ .lblk = lblk + k, .nblk = r, .phys = old + k, .cs = e.cs + i + k, .pre = e.pre };
 				ret = put_ext(sb, ino, &rt);
 				if (ret)
 					goto out;
 			}
 			for (j = 0; j < k; j++)
-				hfs_free_block(sb, old + j);
+				if (old + j != phys + j)
+					hfs_free_block(sb, old + j);
 		} else {
-			if (!ret && e.lblk + e.nblk == lblk && e.phys + e.nblk == phys && e.nblk < HFS_MAX_EXTENT_BLOCKS) {
+			if (!ret && !e.pre && e.lblk + e.nblk == lblk && e.phys + e.nblk == phys && e.nblk < HFS_MAX_EXTENT_BLOCKS) {
 				k = min_t(u32, k, HFS_MAX_EXTENT_BLOCKS - e.nblk);
 				memcpy(e.cs + e.nblk, crc, k * sizeof(u32));
 				e.nblk += k;
@@ -313,7 +344,7 @@ int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *
 		return -ENOMEM;
 	e.cs = buf;
 	ret = get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl);
-	if (!ret && (inl || lblk >= e.lblk + e.nblk))
+	if (!ret && (inl || e.pre || lblk >= e.lblk + e.nblk))
 		ret = -ENOENT;
 	if (!ret) {
 		if (e.phys + (lblk - e.lblk) < HFS_FIRST_DATA_BLOCK ||
@@ -342,7 +373,7 @@ int hfs_lookup_run(struct super_block *sb, u64 ino, u64 lblk, u32 max, u64 *phys
 	if (!e.cs)
 		return -ENOMEM;
 	ret = get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl);
-	if (!ret && (inl || lblk >= e.lblk + e.nblk))
+	if (!ret && (inl || e.pre || lblk >= e.lblk + e.nblk))
 		ret = -ENOENT;
 	if (!ret) {
 		if (e.phys < HFS_FIRST_DATA_BLOCK || e.phys + e.nblk > HFS_SB(sb)->total_blocks) {
@@ -353,6 +384,186 @@ int hfs_lookup_run(struct super_block *sb, u64 ino, u64 lblk, u32 max, u64 *phys
 			memcpy(crc, e.cs + (lblk - e.lblk), *n * sizeof(u32));
 		}
 	}
+	kfree(e.cs);
+	return ret;
+}
+
+/* ---- fallocate ---- */
+
+/* Blocco fisico preallocato (e scrivibile sul posto) per lblk, 0 se non ce n'e'. tree_lock in lettura o scrittura. */
+u64 hfs_prealloc_phys(struct super_block *sb, u64 ino, u64 lblk)
+{
+	struct ext e;
+	bool inl;
+	u64 phys = 0;
+
+	e.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!e.cs)
+		return 0;
+	if (!get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl) && !inl && e.pre && lblk < e.lblk + e.nblk &&
+	    e.phys >= HFS_FIRST_DATA_BLOCK && e.phys + e.nblk <= HFS_SB(sb)->total_blocks)
+		phys = e.phys + (lblk - e.lblk);
+	kfree(e.cs);
+	return phys;
+}
+
+/* Il tratto che inizia a lblk: se e' mappato o no, e quanto e' lungo (al massimo fino a 'end'). tree_lock tenuto. */
+int hfs_extent_span(struct super_block *sb, u64 ino, u64 lblk, u64 end, bool *mapped, u64 *n)
+{
+	struct hfs_key want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, (lblk + 1) << HFS_BLOCK_SHIFT), key;
+	struct hfs_cursor c;
+	struct ext e;
+	bool inl;
+	int ret;
+
+	e.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!e.cs)
+		return -ENOMEM;
+	ret = get_ext_le(sb, ino, lblk << HFS_BLOCK_SHIFT, &e, &inl);
+	kfree(e.cs);
+	if (ret && ret != -ENOENT)
+		return ret;
+	if (!ret && !inl && lblk < e.lblk + e.nblk) {
+		*mapped = true;
+		*n = min(e.lblk + e.nblk, end) - lblk;
+		return 0;
+	}
+	*mapped = false;
+	*n = end - lblk;
+	hfs_cursor_init(&c, sb);
+	ret = hfs_cursor_seek_ge(&c, &want);
+	if (!ret)
+		ret = hfs_cursor_item(&c, &key, NULL, NULL);
+	if (!ret && le64_to_cpu(key.objectid) == ino && key.type == HFS_FILE_EXTENT_ITEM)
+		*n = min(le64_to_cpu(key.offset) >> HFS_BLOCK_SHIFT, end) - lblk;
+	hfs_cursor_release(&c);
+	return ret == -ENOENT ? 0 : ret;
+}
+
+/* Nuova estensione PREALLOC in un tratto vuoto (n <= HFS_MAX_EXTENT_BLOCKS). */
+int hfs_insert_prealloc(struct super_block *sb, u64 ino, u64 lblk, u64 phys, u32 n)
+{
+	struct ext e = { .lblk = lblk, .nblk = n, .phys = phys, .pre = true };
+
+	return put_ext(sb, ino, &e);
+}
+
+/*
+ * Toglie la mappatura dei blocchi [first, end), un'estensione per volta dall'ultima. *freed = blocchi tolti. Con
+ * -ENOSPC l'albero e' coerente e il buco e' fatto solo in parte.
+ */
+int hfs_punch_extents(struct super_block *sb, u64 ino, u64 first, u64 end, u64 *freed)
+{
+	struct ext e;
+	bool inl;
+	int ret = 0;
+
+	*freed = 0;
+	if (first >= end)
+		return 0;
+	e.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!e.cs)
+		return -ENOMEM;
+	for (;;) {
+		u64 a, b, i, stop;
+
+		ret = hfs_make_room(sb, 6 * (u64)READ_ONCE(HFS_SB(sb)->tree_height) + 8);
+		if (ret)
+			break;
+		ret = get_ext_le(sb, ino, (end - 1) << HFS_BLOCK_SHIFT, &e, &inl);
+		if (ret == -ENOENT) {
+			ret = 0;
+			break;
+		}
+		if (ret || inl || e.lblk + e.nblk <= first)
+			break;
+		a = max(e.lblk, first);
+		b = min(e.lblk + e.nblk, end);
+		stop = e.lblk + e.nblk;
+		ret = del_ext(sb, ino, e.lblk);
+		if (ret)
+			break;
+		for (i = a; i < b; i++)
+			hfs_free_block(sb, e.phys + (i - e.lblk));
+		*freed += b - a;
+		if (stop > b) {			/* coda a destra */
+			struct ext r = { .lblk = b, .nblk = stop - b, .phys = e.phys + (b - e.lblk),
+					 .cs = e.cs + (b - e.lblk), .pre = e.pre };
+
+			ret = put_ext(sb, ino, &r);
+			if (ret)
+				break;
+		}
+		if (e.lblk < a) {		/* coda a sinistra: non c'e' altro prima di first */
+			e.nblk = a - e.lblk;
+			ret = put_ext(sb, ino, &e);
+			break;
+		}
+		if (a == first)
+			break;
+		end = a;
+	}
+	kfree(e.cs);
+	return ret;
+}
+
+/* ---- reflink ---- */
+
+/*
+ * Un passo di clonazione: il primo tratto omogeneo (al massimo un'estensione) di [slb, slb + max) del file src compare in
+ * dst a partire da dlb. Le estensioni PLAIN si condividono (stessi blocchi, checksum copiati); buchi e PREALLOC leggono
+ * zeri e diventano un buco. *done = blocchi fatti. tree_lock in scrittura.
+ */
+int hfs_clone_step(struct super_block *sb, u64 src, struct inode *dst, u64 slb, u64 dlb, u64 max, u64 *done)
+{
+	struct ext e;
+	u64 k, i, phys = 0, freed;
+	bool inl, mapped, data = false;
+	int ret;
+
+	e.cs = kmalloc_array(HFS_MAX_EXTENT_BLOCKS, sizeof(u32), GFP_NOFS);
+	if (!e.cs)
+		return -ENOMEM;
+	ret = get_ext_le(sb, src, slb << HFS_BLOCK_SHIFT, &e, &inl);
+	if (ret && ret != -ENOENT)
+		goto out;
+	if (!ret && inl) {
+		ret = -EUCLEAN;
+		goto out;
+	}
+	if (!ret && slb < e.lblk + e.nblk) {
+		k = min(e.lblk + e.nblk - slb, max);
+		if (!e.pre) {
+			data = true;
+			phys = e.phys + (slb - e.lblk);
+			if (phys < HFS_FIRST_DATA_BLOCK || phys + k > HFS_SB(sb)->total_blocks) {
+				ret = -EUCLEAN;
+				goto out;
+			}
+		}
+	} else {
+		ret = hfs_extent_span(sb, src, slb, slb + max, &mapped, &k);
+		if (ret)
+			goto out;
+	}
+	ret = hfs_punch_extents(sb, dst->i_ino, dlb, dlb + k, &freed);
+	dst->i_blocks -= freed * (HFS_BLOCK_SIZE >> 9);
+	if (ret)
+		goto out;
+	if (data) {
+		for (i = 0; i < k && !ret; i++)
+			ret = hfs_share_block(sb, phys + i);
+		if (ret) {		/* l'ultimo e' fallito: si restituiscono quelli presi prima */
+			for (i--; i-- > 0;)
+				hfs_free_block(sb, phys + i);
+			goto out;
+		}
+		ret = put_merge(sb, dst->i_ino, dlb, phys, k, e.cs + (slb - e.lblk));
+		if (!ret)
+			dst->i_blocks += k * (HFS_BLOCK_SIZE >> 9);
+	}
+	*done = k;
+out:
 	kfree(e.cs);
 	return ret;
 }

@@ -80,6 +80,7 @@ struct Config {
     bool numa_dicts = false;        // dizionari partizionati per nodo NUMA (con numa_replicas del modulo > 0)
     Mode dict_train = Mode::Sim;    // addestramento automatico dei dizionari (apply: li crea nel volume)
     bool base64 = false;            // archiviazione: i tratti base64 si memorizzano decodificati
+    bool hex = false;               // come sopra per i tratti esadecimali (richiede il modulo hyperfs-codec-2)
     std::string identify;           // cartella dei plugin di formato: con un valore si classifica il contenuto dei file inattivi
     Mode dict_cluster = Mode::Off;  // dizionari da k-means + zstd iterativo (sim: solo confronto nel log; apply: li crea se conviene)
     unsigned dict_partitions = 4, dict_max = 16;
@@ -419,7 +420,7 @@ private:
             log("SIMULA dedup di %s: incomprimibile, %.0f%% dei %llu byte esiste gia' o in altri file: si archivierebbe a chunk RAW", t.path.c_str(), pct, (unsigned long long)total);
             return false;
         }
-        auto r = pack_file(ctl_, t.path, ino, nullptr, span, 3, 0.05, [&] { th_.checkpoint(); }, true, cfg_.base64);
+        auto r = pack_file(ctl_, t.path, ino, nullptr, span, 3, 0.05, [&] { th_.checkpoint(); }, true, cfg_.base64, cfg_.hex);
         for (uint64_t id : d.ids) known_ids_.insert(id);
         dd_.erase(ino); dd_ver_++;
         log("DEDUP %s [incomprimibile]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati (chunk RAW)", t.path.c_str(),
@@ -459,7 +460,7 @@ private:
             if (st.open_count) { log("archiviazione di %s rimandata: aperto", t.path.c_str()); return false; }
             // la generazione dell'inode cambia anche per un aggiornamento di atime causato dalla nostra stessa lettura:
             // pack_file la rilegge dopo la prima campata. Se un'applicazione scrive nel frattempo il kernel lo vede (EILSEQ/ESTALE).
-            auto r = pack_file(ctl_, t.path, ino, dicts(), span, 3, 0.05, [&] { th_.checkpoint(); }, false, cfg_.base64);
+            auto r = pack_file(ctl_, t.path, ino, dicts(), span, 3, 0.05, [&] { th_.checkpoint(); }, false, cfg_.base64, cfg_.hex);
             if (since_train_ != UINT64_MAX) since_train_ += r.file_bytes;
             log("ARCHIVIATO %s [%s]: logico %llu byte, %zu chunk (%u nuovi, %u gia' presenti), %llu byte nuovi memorizzati%s", t.path.c_str(),
                 kind_name(t.st.kind), (unsigned long long)r.file_bytes, r.chunks, r.new_chunks, r.dedup_chunks,
@@ -999,7 +1000,7 @@ static int usage() {
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
         "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB (tetto operativo, 512; 0 = nessuno)  --max-mem-file FILE (MiB riletti a ogni periodo)  --state-dir DIR (fette dello stato se non sta nel tetto, /var/tmp)  --numa off|auto|NODO  --numa-dicts on|off\n"
-        "  --dict-train off|sim|apply  --dict-cluster off|sim|apply  --identify CARTELLA-PLUGIN  --base64 on|off  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
+        "  --dict-train off|sim|apply  --dict-cluster off|sim|apply  --identify CARTELLA-PLUGIN  --base64 on|off  --hex on|off  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
         "  --pack-span-mb MB (campata di archiviazione, predefinito 16; i file grandi si archiviano a pezzi, senza limite di dimensione)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
     return 2;
@@ -1058,6 +1059,7 @@ int main(int argc, char** argv) try {
         else if (o == "--dict-cluster") c.dict_cluster = parse_mode(need());
         else if (o == "--identify") c.identify = need();
         else if (o == "--base64") c.base64 = std::string(need()) == "on";
+            else if (o == "--hex") c.hex = std::string(need()) == "on";
         else if (o == "--dict-partitions") c.dict_partitions = (unsigned)std::max(1, atoi(need().c_str()));
         else if (o == "--dict-max") c.dict_max = (unsigned)atoi(need().c_str());
         else if (o == "--dict-min-kb") c.dict_min_bytes = strtoull(need().c_str(), nullptr, 0) << 10;

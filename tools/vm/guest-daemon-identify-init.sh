@@ -15,7 +15,7 @@ cd /mnt; find . -type f -print0 | xargs -0 sha256sum | sort -k2 > /tmp/b; cd /
 /hyperfsd run /mnt --period 1 --run-for ${RUNFOR:-60} --idle-periods 2 --min-size 1024 --window 4 \
   --archive off --restore off --groups off --launch off --compact off --identify /formats > /tmp/d.log 2>&1
 echo "demone uscito con $?"
-grep -E "plugin|classificazione|non riuscit" /tmp/d.log | tail -4 | sed 's/^/D| /' | cut -c1-900
+{ grep plugin /tmp/d.log; grep -E "classificazione|non riuscit" /tmp/d.log | tail -3; } | sed 's/^/D| /' | cut -c1-900
 echo 3 > /proc/sys/vm/drop_caches
 cd /mnt; find . -type f -print0 | xargs -0 sha256sum | sort -k2 > /tmp/cur.sha; cd /
 cmp /tmp/b /tmp/cur.sha || fail "contenuto diverso"; echo "CONTENUTO_IDENTICO"

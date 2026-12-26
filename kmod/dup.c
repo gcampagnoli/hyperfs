@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Metadati doppi su un solo disco (F29, bit incompatibile DUPMETA).
  *

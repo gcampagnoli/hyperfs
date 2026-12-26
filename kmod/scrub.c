@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Scrubbing (F28): rilegge dal DISCO (non dalla cache) tutto cio' che ha un checksum e lo verifica. Meccanismo a passi
  * limitati e ripresa per chiave; quando e a che ritmo lo decide il demone. Rileva e riferisce, non ripara (manca una

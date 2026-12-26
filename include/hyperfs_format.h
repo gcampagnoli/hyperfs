@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * HyperFS - formato su disco (bozza v0, fase F1/F2).
  *
@@ -52,6 +52,7 @@ enum hfs_item_type {
 	HFS_CHUNK_ITEM		= 7,	/* chunk di contenuto (foglia PACKED): (HFS_CHUNK_OBJ, CHUNK, id) */
 	HFS_SEGMENT_ITEM	= 8,	/* segmento di blocchi che ospita i chunk: (HFS_CHUNK_OBJ, SEGMENT, blocco iniziale) */
 	HFS_DICT_ITEM		= 9,	/* dizionario zstd: (HFS_CHUNK_OBJ, DICT, dict_id) */
+	HFS_BASE_ITEM		= 13,	/* base di un file PACKED scritto in parte: come gli elementi PACKED (HFS_INO_OVERLAY) */
 	HFS_QUOTA_ITEM		= 12,	/* limiti di quota: (HFS_CHUNK_OBJ, QUOTA, tipo<<32 | id); tipo 0 = utente, 1 = gruppo */
 	HFS_SEQ_ITEM		= 11,	/* sequenza condivisa di riferimenti: (HFS_CHUNK_OBJ, SEQ, seq_id) */
 	HFS_STAGE_ITEM		= 10,	/* archiviazione a campate in corso: (ino, STAGE, offset del primo chunk), come un elemento PACKED */
@@ -69,6 +70,8 @@ enum hfs_extent_kind {
 	HFS_EXT_INLINE		= 0,	/* dati subito dopo l'intestazione */
 	HFS_EXT_PLAIN		= 1,	/* intervallo fisico di blocchi */
 	HFS_EXT_PACKED		= 2,	/* sequenza di riferimenti a chunk (vedi hfs_packed_extent) */
+	HFS_EXT_PREALLOC	= 3,	/* blocchi riservati da fallocate, senza CSUM: si leggono come zeri; la prima
+					 * scrittura va in quegli stessi blocchi (se non sono condivisi) e diventano PLAIN */
 };
 
 /* Tipo del file nelle voci di directory (valori DT_*). */
@@ -209,6 +212,9 @@ struct hfs_stats_item {
 #define HFS_PACK_CALL_MAX_CHUNKS	262144u
 /* hfs_inode_item.flags: archiviazione a campate in corso (esistono elementi STAGE; il file e' ancora PLAIN) */
 #define HFS_INO_PACKSTAGE	1u
+/* il file ha (o ha avuto) estensioni PREALLOC: la scrittura le cerca prima di prenotare un blocco nuovo */
+#define HFS_INO_OVERLAY 4u	/* le estensioni coprono in parte una base di chunk (HFS_BASE_ITEM); il resto si legge da li' */
+#define HFS_INO_PREALLOC	2u
 enum hfs_codec { HFS_CODEC_RAW = 0, HFS_CODEC_ZSTD = 1 };
 
 struct hfs_chunk_item {
@@ -275,6 +281,8 @@ struct hfs_packed_ref {
  */
 #define HFS_ENC_NONE		0u
 #define HFS_ENC_BASE64		1u
+#define HFS_ENC_HEX		2u	/* codec in un modulo a parte (hyperfs-codec-2) */
+#define HFS_ENC_SLOTS		32u	/* id dei codec: 1..31 (bit di hfs_super_block.codecs) */
 #define HFS_ENC_MAX_DECODED	(88u * 1024)	/* per nodo: con chunk di almeno 1 KiB i figli stanno in HFS_SEQ_MAX_REFS */
 #define HFS_ENC_MAX		(128u * 1024)	/* lunghezza codificata massima di un nodo */
 #define HFS_B64_MIN_WIDTH	60u
@@ -283,6 +291,39 @@ struct hfs_packed_ref {
 static inline int hfs_b64_valid(unsigned int width, unsigned int eol)
 {
 	return width >= HFS_B64_MIN_WIDTH && width <= HFS_B64_MAX_WIDTH && !(width % 4) && (eol == 1 || eol == 2);
+}
+
+/* Esadecimale minuscolo a righe di `width` cifre (l'ultima anche piu' corta), ciascuna chiusa da LF o CRLF. */
+static inline int hfs_hex_valid(unsigned int width, unsigned int eol)
+{
+	return width >= 32 && width <= HFS_B64_MAX_WIDTH && !(width % 2) && (eol == 1 || eol == 2);
+}
+
+static inline unsigned int hfs_hex_len(unsigned int n, unsigned int width, unsigned int eol)
+{
+	unsigned int e = n * 2;
+
+	return e + (e + width - 1) / width * eol;
+}
+
+static inline unsigned int hfs_hex_encode(const unsigned char *d, unsigned int n, unsigned int width, unsigned int eol,
+					  unsigned char *out)
+{
+	static const char abc[] = "0123456789abcdef";
+	unsigned int i, o = 0, col = 0;
+
+	for (i = 0; i < n; i++) {
+		out[o++] = abc[d[i] >> 4];
+		out[o++] = abc[d[i] & 15];
+		col += 2;
+		if (col == width || i + 1 == n) {
+			if (eol == 2)
+				out[o++] = '\r';
+			out[o++] = '\n';
+			col = 0;
+		}
+	}
+	return o;
 }
 
 /* Lunghezza codificata di n byte (n <= HFS_ENC_MAX_DECODED). */
@@ -386,7 +427,7 @@ struct hfs_super_block {
 	struct hfs_device_profile profile;
 	hfs_le64 snap_table;	/* blocco della tabella degli snapshot (0 = nessuno); compare solo con HFS_INCOMPAT_SNAPSHOT */
 	hfs_le32 snap_count;
-	hfs_le32 pad2;
+	hfs_le32 codecs;	/* bit N: il volume usa il codec N (oltre al base64); richiede HFS_INCOMPAT_CODEC_EXT */
 } __attribute__((packed));
 
 /* Magic: i byte "HYPERFS\1" letti come u64 little endian. */
@@ -399,7 +440,12 @@ struct hfs_super_block {
 #define HFS_INCOMPAT_QUOTA	(1u << 3)	/* il volume ha (o ha avuto) limiti di quota */
 #define HFS_INCOMPAT_DUPMETA	(1u << 4)	/* ogni nodo del B-tree (e la tabella snapshot) ha una copia: puntatori "bref" */
 #define HFS_INCOMPAT_CODEC	(1u << 5)	/* il volume ha (o ha avuto) nodi di sequenza con codec */
-#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_CODEC | HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA | HFS_INCOMPAT_DUPMETA)
+#define HFS_INCOMPAT_ACL	(1u << 6)	/* il volume ha (o ha avuto) ACL POSIX: chi non le applica non deve montarlo */
+#define HFS_INCOMPAT_PREALLOC	(1u << 7)	/* il volume ha (o ha avuto) estensioni PREALLOC (fallocate) */
+#define HFS_INCOMPAT_REFLINK	(1u << 8)	/* blocchi dati PLAIN condivisi fra piu' estensioni (conteggio solo in memoria) */
+#define HFS_INCOMPAT_OVERLAY	(1u << 9)	/* file PACKED scritti in parte */
+#define HFS_INCOMPAT_CODEC_EXT	(1u << 10)	/* il volume usa codec diversi dal base64 (hfs_super_block.codecs) */
+#define HFS_INCOMPAT_SUPP	(HFS_INCOMPAT_CODEC_EXT | HFS_INCOMPAT_OVERLAY | HFS_INCOMPAT_REFLINK | HFS_INCOMPAT_PREALLOC | HFS_INCOMPAT_ACL | HFS_INCOMPAT_CODEC | HFS_INCOMPAT_PACKED | HFS_INCOMPAT_SNAPSHOT | HFS_INCOMPAT_SEQ | HFS_INCOMPAT_QUOTA | HFS_INCOMPAT_DUPMETA)
 
 /* bref: blocco del nodo (bit 0-31) e della sua copia (bit 32-63, 0 = nessuna). Senza DUPMETA e' il blocco e basta. */
 #define HFS_BREF(blk, mirror)	((uint64_t)(blk) | ((uint64_t)(mirror) << 32))

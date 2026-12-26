@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * HyperFS: dati dei file.
  * Lettura: page cache + mappa a estensioni. Scrittura: i dati restano nella page cache; al
@@ -63,7 +63,7 @@ int hfs_get_block(struct inode *inode, sector_t iblock, struct buffer_head *bh, 
 		}
 		if (iblock >= start && iblock - start < nb)
 			map_bh(bh, sb, phys + (iblock - start));
-	} else if (fe->kind != HFS_EXT_INLINE) {
+	} else if (fe->kind != HFS_EXT_INLINE && fe->kind != HFS_EXT_PREALLOC) {
 		ret = -EUCLEAN;
 	}
 out:
@@ -150,9 +150,16 @@ static int hfs_read_block_folio(struct inode *inode, struct folio *folio)
 	u32 crc;
 	int ret;
 
+again:
 	down_read(&sbi->tree_lock);
 	ret = hfs_lookup_block(sb, inode->i_ino, folio->index, &phys, &crc);
 	up_read(&sbi->tree_lock);
+	if (ret == -ENOENT && (READ_ONCE(HFS_I(inode)->hflags) & HFS_INO_OVERLAY)) {
+		ret = hfs_packed_read_folio(inode, folio);	/* dalla base */
+		if (ret == -EAGAIN)		/* ripristinato nel frattempo: ora e' mappato */
+			goto again;
+		return ret;
+	}
 	if (ret == -ENOENT) {			/* buco: zeri */
 		folio_zero_range(folio, 0, HFS_BLOCK_SIZE);
 		folio_mark_uptodate(folio);
@@ -350,7 +357,7 @@ static void hfs_readahead(struct readahead_control *rac)
 	}
 	struct blk_plug plug;
 
-	if (READ_ONCE(hfs_adaptive_window)) {
+	if (READ_ONCE(hfs_adaptive_window) && !(HFS_I(inode)->hflags & HFS_INO_OVERLAY)) {
 		hfs_readahead_window(inode, rac);
 		return;
 	}
@@ -368,6 +375,20 @@ static sector_t hfs_bmap(struct address_space *mapping, sector_t block)
 }
 
 /* ------------------------------------------------------------------ scrittura */
+/* La pagina lblk ha gia' un blocco preallocato da fallocate? Non va prenotato nulla. */
+bool hfs_has_prealloc(struct inode *inode, u64 lblk)
+{
+	struct hfs_sb_info *sbi = HFS_SB(inode->i_sb);
+	bool ret;
+
+	if (!(READ_ONCE(HFS_I(inode)->hflags) & HFS_INO_PREALLOC))
+		return false;
+	down_read(&sbi->tree_lock);
+	ret = hfs_prealloc_phys(inode->i_sb, inode->i_ino, lblk) != 0;
+	up_read(&sbi->tree_lock);
+	return ret;
+}
+
 static int __hfs_write_begin(const struct kiocb *iocb, struct address_space *mapping, loff_t pos,
 			   unsigned len, struct folio **foliop, void **fsdata)
 {
@@ -380,14 +401,14 @@ static int __hfs_write_begin(const struct kiocb *iocb, struct address_space *map
 
 	if (sb_rdonly(sb) || sbi->aborted)
 		return -EROFS;
-	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS &&
+	if (hfs_avail_blocks(sbi) < HFS_RESERVE_BLOCKS && !hfs_has_prealloc(inode, pos >> HFS_BLOCK_SHIFT) &&
 	    !(hfs_reclaim_drain(sbi) && !hfs_commit(sb) && hfs_avail_blocks(sbi) >= HFS_RESERVE_BLOCKS))
 		return -ENOSPC;
 	ret = hfs_pack_discard_stage(inode);	/* una scrittura invalida l'archiviazione a campate in corso */
 	if (ret)
 		return ret;
-	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* ogni foglia supporta ogni operazione: ripristino al primo write */
-		ret = hfs_unpack_inode(inode);
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* ogni foglia supporta ogni operazione: si scrive sopra la base */
+		ret = hfs_packed_to_overlay(inode);
 		if (ret)
 			return ret;
 	}
@@ -524,7 +545,8 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 	crc = crc32c(~0u, addr, HFS_BLOCK_SIZE);
 	kunmap_local(addr);
 
-	ret = folio_test_checked(folio) ? hfs_begin_wb(sb) : hfs_begin(sb);	/* prenotata: puo' usare la riserva */
+	/* prenotata, o diretta in un blocco preallocato: puo' usare la riserva */
+	ret = folio_test_checked(folio) || (HFS_I(inode)->hflags & HFS_INO_PREALLOC) ? hfs_begin_wb(sb) : hfs_begin(sb);
 	if (ret)
 		goto redirty;
 	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED) {	/* non deve succedere (invalidate_lock): sotto tree_lock */
@@ -546,7 +568,11 @@ static int hfs_write_folio_core(struct folio *folio, struct writeback_control *w
 		}
 		HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
 	}
-	newb = hfs_alloc_block(sb);
+	newb = 0;
+	if (HFS_I(inode)->hflags & HFS_INO_PREALLOC)
+		newb = hfs_prealloc_phys(sb, inode->i_ino, folio->index);
+	if (!newb)
+		newb = hfs_alloc_block(sb);
 	if (!newb) {
 		hfs_end(sb);
 		ret = -ENOSPC;
@@ -616,9 +642,9 @@ static bool hfs_release_folio(struct folio *folio, gfp_t gfp)
  */
 #define HFS_WB_MAX	256u
 #define HFS_WB_MARGIN	4096u		/* blocchi disponibili minimi per lavorare a lotti */
-static unsigned int wb_batch;
+static unsigned int wb_batch = HFS_WB_MAX;
 module_param(wb_batch, uint, 0644);
-MODULE_PARM_DESC(wb_batch, "pagine per transazione nel writeback, 0 = una alla volta (predefinito), massimo 256");
+MODULE_PARM_DESC(wb_batch, "pagine per transazione nel writeback, 0 = una alla volta, massimo 256 (predefinito)");
 
 struct hfs_wb {
 	unsigned int n, cap;
@@ -913,7 +939,8 @@ static int hfs_writepages(struct address_space *mapping, struct writeback_contro
 	unsigned int batch = window ? 1u << HFS_WIN_MAX_LOG : min(READ_ONCE(wb_batch), HFS_WB_MAX);
 	struct hfs_wb *b = NULL;
 
-	if ((window || batch > 1) && HFS_I(inode)->leaf_type == HFS_LEAF_PLAIN)
+	/* con blocchi preallocati si scrive una pagina alla volta: vanno cercati uno per uno */
+	if ((window || batch > 1) && HFS_I(inode)->leaf_type == HFS_LEAF_PLAIN && !(HFS_I(inode)->hflags & HFS_INO_PREALLOC))
 		b = hfs_wb_alloc(batch, window);		/* senza memoria: una pagina alla volta */
 
 	blk_start_plug(&plug);			/* i blocchi allocati di seguito si fondono in poche scritture grandi */
@@ -955,6 +982,8 @@ const struct address_space_operations hfs_aops = {
 const struct inode_operations hfs_file_iops = {
 	.setattr	= hfs_setattr,
 	.listxattr	= hfs_listxattr,
+	.get_inode_acl	= hfs_get_inode_acl,
+	.set_acl	= hfs_set_acl,
 };
 
 static int hfs_file_open(struct inode *inode, struct file *file)
@@ -962,6 +991,7 @@ static int hfs_file_open(struct inode *inode, struct file *file)
 	struct hfs_inode_info *hi = HFS_I(inode);
 	bool exec = (file->f_mode & FMODE_EXEC) || (file->f_flags & __FMODE_EXEC);
 
+	file->f_mode |= FMODE_CAN_ODIRECT;
 	atomic_inc(&hi->opens);
 	hfs_stat_add(inode, ST_OPENS, 1);
 	if (exec)
@@ -982,7 +1012,7 @@ static ssize_t hfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	loff_t pos = iocb->ki_pos;
-	ssize_t ret = generic_file_read_iter(iocb, to);
+	ssize_t ret = iocb->ki_flags & IOCB_DIRECT ? hfs_dio_read(iocb, to) : generic_file_read_iter(iocb, to);
 
 	if (ret > 0) {
 		hfs_stat_add(inode, ST_READS, 1);
@@ -1012,7 +1042,7 @@ static ssize_t hfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	loff_t pos = iocb->ki_pos;
-	ssize_t ret = generic_file_write_iter(iocb, from);
+	ssize_t ret = iocb->ki_flags & IOCB_DIRECT ? hfs_dio_write(iocb, from) : generic_file_write_iter(iocb, from);
 
 	if (ret > 0) {
 		hfs_stat_add(inode, ST_WRITES, 1);
@@ -1038,7 +1068,7 @@ static vm_fault_t hfs_page_mkwrite(struct vm_fault *vmf)
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
 	filemap_invalidate_lock_shared(mapping);
-	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED && hfs_unpack_inode(inode))
+	if (HFS_I(inode)->leaf_type == HFS_LEAF_PACKED && hfs_packed_to_overlay(inode))
 		goto out;
 	if (hfs_pack_discard_stage(inode))
 		goto out;
@@ -1085,6 +1115,8 @@ static int hfs_file_mmap(struct file *file, struct vm_area_struct *vma)
 
 const struct file_operations hfs_file_fops = {
 	.llseek		= generic_file_llseek,
+	.fallocate	= hfs_fallocate,
+	.remap_file_range = hfs_remap_file_range,
 	.open		= hfs_file_open,
 	.release	= hfs_file_release,
 	.read_iter	= hfs_file_read_iter,

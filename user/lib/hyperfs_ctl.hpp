@@ -33,6 +33,7 @@ public:
     Control& operator=(const Control&) = delete;
     ~Control() { if (fd_ >= 0) ::close(fd_); }
 
+    uint64_t resize(uint64_t blocks) const { hfs_ioc_resize r{}; r.blocks = blocks; call(HYPERFS_IOC_RESIZE, r, "RESIZE"); return r.blocks; }
     hfs_ioc_info info() const { hfs_ioc_info i{}; call(HYPERFS_IOC_INFO, i, "INFO"); return i; }
     void telemetry(bool on) const { uint32_t v = on; call(HYPERFS_IOC_SET_TELEMETRY, v, "SET_TELEMETRY"); }
 

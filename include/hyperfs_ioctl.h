@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/* SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note */
 /*
  * HyperFS - interfaccia fra modulo e orchestratore (F4).
  *
@@ -343,6 +343,13 @@ struct hfs_ioc_scrub {
 #define HYPERFS_IOC_QUOTA_GET		_IOWR(HFS_IOC_MAGIC, 29, struct hfs_ioc_quota)
 #define HYPERFS_IOC_QUOTA_LIST		_IOWR(HFS_IOC_MAGIC, 30, struct hfs_ioc_quota_list)
 #define HYPERFS_IOC_SCRUB		_IOWR(HFS_IOC_MAGIC, 31, struct hfs_ioc_scrub)
+/*
+ * Ridimensiona il volume montato. blocks = nuova dimensione in blocchi da 4 KiB (0 = tutto il dispositivo). La riduzione
+ * riesce solo se nessun blocco in uso (ne' di uno snapshot) sta oltre la nuova fine: -ENOSPC altrimenti. In uscita
+ * blocks e' la dimensione ottenuta.
+ */
+struct hfs_ioc_resize { __u64 blocks; };
+#define HYPERFS_IOC_RESIZE		_IOWR(HFS_IOC_MAGIC, 32, struct hfs_ioc_resize)
 #define HYPERFS_IOC_SEQ_READ		_IOWR(HFS_IOC_MAGIC, 26, struct hfs_ioc_seq_read)
 #define HYPERFS_IOC_CHUNK_RECOMP	_IOWR(HFS_IOC_MAGIC, 17, struct hfs_ioc_chunk_recomp)
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: attributi estesi (user.*, trusted.*, security.*). */
 #include <linux/slab.h>
 #include <linux/xattr.h>
@@ -49,29 +49,20 @@ static struct hfs_key xkey(u64 ino, const char *name, u32 nlen)
 	return hfs_mkkey(ino, HFS_XATTR_ITEM, hfs_name_hash(name, nlen));
 }
 
-static int hfs_xattr_get(const struct xattr_handler *h, struct dentry *dentry, struct inode *inode,
-			 const char *name, void *buffer, size_t size)
+/* Valore dell'attributo con nome completo 'full'. Con size 0 restituisce solo la lunghezza. Prende tree_lock in lettura. */
+int hfs_xattr_read(struct inode *inode, const char *full, void *buffer, size_t size)
 {
 	struct super_block *sb = inode->i_sb;
 	struct hfs_sb_info *sbi = HFS_SB(sb);
-	char *full;
-	u8 *buf;
 	const u8 *val;
-	u32 len, pos, vlen, esz, nlen;
-	struct hfs_key key;
+	u32 len, pos, vlen, esz, nlen = strlen(full);
+	struct hfs_key key = xkey(inode->i_ino, full, nlen);
+	u8 *buf;
 	int ret;
 
-	nlen = strlen(h->prefix) + strlen(name);
-	if (nlen > XATTR_NAME_MAX)
-		return -ERANGE;
-	full = kasprintf(GFP_NOFS, "%s%s", h->prefix, name);
 	buf = kmalloc(XBUF_SZ, GFP_NOFS);
-	if (!full || !buf) {
-		kfree(full);
-		kfree(buf);
+	if (!buf)
 		return -ENOMEM;
-	}
-	key = xkey(inode->i_ino, full, nlen);
 	down_read(&sbi->tree_lock);
 	ret = hfs_item_get(sb, &key, buf, XBUF_SZ, &len);
 	up_read(&sbi->tree_lock);
@@ -94,38 +85,28 @@ static int hfs_xattr_get(const struct xattr_handler *h, struct dentry *dentry, s
 			ret = vlen;
 		}
 	}
-	kfree(full);
 	kfree(buf);
 	return ret;
 }
 
-static int hfs_xattr_set(const struct xattr_handler *h, struct mnt_idmap *idmap, struct dentry *dentry,
-			 struct inode *inode, const char *name, const void *value, size_t size, int flags)
+/*
+ * Scrive (value != NULL) o elimina un attributo dentro la transazione aperta dal chiamante (tree_lock in scrittura).
+ * L'inode non viene salvato. -EEXIST, -ENODATA e -ENOSPC lasciano l'albero com'era.
+ */
+int hfs_xattr_write_locked(struct inode *inode, const char *full, const void *value, size_t size, int flags)
 {
 	struct super_block *sb = inode->i_sb;
-	char *full;
-	u8 *buf;
+	u32 len = 0, pos, vlen, esz, nlen = strlen(full);
+	struct hfs_key key = xkey(inode->i_ino, full, nlen);
 	const u8 *val;
-	u32 len = 0, pos, vlen, esz, nlen;
-	struct hfs_key key;
+	u8 *buf;
 	int ret;
 
-	nlen = strlen(h->prefix) + strlen(name);
-	if (nlen > XATTR_NAME_MAX)
-		return -ERANGE;
 	if (sizeof(struct hfs_xattr_entry) + nlen + size > HFS_MAX_ITEM_DATA)
 		return -ENOSPC;		/* limite v0: ~1 KiB per nome+valore */
-	full = kasprintf(GFP_NOFS, "%s%s", h->prefix, name);
 	buf = kmalloc(XBUF_SZ + HFS_MAX_ITEM_DATA, GFP_NOFS);
-	if (!full || !buf) {
-		kfree(full);
-		kfree(buf);
+	if (!buf)
 		return -ENOMEM;
-	}
-	key = xkey(inode->i_ino, full, nlen);
-	ret = value ? hfs_begin(sb) : hfs_begin_free(sb);
-	if (ret)
-		goto out_free;
 	ret = hfs_item_get(sb, &key, buf, XBUF_SZ, &len);
 	if (ret == -ENOENT) {
 		len = 0;
@@ -165,17 +146,52 @@ static int hfs_xattr_set(const struct xattr_handler *h, struct mnt_idmap *idmap,
 		len += sizeof(e) + nlen + size;
 	}
 	ret = len ? hfs_item_replace(sb, &key, buf, len) : hfs_item_delete(sb, &key);
+out:
+	kfree(buf);
+	return ret;
+}
+
+static int hfs_xattr_get(const struct xattr_handler *h, struct dentry *dentry, struct inode *inode,
+			 const char *name, void *buffer, size_t size)
+{
+	char *full;
+	int ret;
+
+	if (strlen(h->prefix) + strlen(name) > XATTR_NAME_MAX)
+		return -ERANGE;
+	full = kasprintf(GFP_NOFS, "%s%s", h->prefix, name);
+	if (!full)
+		return -ENOMEM;
+	ret = hfs_xattr_read(inode, full, buffer, size);
+	kfree(full);
+	return ret;
+}
+
+static int hfs_xattr_set(const struct xattr_handler *h, struct mnt_idmap *idmap, struct dentry *dentry,
+			 struct inode *inode, const char *name, const void *value, size_t size, int flags)
+{
+	struct super_block *sb = inode->i_sb;
+	char *full;
+	int ret;
+
+	if (strlen(h->prefix) + strlen(name) > XATTR_NAME_MAX)
+		return -ERANGE;
+	full = kasprintf(GFP_NOFS, "%s%s", h->prefix, name);
+	if (!full)
+		return -ENOMEM;
+	ret = value ? hfs_begin(sb) : hfs_begin_free(sb);
+	if (ret)
+		goto out;
+	ret = hfs_xattr_write_locked(inode, full, value, size, flags);
 	if (!ret) {
 		inode_set_ctime_current(inode);
 		ret = hfs_update_inode(inode);
 	}
-	if (ret && ret != -ENOSPC)
+	if (ret && ret != -ENOSPC && ret != -EEXIST && ret != -ENODATA)
 		hfs_abort(sb, "xattr", ret);
-out:
 	hfs_end(sb);
-out_free:
+out:
 	kfree(full);
-	kfree(buf);
 	return ret;
 }
 

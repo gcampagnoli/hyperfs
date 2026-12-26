@@ -37,6 +37,9 @@ t0=$(now); printf 'X' | dd of=/mnt/big.bin bs=1 seek=50000000 conv=notrunc 2>/de
 echo "STAT ripristino+scrittura: $(( (t1-t0)*10 ))ms"
 [ "$(leaf /mnt/big.bin)" = 0 ] || fail "big.bin doveva tornare PLAIN dopo la scrittura"
 printf 'X' | dd of=/tmp/x bs=1 2>/dev/null; sha256sum /mnt/big.bin | cut -d' ' -f1 > /tmp/sha.big2
+# la scrittura tiene i chunk come base: il resto della prova parte da un file ripristinato
+t0=$(now); /hyperfs-ctl /mnt unpack /mnt/big.bin >/dev/null || fail "ripristino"; t1=$(now); echo "STAT ripristino completo: $(( (t1-t0)*10 ))ms"
+[ "$(sha256sum /mnt/big.bin | cut -d' ' -f1)" = "$(cat /tmp/sha.big2)" ] || fail "contenuto diverso dopo il ripristino"
 sync
 
 echo "PASSO 4: stato intermedio: tre campate archiviate, il file resta PLAIN e leggibile"

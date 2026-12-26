@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * HyperFS: snapshot.
  *
@@ -231,7 +231,7 @@ static int scan_snap_node(struct super_block *sb, unsigned long *map, u64 blockn
 			} else if (it[i].key.type == HFS_FILE_EXTENT_ITEM && sz >= sizeof(struct hfs_file_extent)) {
 				const struct hfs_file_extent *fe = (void *)(bh->b_data + off);
 
-				if (fe->kind == HFS_EXT_PLAIN)
+				if (fe->kind == HFS_EXT_PLAIN || fe->kind == HFS_EXT_PREALLOC)
 					ret = map_range(sb, map, le64_to_cpu(fe->phys_block), le64_to_cpu(fe->nblocks));
 			}
 		}

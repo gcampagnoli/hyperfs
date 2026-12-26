@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef HYPERFS_KERN_H
 #define HYPERFS_KERN_H
 
@@ -9,6 +9,7 @@
 #include <linux/rwsem.h>
 #include <linux/workqueue.h>
 #include <linux/refcount.h>
+#include "hyperfs_codec.h"
 #include "hyperfs_format.h"
 #include "hyperfs_ioctl.h"
 
@@ -151,6 +152,12 @@ struct hfs_sb_info {
 	u64 st_discard_runs, st_discard_blocks, st_discard_fail, st_trim_blocks;
 	u64 dclock, st_dc_bytes, st_dc_evict, st_dc_load;	/* cache dizionari: orologio LRU, byte, espulsioni, caricamenti */
 
+	/* esportazione NFS: cartella -> genitore, costruita al primo bisogno (con tree_lock) */
+	struct xarray parents;
+	bool parents_built;
+	const struct hfs_codec_ops *codecs[HFS_ENC_SLOTS];	/* codec in uso da questo volume */
+	struct xarray shared;		/* reflink: riferimenti in piu' dei blocchi condivisi */
+
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */
 	spinlock_t ev_lock;
 	struct hfs_event *ring;
@@ -252,6 +259,7 @@ void hfs_unalloc_run(struct super_block *sb, u64 start, u32 n);
 void hfs_free_block(struct super_block *sb, u64 blocknr);
 int hfs_prepare_rw(struct super_block *sb);
 int hfs_commit(struct super_block *sb);
+int hfs_resize(struct super_block *sb, u64 *blocks);	/* ridimensionamento a caldo */
 int hfs_commit_group(struct super_block *sb);
 void hfs_abort(struct super_block *sb, const char *why, int err);
 /* Blocchi liberi non prenotati dalle pagine sporche. */
@@ -294,7 +302,18 @@ int hfs_recover_orphans(struct super_block *sb);
 /* ---- xattr.c ---- */
 extern const struct xattr_handler * const hfs_xattr_handlers[];
 ssize_t hfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+int hfs_xattr_read(struct inode *inode, const char *full, void *buffer, size_t size);
+int hfs_xattr_write_locked(struct inode *inode, const char *full, const void *value, size_t size, int flags);	/* tree_lock in scrittura */
+
+/* ---- acl.c ---- */
+struct posix_acl *hfs_get_inode_acl(struct inode *inode, int type, bool rcu);
+int hfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry, struct posix_acl *acl, int type);
+int hfs_acl_write_locked(struct inode *inode, struct posix_acl *acl, int type);		/* tree_lock in scrittura */
 int hfs_drop_aux_items(struct super_block *sb, u64 ino);
+
+/* ---- export.c ---- */
+extern const struct export_operations hfs_export_ops;
+void hfs_note_parent(struct super_block *sb, u64 dir, u64 parent);	/* tree_lock in scrittura */
 
 /* ---- telemetry.c ---- */
 void hfs_tele(struct inode *inode, u16 type, u64 off, u32 len);
@@ -326,6 +345,16 @@ int hfs_trim_fs(struct super_block *sb, void __user *arg);	/* FITRIM */
 void hfs_leaf_readahead(struct super_block *sb, const struct hfs_key *key);
 void hfs_breadahead_range(struct super_block *sb, u64 start, u32 n);	/* legge in anticipo n blocchi contigui (una sola richiesta) */
 void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac);
+/* codec.c */
+const struct hfs_codec_ops *hfs_codec_use(struct super_block *sb, u32 id);
+int hfs_codecs_load(struct super_block *sb);
+void hfs_codecs_put(struct hfs_sb_info *sbi);
+int hfs_packed_clone(struct inode *src, struct inode *dst);
+int hfs_share_block(struct super_block *sb, u64 b);
+int hfs_clone_step(struct super_block *sb, u64 src, struct inode *dst, u64 slb, u64 dlb, u64 max, u64 *done);
+loff_t hfs_remap_file_range(struct file *file_in, loff_t pos_in, struct file *file_out, loff_t pos_out, loff_t len,
+			    unsigned int remap_flags);
+int hfs_packed_to_overlay(struct inode *inode);	/* PACKED -> base + estensioni: ripristino solo di cio' che si scrive */
 int hfs_unpack_inode(struct inode *inode);		/* PACKED -> PLAIN; nessun lock tenuto dal chiamante tranne inode_lock */
 int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had);	/* tree_lock in scrittura */
 int hfs_seg_close(struct super_block *sb);		/* tree_lock in scrittura; prima del commit */
@@ -352,6 +381,17 @@ int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phy
 /* Scambia tutte le estensioni (e i checksum) dei due inode. tree_lock in scrittura. */
 int hfs_swap_extents(struct super_block *sb, u64 a, u64 b);
 int hfs_truncate_extents(struct super_block *sb, u64 ino, u64 first, u64 *freed);
+u64 hfs_prealloc_phys(struct super_block *sb, u64 ino, u64 lblk);
+int hfs_extent_span(struct super_block *sb, u64 ino, u64 lblk, u64 end, bool *mapped, u64 *n);
+int hfs_insert_prealloc(struct super_block *sb, u64 ino, u64 lblk, u64 phys, u32 n);
+int hfs_punch_extents(struct super_block *sb, u64 ino, u64 first, u64 end, u64 *freed);
+
+/* ---- dio.c ---- */
+ssize_t hfs_dio_read(struct kiocb *iocb, struct iov_iter *to);
+ssize_t hfs_dio_write(struct kiocb *iocb, struct iov_iter *from);
+
+/* ---- falloc.c ---- */
+long hfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len);
 
 /* ---- inode.c ---- */
 struct inode *hfs_iget(struct super_block *sb, u64 ino);
@@ -376,6 +416,7 @@ int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 /* ---- file.c ---- */
 int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *crc);
 int hfs_convert_inline_folio(struct inode *inode, struct folio *folio);
+bool hfs_has_prealloc(struct inode *inode, u64 lblk);
 int hfs_get_block(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create);
 
 extern const struct inode_operations hfs_dir_iops;

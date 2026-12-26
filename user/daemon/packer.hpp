@@ -111,7 +111,51 @@ inline double dict_gain_pct(const std::vector<uint8_t>& dict, const std::vector<
 }
 
 // Tratto base64 del contenuto tagliato in gruppi di righe intere (contenuto decodificato <= HFS_ENC_MAX_DECODED per gruppo).
-struct EncGroup { uint64_t off, len; std::vector<uint8_t> dec; uint16_t width; uint8_t eol; };
+struct EncGroup { uint64_t off, len; std::vector<uint8_t> dec; uint16_t width; uint8_t eol, enc = HFS_ENC_BASE64; };
+
+// Tratti esadecimali (cifre minuscole, righe di larghezza costante chiuse da LF o CRLF), tagliati in gruppi di righe
+// intere. Codec a parte nel modulo (hyperfs-codec-2). Solo cio' che si ricostruisce identico.
+inline std::vector<EncGroup> hex_groups(std::span<const uint8_t> in) {
+    auto val = [](uint8_t c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+    auto line = [&](size_t p, size_t& len, size_t& eol) {
+        size_t i = p;
+        while (i < in.size() && val(in[i]) >= 0) i++;
+        len = i - p;
+        eol = i < in.size() && in[i] == '\n' ? 1 : i + 1 < in.size() && in[i] == '\r' && in[i + 1] == '\n' ? 2 : 0;
+        if (len % 2) eol = 0;
+    };
+    std::vector<EncGroup> out;
+    for (size_t p = 0; p < in.size();) {
+        size_t width, eol;
+        line(p, width, eol);
+        if (eol && hfs_hex_valid((unsigned)width, (unsigned)eol)) {
+            size_t end = p;
+            std::vector<uint8_t> dec;
+            for (size_t len, e; end < in.size();) {
+                line(end, len, e);
+                if (e != eol || !len || len > width) break;
+                for (size_t i = 0; i < len; i += 2) dec.push_back(uint8_t(val(in[end + i]) << 4 | val(in[end + i + 1])));
+                end += len + e;
+                if (len < width) break;
+            }
+            if (dec.size() >= 1024) {
+                size_t per = width / 2, step = 56 * 1024 / per * per;   // codificato resta sotto HFS_ENC_MAX
+                uint64_t at = p;
+                for (size_t d = 0; d < dec.size(); d += step) {
+                    size_t n = std::min(step, dec.size() - d);
+                    out.push_back({at, hfs_hex_len((unsigned)n, (unsigned)width, (unsigned)eol),
+                                   {dec.begin() + d, dec.begin() + d + n}, (uint16_t)width, (uint8_t)eol, HFS_ENC_HEX});
+                    at += out.back().len;
+                }
+            }
+            p = end;
+            continue;
+        }
+        while (p < in.size() && in[p] != '\n') p++;
+        p++;
+    }
+    return out;
+}
 
 inline std::vector<EncGroup> base64_groups(std::span<const uint8_t> content) {
     struct Ctx { std::span<const uint8_t> in; std::vector<EncGroup> out; } x{content, {}};
@@ -136,7 +180,7 @@ inline std::vector<EncGroup> base64_groups(std::span<const uint8_t> content) {
 }
 
 inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, double min_gain = 0.05, const DictSet* ds = nullptr,
-                               bool raw_only = false, bool base64 = false) {
+                               bool raw_only = false, bool base64 = false, bool hex = false) {
     PackPlan p;
     p.file_bytes = content.size();
     std::unordered_set<uint64_t> seen;
@@ -146,7 +190,7 @@ inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, 
         blake3_hasher_update(&h, piece.data(), piece.size());
         blake3_hasher_finalize(&h, pc.hash, 32);
         pc.raw_len = (uint32_t)piece.size();
-        if (g) { pc.enc = HFS_ENC_BASE64; pc.enc_first = first; pc.enc_eol = g->eol; pc.enc_width = g->width; }
+        if (g) { pc.enc = g->enc; pc.enc_first = first; pc.enc_eol = g->eol; pc.enc_width = g->width; }
         uint64_t id; std::memcpy(&id, pc.hash, 8);
         if (seen.insert(id).second) {
             uint16_t used = 0;
@@ -168,14 +212,27 @@ inline PackPlan make_pack_plan(std::span<const uint8_t> content, int level = 3, 
         for (auto c : cdc::split(part)) add(part.subspan(c.off, c.len), nullptr, false);
     };
     uint64_t done = 0;
-    if (base64)
+    // l'esadecimale sta anche nell'alfabeto base64: si cerca prima, e il base64 prende solo cio' che resta
+    std::vector<EncGroup> groups = hex ? hex_groups(content) : std::vector<EncGroup>();
+    if (base64) {
+        const size_t nhex = groups.size();
         for (auto& g : base64_groups(content)) {
+            bool clash = false;
+            for (size_t i = 0; i < nhex; i++)
+                clash |= g.off < groups[i].off + groups[i].len && groups[i].off < g.off + g.len;
+            if (!clash) groups.push_back(std::move(g));
+        }
+        std::sort(groups.begin(), groups.end(), [](const EncGroup& a, const EncGroup& b) { return a.off < b.off; });
+    }
+    {
+        for (auto& g : groups) {
             if (g.off > done) plain(done, g.off);
             std::span<const uint8_t> dec(g.dec);
             bool first = true;
             for (auto c : cdc::split(dec)) add(dec.subspan(c.off, c.len), &g, first), first = false;
             done = g.off + g.len;
         }
+    }
     if (done < content.size()) plain(done, content.size());
     return p;
 }
@@ -262,7 +319,7 @@ struct PackFileResult { uint64_t file_bytes = 0, stored_bytes = 0; size_t chunks
 // viene scartata. `first_gen` e' la generazione da controllare (0 = leggila dopo la prima lettura, che aggiorna l'atime).
 inline PackFileResult pack_file(const Control& c, const std::string& path, uint64_t ino, const DictSet* ds, uint64_t span = 16u << 20,
                                 int level = 3, double min_gain = 0.05, const std::function<void()>& tick = {}, bool raw_only = false,
-                                bool base64 = false) {
+                                bool base64 = false, bool hex = false) {
     PackFileResult R;
     uint64_t size = file_size(path);
     span = std::clamp<uint64_t>(span, 1u << 20, 64u << 20);
@@ -274,7 +331,7 @@ inline PackFileResult pack_file(const Control& c, const std::string& path, uint6
             uint64_t len = std::min(span, size - off);
             auto content = read_range(path, off, len);
             if (content.size() != len) throw CtlError(EAGAIN, "il file e' cambiato durante la lettura");
-            auto plan = make_pack_plan(content, level, min_gain, ds, raw_only, base64);
+            auto plan = make_pack_plan(content, level, min_gain, ds, raw_only, base64, hex);
             bool last = off + len == size;
             uint64_t gen = off == 0 ? c.stats(ino).gen : 0;       // la lettura aggiorna l'atime: la generazione si legge dopo
             auto r = off == 0 && last ? c.pack(ino, gen, plan.chunks, plan.data) : c.pack_span(ino, gen, off, !last, plan.chunks, plan.data);

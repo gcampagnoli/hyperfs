@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * HyperFS: allocatore di blocchi, transazioni e commit.
  *
@@ -280,6 +280,18 @@ void hfs_unalloc_run(struct super_block *sb, u64 start, u32 n)
 	sbi->free_blocks += n;
 }
 
+/*
+ * Reflink: un blocco dati puo' appartenere a piu' estensioni. sbi->shared tiene i riferimenti IN PIU' (assente = uno solo);
+ * come le mappe dello spazio non e' su disco, si ricostruisce al montaggio. tree_lock in scrittura.
+ */
+int hfs_share_block(struct super_block *sb, u64 b)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	void *v = xa_load(&sbi->shared, b);
+
+	return xa_err(xa_store(&sbi->shared, b, xa_mk_value(v ? xa_to_value(v) + 1 : 1), GFP_NOFS));
+}
+
 void hfs_free_block(struct super_block *sb, u64 b)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
@@ -289,6 +301,18 @@ void hfs_free_block(struct super_block *sb, u64 b)
 	if (b < HFS_FIRST_DATA_BLOCK || b >= sbi->total_blocks || !test_bit(b, sbi->used_map)) {
 		hfs_abort(sb, "liberazione di un blocco non allocato", -EUCLEAN);
 		return;
+	}
+	if (!xa_empty(&sbi->shared)) {
+		void *v = xa_load(&sbi->shared, b);
+
+		if (v) {		/* resta in uso: ne toglie solo un riferimento (nessuna allocazione) */
+			if (xa_to_value(v) > 1)
+				xa_store(&sbi->shared, b, xa_mk_value(xa_to_value(v) - 1), GFP_NOFS);
+			else
+				xa_erase(&sbi->shared, b);
+			sbi->txn_dirty = true;
+			return;
+		}
 	}
 	if (!__test_and_set_bit(b, sbi->pending_map))
 		sbi->pending_count++;
@@ -315,6 +339,7 @@ struct scan_ctx {
 	struct super_block *sb;
 	u64 used, nodes;
 	u32 height;
+	unsigned long *data_map;	/* blocchi di estensioni PLAIN (solo con reflink): gli unici che si possono ripetere */
 };
 
 static int mark(struct scan_ctx *x, u64 b, u64 n)
@@ -331,6 +356,30 @@ static int mark(struct scan_ctx *x, u64 b, u64 n)
 		}
 	}
 	x->used += n;
+	return 0;
+}
+
+/* Estensione PLAIN: con il reflink un blocco gia' visto in un'altra estensione PLAIN e' condiviso, non un errore. */
+static int mark_data(struct scan_ctx *x, u64 b, u64 n)
+{
+	struct hfs_sb_info *sbi = HFS_SB(x->sb);
+	u64 i;
+	int ret;
+
+	if (!x->data_map)
+		return mark(x, b, n);
+	if (b < HFS_FIRST_DATA_BLOCK || n == 0 || b + n > sbi->total_blocks || b + n < b)
+		return -EUCLEAN;
+	for (i = 0; i < n; i++) {
+		if (test_bit(b + i, x->data_map)) {
+			ret = hfs_share_block(x->sb, b + i);
+		} else {
+			ret = mark(x, b + i, 1);
+			__set_bit(b + i, x->data_map);
+		}
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
@@ -422,6 +471,8 @@ static int scan_node(struct scan_ctx *x, u64 blocknr, int level, int depth)
 				const struct hfs_file_extent *fe = (void *)(bh->b_data + off);
 
 				if (fe->kind == HFS_EXT_PLAIN)
+					ret = mark_data(x, le64_to_cpu(fe->phys_block), le64_to_cpu(fe->nblocks));
+				else if (fe->kind == HFS_EXT_PREALLOC)
 					ret = mark(x, le64_to_cpu(fe->phys_block), le64_to_cpu(fe->nblocks));
 			} else if (it[i].key.type == HFS_INODE_ITEM && sz == sizeof(struct hfs_inode_item)) {
 				const struct hfs_inode_item *in = (void *)(bh->b_data + off);
@@ -458,7 +509,16 @@ int hfs_prepare_rw(struct super_block *sb)
 	__set_bit(0, sbi->used_map);
 	__set_bit(1, sbi->used_map);
 	x.used = HFS_FIRST_DATA_BLOCK;
+	xa_destroy(&sbi->shared);
+	if (sbi->disk.feat_incompat & cpu_to_le32(HFS_INCOMPAT_REFLINK)) {
+		x.data_map = kvcalloc(longs, sizeof(long), GFP_KERNEL);
+		if (!x.data_map) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
 	ret = scan_node(&x, sbi->root_blocknr, -1, 0);
+	kvfree(x.data_map);
 	if (ret) {
 		pr_err("hyperfs: scansione del volume fallita (%d): montare in sola lettura e usare fsck\n", ret);
 		goto fail;
@@ -639,6 +699,8 @@ int hfs_resv_folio(struct folio *folio, bool force)
 
 	if (folio_test_checked(folio))
 		return 0;
+	if (hfs_has_prealloc(folio->mapping->host, folio->index))
+		return 0;		/* il blocco c'e' gia' */
 	r = atomic64_inc_return(&sbi->resv_blocks);
 	if (!force && (u64)READ_ONCE(sbi->free_blocks) < (u64)r + hfs_meta_resv(sbi, r) + HFS_RESERVE_BLOCKS) {
 		/* i blocchi liberati nella transazione corrente tornano disponibili con un commit: si prova una volta */
@@ -729,6 +791,7 @@ static int do_commit(struct super_block *sb)
 	}
 	d->snap_table = cpu_to_le64(HFS_BREF(sbi->snap_table, sbi->snap_table_m));
 	d->snap_count = cpu_to_le32(sbi->snap_count);
+	d->total_blocks = cpu_to_le64(sbi->total_blocks);
 	d->gen = cpu_to_le64(sbi->cur_gen);
 	d->root_blocknr = cpu_to_le64(sbi->root_blocknr);
 	d->root_gen = cpu_to_le64(sbi->cur_gen);
@@ -790,14 +853,87 @@ int hfs_commit(struct super_block *sb)
 }
 
 /*
- * Commit di gruppo per fsync (parametro group_commit, spento di default). Le modifiche del chiamante sono gia' nella
+ * Ridimensionamento a caldo. Le mappe sono solo in memoria, quindi basta riallocarle e scrivere la nuova dimensione nel
+ * superblocco: un crash lascia la vecchia o la nuova, entrambe coerenti (in riduzione i blocchi tolti erano liberi gia'
+ * nel commit precedente, che si fa prima).
+ */
+int hfs_resize(struct super_block *sb, u64 *blocks)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	unsigned long *used = NULL, *pend = NULL, *snap = NULL;
+	u64 dev = bdev_nr_bytes(sb->s_bdev) >> HFS_BLOCK_SHIFT, want = *blocks ?: dev, old;
+	size_t longs;
+	int ret;
+
+	if (want > dev || want < HFS_FIRST_DATA_BLOCK + HFS_RESERVE_BLOCKS)
+		return -EINVAL;
+	if (sbi->dup && want > 0xffffffffULL)
+		return -EFBIG;
+	longs = BITS_TO_LONGS(want);
+	used = kvcalloc(longs, sizeof(long), GFP_KERNEL);
+	pend = kvcalloc(longs, sizeof(long), GFP_KERNEL);
+	snap = kvcalloc(longs, sizeof(long), GFP_KERNEL);
+	if (!used || !pend || !snap) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	hfs_reclaim_drain(sbi);
+	down_write(&sbi->tree_lock);
+	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb)) {
+		ret = -EROFS;
+		goto unlock;
+	}
+	ret = do_commit(sb);		/* niente blocchi in attesa */
+	if (ret)
+		goto unlock;
+	old = sbi->total_blocks;
+	if (want < old) {
+		/* le prenotazioni delle pagine sporche devono continuare a starci */
+		if (find_next_bit(sbi->used_map, old, want) < old ||
+		    hfs_avail_blocks(sbi) < old - want + HFS_RESERVE_BLOCKS) {
+			ret = -ENOSPC;
+			goto unlock;
+		}
+	}
+	bitmap_copy(used, sbi->used_map, min(old, want));
+	if (want < old)
+		bitmap_clear(used, want, longs * BITS_PER_LONG - want);
+	swap(used, sbi->used_map);
+	swap(pend, sbi->pending_map);
+	if (sbi->snap_map) {
+		bitmap_copy(snap, sbi->snap_map, min(old, want));
+		if (want < old)
+			bitmap_clear(snap, want, longs * BITS_PER_LONG - want);
+		swap(snap, sbi->snap_map);
+	}
+	/* bitmap_copy puo' copiare bit oltre 'old' dell'ultima parola: erano zero */
+	sbi->total_blocks = want;
+	sbi->free_blocks = sbi->free_blocks + want - old;
+	if (sbi->alloc_hint >= want)
+		sbi->alloc_hint = HFS_FIRST_DATA_BLOCK;
+	sbi->txn_dirty = true;
+	ret = do_commit(sb);
+	if (!ret)
+		pr_info("hyperfs: volume ridimensionato da %llu a %llu blocchi\n", old, want);
+unlock:
+	*blocks = sbi->total_blocks;
+	up_write(&sbi->tree_lock);
+out:
+	kvfree(used);
+	kvfree(pend);
+	kvfree(snap);
+	return ret;
+}
+
+/*
+ * Commit di gruppo per fsync (parametro group_commit, acceso di default). Le modifiche del chiamante sono gia' nella
  * transazione cur_gen o in una precedente: se intanto un altro ha reso durevole quella generazione non c'e' nulla da
  * fare. I chiamanti aspettano su commit_lock, non su tree_lock, cosi' gli scrittori avanzano e il commit ne raccoglie
  * di piu'.
  */
-static bool group_commit;
+static bool group_commit = true;
 module_param(group_commit, bool, 0644);
-MODULE_PARM_DESC(group_commit, "fsync concorrenti condividono un commit (predefinito: no)");
+MODULE_PARM_DESC(group_commit, "fsync concorrenti condividono un commit (predefinito: si)");
 
 int hfs_commit_group(struct super_block *sb)
 {

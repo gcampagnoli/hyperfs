@@ -152,6 +152,7 @@ private:
     u64 next_block_ = HFS_FIRST_DATA_BLOCK;
     u64 mirrors_ = 0;
     u64 next_ino_ = HFS_ROOT_INO + 1;
+    bool has_acl_ = false;
     u8 uuid_[16]{};
 };
 

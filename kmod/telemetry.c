@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: telemetria (anello di eventi, contatori per inode) e ioctl per l'orchestratore. */
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -8,6 +8,7 @@
 #include <linux/pagemap.h>
 #include <linux/sched.h>
 #include <linux/timekeeping.h>
+#include <linux/mount.h>
 #include "hyperfs.h"
 
 /* Aggiorna al piu' ogni 30 s la scrittura su disco dei contatori di un inode che si e' solo letto. */
@@ -442,6 +443,9 @@ static int do_swap(struct super_block *sb, void __user *arg)
 		ret = filemap_write_and_wait(b->i_mapping);
 	if (ret)
 		goto out;
+	ret = -EBUSY;		/* la base di un file scritto in parte non si scambia */
+	if ((HFS_I(a)->hflags | HFS_I(b)->hflags) & HFS_INO_OVERLAY)
+		goto out;
 	ret = same_content(a, b);
 	if (ret)
 		goto out;
@@ -504,6 +508,21 @@ long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return hfs_tree_ioctl(sb, uarg);
 	case HYPERFS_IOC_SCRUB:
 		return hfs_scrub_ioctl(sb, uarg);
+	case HYPERFS_IOC_RESIZE: {
+		struct hfs_ioc_resize r;
+		int ret;
+
+		if (copy_from_user(&r, uarg, sizeof(r)))
+			return -EFAULT;
+		ret = mnt_want_write_file(file);
+		if (ret)
+			return ret;
+		ret = hfs_resize(sb, &r.blocks);
+		mnt_drop_write_file(file);
+		if (!ret && copy_to_user(uarg, &r, sizeof(r)))
+			ret = -EFAULT;
+		return ret;
+	}
 	case HYPERFS_IOC_SET_TELEMETRY:
 		return do_set_tele(sb, uarg);
 	case HYPERFS_IOC_SET_CLASS:

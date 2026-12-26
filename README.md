@@ -36,7 +36,10 @@ La regola di fondo: **il kernel fornisce il meccanismo, lo spazio utente decide 
 - **Checksum** crc32c su metadati e dati; copia doppia dei metadati con `mkfs.hyperfs --dup-meta`, con riparazione.
 - **Snapshot** in sola lettura (`mount -o snapshot=…`), esportazione da uno snapshot e `rollback` a volume smontato.
 - **Quote** per utente e per gruppo, con limiti soft e hard.
-- Attributi estesi `user.*`, `trusted.*`, `security.*`; `mmap` in lettura e scrittura.
+- Attributi estesi `user.*`, `trusted.*`, `security.*`; **ACL POSIX**; `mmap` in lettura e scrittura.
+- **Reflink** e deduplica su richiesta (`FICLONE`, `FICLONERANGE`, `FIDEDUPERANGE`, `copy_file_range`).
+- **`fallocate`** (preallocazione, `PUNCH_HOLE`, `ZERO_RANGE`) e **`O_DIRECT`** con checksum verificati.
+- **Esportazione NFS** (handle di file) e **ridimensionamento a caldo** (`hyperfs-ctl … resize`).
 - **Scrub** dal disco, TRIM (`fstrim` o `discard`), distinzione fra SSD e disco rotante.
 - **Telemetria** per file (letture, scritture, aperture), che il demone usa per decidere.
 - `fsck` completo: albero, riferimenti, spazio, checksum e, per i file PACKED, BLAKE3 di ogni chunk.
@@ -50,7 +53,10 @@ La regola di fondo: **il kernel fornisce il meccanismo, lo spazio utente decide 
 - Compressione **zstd** per chunk, con **dizionari** salvati nel volume (fino a 32 KiB ciascuno).
 - **Sequenze condivise**: deduplicazione gerarchica di successioni di riferimenti ripetute fra file.
 - **Compattamento** dei segmenti semivuoti e **ricompressione** con dizionari nuovi.
-- Lettura con cache dei chunk divisa in parti e lettura anticipata; scrivendo il file torna `PLAIN`.
+- Lettura con cache dei chunk divisa in parti e lettura anticipata.
+- **Scrittura parziale:** la prima scrittura non ripristina il file. I chunk restano come *base* e si scrivono solo i blocchi
+  toccati (il file diventa `PLAIN` con base). Il ripristino completo avviene con `unpack`, accorciando il file, con
+  `fallocate`, clonandone un intervallo o alla successiva archiviazione.
 
 ### Codec base64
 
@@ -58,6 +64,12 @@ Gli allegati di posta sono testo base64. Con `--base64` il tratto viene memorizz
 se impaginato diversamente) e ricodificato identico in lettura. Il modulo accetta un tratto solo se, ricodificandolo,
 ottiene gli stessi byte. Spento di predefinito: `hyperfs-ctl … pack --base64` oppure `hyperfsd --base64 on`.
 Un volume che contiene questi file non si monta con un modulo precedente.
+
+### Codec come moduli
+
+Il base64 è dentro `hyperfs.ko`; altri codec sono moduli a parte (`kmod/hyperfs_codec.h`) che il modulo carica con
+`request_module` alla prima archiviazione e a ogni montaggio. Il superblocco elenca i codec usati: senza il loro modulo il
+volume non si monta. C'è un codec di esempio, l'esadecimale (`hyperfs_codec_hex.ko`, `pack --hex`, `hyperfsd --hex on`).
 
 ### Archiviazione verificata
 
@@ -87,7 +99,7 @@ Ogni funzione ha tre modi: `off`, `sim` (dice cosa farebbe e non tocca nulla), `
 
 `user/formats/` definisce un'interfaccia C stabile (`hfs_format_plugin.h`): un plugin è una libreria `.so` che riconosce
 un formato dalle intestazioni. Sono inclusi `headers` (formati comuni) e `mp3` (frame verificati). Per ora registra
-soltanto; l'unico codec che ricostruisce dati è il base64, integrato nel modulo.
+soltanto; i codec che ricostruiscono dati sono quelli del modulo (base64, ed esadecimale come modulo a parte).
 
 ### Strumenti
 
@@ -96,21 +108,22 @@ soltanto; l'unico codec che ricostruisce dati è il base64, integrato nel modulo
 | `mkfs.hyperfs`, `fsck.hyperfs`, `hyperfs-dump` | crea, verifica, ispeziona un volume |
 | `hyperfs-import`, `hyperfs-export` | costruisce un volume da una cartella e lo riestrae, senza modulo |
 | `hyperfs-rollback` | torna a uno snapshot |
-| `hyperfs-ctl <montaggio> …` | `info`, `pack`, `unpack`, `stats`, `dict-*`, `snap-*`, `quota-*`, `scrub`, `compact`, `recompress` |
+| `hyperfs-ctl <montaggio> …` | `info`, `pack`, `unpack`, `resize`, `stats`, `dict-*`, `snap-*`, `quota-*`, `scrub`, `compact`, `recompress` |
 | `hyperfs-formats` | quali tipi di dati contiene una cartella |
 | `hyperfs-b64probe`, `hyperfs-jpegprobe`, `hyperfs-layers` | prototipi di misura (si compilano a mano, vedi l'intestazione) |
 
 ### Parametri del modulo
 
-Le ottimizzazioni sperimentali sono **spente di predefinito**.
+`wb_batch`, `group_commit` e `lazy_seal` sono **accesi di predefinito**; le altre ottimizzazioni sperimentali sono spente.
 
 | Parametro | Effetto |
 |---|---|
-| `wb_batch=N` | più pagine per transazione in scrittura (fino a 256) |
+| `wb_batch=N` | pagine per transazione in scrittura (predefinito 256, 0 = una alla volta) |
 | `adaptive_window` | finestra 2ⁿ di lettura e scrittura dei file PLAIN, appresa e salvata |
 | `group_commit` | gli `fsync` concorrenti condividono un commit |
 | `lazy_delete` | cancellazione dei dati in background |
-| `lazy_seal`, `verify_once` | meno calcoli di checksum sui nodi (con `verify_once` una corruzione in RAM di un nodo già letto non si vede) |
+| `lazy_seal` | checksum dei nodi calcolato una volta al commit |
+| `verify_once` | checksum verificato una volta per nodo letto (una corruzione in RAM successiva non si vede) |
 | `align_runs` | allineamento all'I/O del supporto (nessun guadagno dimostrato) |
 | `chunk_cache_kb`, `cache_kb`, `zstd_workers`, `packed_prefetch` | cache e decompressione dei file PACKED |
 | `media`, `discard`, `numa_replicas`, `max_dict_bytes`, `quota_grace_s` | supporto, TRIM, NUMA, limiti |
@@ -146,7 +159,8 @@ In lettura HyperFS è alla pari; la consegna va circa a metà di ext4.
 
 ![Scalabilità](docs/img/grafico-scalabilita.svg)
 
-Scritture, creazioni e `fsync` **non scalano coi thread**: l'albero ha un unico lock. La lettura casuale 4K è invece
+Scritture, creazioni e `fsync` **scalano male coi thread**: l'albero ha un unico lock (i grafici sono precedenti ai nuovi predefiniti,
+vedi [`docs/17-limiti-risolti.md`](docs/17-limiti-risolti.md)). La lettura casuale 4K è invece
 vicina a ext4 (99k contro 121k op/s a 32 thread).
 
 ### Effetto dei parametri opzionali
@@ -162,7 +176,7 @@ posta vera, in [`docs/13-classificatore-e-codec.md`](docs/13-classificatore-e-co
 
 | Componente | Versione provata | Serve per | Obbligatorio |
 |---|---|---|---|
-| Linux, sorgenti o header del kernel | 6.19.9 | modulo `hyperfs.ko` | sì |
+| Linux, sorgenti o header del kernel | 6.19.9 e 6.18.32 | modulo `hyperfs.ko` | sì |
 | GCC (C del kernel per il modulo, C++23 per gli strumenti) | 14.3.1 | tutto | sì |
 | GNU Make | | modulo e strumenti | sì |
 | CMake | ≥ 3.20 (provato 4.3.4) | spazio utente | sì |
@@ -224,16 +238,22 @@ user/build/hyperfsd run /mnt --archive apply --restore apply --base64 on
 ```
 
 Test senza kernel: `user/build/hyperfd-unittest`. Le prove in VM sono gli script `tools/vm/run-vm-*-test.sh`.
-All'ultima esecuzione completa ne sono passate 39 su 40, comprese quelle con KASAN; fallisce `treelay`.
+All'ultima esecuzione completa (Linux 6.19.9 e 6.18.32) fallisce solo `treelay`; esiti, corpus richiesti e cose non provate
+sono in [`docs/17-limiti-risolti.md`](docs/17-limiti-risolti.md#verifiche).
 
 ## Limiti noti
 
-- Un solo lock per tutto il B-tree: scritture concorrenti lente.
-- Mancano ACL POSIX, `fallocate`, reflink, `O_DIRECT`, esportazione NFS e ridimensionamento a caldo.
-- La scrittura in un file PACKED lo ripristina per intero prima di proseguire.
-- I codec aggiuntivi caricabili come moduli sono progettati ma non implementati.
-- Verificato solo su Linux 6.19.9; le versioni precedenti del codice usavano la 6.18, non ricontrollata.
-- Modulo con `MODULE_LICENSE("GPL")`; il repository non ha ancora un file di licenza.
+Dettagli, motivi e misure in [`docs/17-limiti-risolti.md`](docs/17-limiti-risolti.md).
+
+- Un solo lock per tutto il B-tree: `fdatasync` concorrenti e scritture a molti thread restano indietro (il commit tiene il
+  lock mentre aspetta il disco).
+- Il volume montato si riduce solo se la coda è libera; `fallocate` non ha `COLLAPSE_RANGE` né `INSERT_RANGE`.
+- I codec a moduli coprono solo ricette a righe (base64, esadecimale): non JPEG XL.
+
+## Licenza
+
+GPL versione 2 o successiva (`GPL-2.0-or-later`): testo in [`LICENSE`](LICENSE). BLAKE3, zstd e le altre dipendenze
+conservano le proprie licenze.
 
 ## Struttura del repository
 
@@ -260,3 +280,4 @@ docs/         decisioni, formato, misure
 | [08 regioni](docs/08-regioni-R-F32.md) | progetto, non implementato |
 | [13 classificatore e codec](docs/13-classificatore-e-codec.md) | plugin, base64, misure sui JPEG |
 | [14 misure di prestazioni](docs/14-misure-prestazioni.md) | confronti, profili, parametri |
+| [17 limiti risolti](docs/17-limiti-risolti.md) | ACL, reflink, scrittura parziale, codec, lock: cosa è fatto e cosa no |

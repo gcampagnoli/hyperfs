@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Cancellazione differita (parametro lazy_delete, spento di default). L'unlink toglie la voce e azzera nlink; alla
  * chiusura dell'ultimo riferimento l'inode non viene eliminato subito ma messo in coda, e un lavoro in background

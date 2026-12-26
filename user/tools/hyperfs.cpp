@@ -147,7 +147,7 @@ struct Importer {
         for (size_t i = 0; n > 0 && i < size_t(n);) {
             std::string nm(names.c_str() + i);
             i += nm.size() + 1;
-            if (nm.rfind("user.", 0) && nm.rfind("trusted.", 0) && nm.rfind("security.", 0)) continue;   // niente ACL (system.*)
+            if (nm.rfind("user.", 0) && nm.rfind("trusted.", 0) && nm.rfind("security.", 0) && nm.rfind("system.posix_acl_", 0)) continue;
             ssize_t vn = lgetxattr(p.c_str(), nm.c_str(), nullptr, 0);
             if (vn < 0) continue;
             std::string v(size_t(vn), '\0');
@@ -331,7 +331,9 @@ struct Fsck {
 
     void claim(u64 b, u8 kind, const std::string& who) {
         if (b < HFS_FIRST_DATA_BLOCK || b >= r.sb().total_blocks) { err(who + ": blocco " + std::to_string(b) + " fuori dal volume"); return; }
-        if (!blockuse.emplace(b, kind).second) err(who + ": blocco " + std::to_string(b) + " usato due volte");
+        auto ins = blockuse.emplace(b, kind);
+        if (!ins.second && !(kind == 5 && ins.first->second == 5 && (r.sb().feat_incompat & HFS_INCOMPAT_REFLINK)))     // 5 = dati PLAIN
+            err(who + ": blocco " + std::to_string(b) + " usato due volte");
     }
 
     void walk(u64 ref, int level, const Key* parent_first, Key& last, bool& have_last) {
@@ -405,6 +407,7 @@ struct Fsck {
         struct Seq { hfs_seq_item h; std::vector<hfs_packed_ref> refs; };
         std::map<u64, Seq> seqs;                        // dedup gerarchica
         std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> packed;   // ino -> (offset, riferimenti)
+        std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> base;     // base dei file PACKED scritti in parte
         std::map<u64, std::vector<std::pair<u64, std::vector<hfs_packed_ref>>>> staged;   // archiviazione a campate in corso
         struct DE { u64 dir, ino; u8 ftype; };
         std::vector<DE> dents;
@@ -444,6 +447,19 @@ struct Fsck {
                 extents[k.objectid].push_back({k, fe});
                 if (fe.kind == HFS_EXT_INLINE && d.size() != sizeof fe + fe.len) err("estensione inline di " + std::to_string(k.objectid) + ": lunghezza errata");
                 break;
+            case HFS_BASE_ITEM: {
+                hfs_packed_extent pe;
+                if (d.size() < sizeof pe) { err("elemento BASE troncato"); break; }
+                std::memcpy(&pe, d.data(), sizeof pe);
+                if (pe.kind != HFS_EXT_PACKED || !pe.nrefs || pe.nrefs > HFS_PACKED_MAX_REFS || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) { err("elemento BASE di " + std::to_string(k.objectid) + ": lunghezza errata"); break; }
+                std::vector<hfs_packed_ref> v(pe.nrefs);
+                std::memcpy(v.data(), d.data() + sizeof pe, pe.nrefs * sizeof(hfs_packed_ref));
+                u64 sum = 0; for (auto& r : v) { sum += r.len & ~HFS_SEQ_FLAG; }
+                if (sum != pe.len) err("elemento BASE di " + std::to_string(k.objectid) + ": len diversa dalla somma dei chunk");
+                for (auto& r : v) { if (r.len & HFS_SEQ_FLAG) seq_cnt[r.id]++; else chunk_refs[r.id]++; }
+                base[k.objectid].push_back({k.offset, std::move(v)});
+                break;
+            }
             case HFS_STAGE_ITEM: {
                 hfs_packed_extent pe;
                 if (d.size() < sizeof pe) { err("elemento STAGE troncato"); break; }
@@ -537,7 +553,7 @@ struct Fsck {
             u64 end = 0, nbytes = 0;
             {   // archiviazione a campate: stato lecito solo in un file PLAIN, con elementi densi da 0 che non coprono tutto il file
                 bool st = staged.count(ino) > 0, flag = (in.flags & HFS_INO_PACKSTAGE) != 0;
-                if (in.flags & ~HFS_INO_PACKSTAGE) err(w + ": flag sconosciuti " + std::to_string(in.flags));
+                if (in.flags & ~(HFS_INO_PACKSTAGE | HFS_INO_PREALLOC | HFS_INO_OVERLAY)) err(w + ": flag sconosciuti " + std::to_string(in.flags));
                 if (st && !flag) err(w + ": elementi STAGE senza il flag sull'inode");
                 if (!st && flag) err(w + ": flag di archiviazione a campate senza elementi STAGE");
                 if (st) {
@@ -590,11 +606,40 @@ struct Fsck {
                 continue;
             }
             if (packed.count(ino)) err(w + ": elementi PACKED in un inode non PACKED");
+            {   // base sotto le estensioni: elementi densi da 0, non oltre la fine del file
+                bool has = base.count(ino) > 0, flag = (in.flags & HFS_INO_OVERLAY) != 0;
+                if (has && !flag) err(w + ": elementi BASE senza il flag sull'inode");
+                if (flag && !has && in.nlink) err(w + ": flag di base senza elementi BASE");
+                if (flag && !(sb.feat_incompat & HFS_INCOMPAT_OVERLAY)) err(w + ": base ma il volume non dichiara la feature");
+                if (flag && in.leaf_type != HFS_LEAF_PLAIN) err(w + ": base in un file non PLAIN");
+                u64 pos = 0;
+                if (has) for (auto& [off, refs] : base[ino]) {
+                    if (off != pos) err(w + ": elementi BASE non contigui (offset " + std::to_string(off) + " invece di " + std::to_string(pos) + ")");
+                    for (auto& r : refs) {
+                        pos += r.len & ~HFS_SEQ_FLAG;
+                        if (r.len & HFS_SEQ_FLAG) {
+                            auto q = seqs.find(r.id);
+                            if (q == seqs.end() || q->second.h.len != (r.len & ~HFS_SEQ_FLAG)) err(w + ": BASE: sequenza errata " + std::to_string(r.id));
+                            continue;
+                        }
+                        auto c = chunks.find(r.id);
+                        if (c == chunks.end()) err(w + ": BASE: riferimento a un chunk inesistente " + std::to_string(r.id));
+                        else if (c->second.raw_len != r.len) err(w + ": BASE: lunghezza del riferimento diversa da quella del chunk " + std::to_string(r.id));
+                    }
+                }
+                if (pos > in.size) err(w + ": la base va oltre la fine del file");
+            }
             for (auto& [k, fe] : ex) {
                 if (k.offset < end) err(w + ": estensioni sovrapposte");
                 if (k.offset % HFS_BLOCK_SIZE) err(w + ": estensione non allineata");
                 end = k.offset + fe.len;
                 if (fe.kind == HFS_EXT_INLINE && end > in.size) err(w + ": estensione inline oltre la dimensione del file");
+                if (fe.kind == HFS_EXT_PREALLOC) {      // puo' stare oltre la fine del file (KEEP_SIZE); niente CSUM
+                    if (fe.nblocks == 0 || fe.nblocks > HFS_MAX_EXTENT_BLOCKS || fe.nblocks * HFS_BLOCK_SIZE != fe.len) { err(w + ": estensione PREALLOC incoerente"); continue; }
+                    if (!(sb.feat_incompat & HFS_INCOMPAT_PREALLOC) || !(in.flags & HFS_INO_PREALLOC)) err(w + ": estensione PREALLOC senza feature o flag");
+                    for (u64 i = 0; i < fe.nblocks; i++) claim(fe.phys_block + i, 2, w);
+                    nbytes += fe.nblocks * HFS_BLOCK_SIZE;
+                }
                 if (fe.kind == HFS_EXT_PLAIN) {
                     if (fe.nblocks == 0 || fe.nblocks > HFS_MAX_EXTENT_BLOCKS || fe.nblocks * HFS_BLOCK_SIZE != fe.len) { err(w + ": estensione PLAIN incoerente"); continue; }
                     if (k.offset + (fe.nblocks - 1) * HFS_BLOCK_SIZE >= in.size) err(w + ": blocchi mappati oltre la fine del file");
@@ -603,7 +648,7 @@ struct Fsck {
                     if (!cs || cs->size() != fe.nblocks * 4) { err(w + ": CSUM di dimensione errata"); continue; }
                     Bytes blk(HFS_BLOCK_SIZE);
                     for (u64 i = 0; i < fe.nblocks; i++) {
-                        claim(fe.phys_block + i, 2, w);
+                        claim(fe.phys_block + i, 5, w);
                         if (fe.phys_block + i >= sb.total_blocks) continue;
                         r.image().read_block(fe.phys_block + i, blk.data());
                         u32 want_c; std::memcpy(&want_c, cs->data() + i * 4, 4);
@@ -612,7 +657,9 @@ struct Fsck {
                     nbytes += fe.nblocks * HFS_BLOCK_SIZE;
                 }
             }
-            if (in.nbytes != nbytes) err(w + ": nbytes " + std::to_string(in.nbytes) + " invece di " + std::to_string(nbytes));
+            if (in.flags & HFS_INO_OVERLAY) {      // con la base nbytes e' informativo, come nei file PACKED
+                if (in.nbytes > nbytes + 2 * (in.size + 511) / 512 * 512 + 4096) err(w + ": nbytes " + std::to_string(in.nbytes) + " implausibile");
+            } else if (in.nbytes != nbytes) err(w + ": nbytes " + std::to_string(in.nbytes) + " invece di " + std::to_string(nbytes));
             if ((in.mode & S_IFMT) == S_IFLNK && (ex.size() != 1 || in.size != ex[0].second.len)) err(w + ": symlink malformato");
         }
         for (auto& [ino, cs] : csums) for (auto off : cs) {
@@ -623,6 +670,7 @@ struct Fsck {
         // foglia PACKED: chunk, segmenti, riferimenti
         for (auto& [ino, v] : packed) if (!inodes.count(ino)) err("elementi PACKED di un inode inesistente: " + std::to_string(ino));
         for (auto& [ino, v] : staged) if (!inodes.count(ino)) err("elementi STAGE di un inode inesistente: " + std::to_string(ino));
+        for (auto& [ino, v] : base) if (!inodes.count(ino)) err("elementi BASE di un inode inesistente: " + std::to_string(ino));
         {
             std::map<u64, u64> seg_live, dict_refs;
             std::map<u64, std::vector<std::pair<u32, u32>>> seg_chunks;
@@ -657,8 +705,9 @@ struct Fsck {
                 }
                 if (sq.h.enc) {
                     if (!(sb.feat_incompat & HFS_INCOMPAT_CODEC)) err(w + ": nodo con codec ma il volume non dichiara la feature");
-                    if (sq.h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(sq.h.width, sq.h.eol) || sum > HFS_ENC_MAX_DECODED || depth) err(w + ": nodo con codec non valido");
-                    else sum = hfs_b64_len(sum, sq.h.width, sq.h.eol);
+                    if (sq.h.enc == HFS_ENC_HEX && !(sb.codecs & (1u << HFS_ENC_HEX) && sb.feat_incompat & HFS_INCOMPAT_CODEC_EXT)) err(w + ": codec non dichiarato nel superblocco");
+                    if ((sq.h.enc == HFS_ENC_HEX ? !hfs_hex_valid(sq.h.width, sq.h.eol) : sq.h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(sq.h.width, sq.h.eol)) || sum > HFS_ENC_MAX_DECODED || depth) err(w + ": nodo con codec non valido");
+                    else sum = sq.h.enc == HFS_ENC_HEX ? hfs_hex_len(sum, sq.h.width, sq.h.eol) : hfs_b64_len(sum, sq.h.width, sq.h.eol);
                 }
                 if (sum != sq.h.len) err(w + ": len " + std::to_string(sq.h.len) + " diversa dalla somma dei figli " + std::to_string(sum));
                 if (sq.h.depth != depth + 1 || sq.h.depth > HFS_SEQ_MAX_DEPTH) err(w + ": profondita' " + std::to_string(sq.h.depth) + " invece di " + std::to_string(depth + 1));

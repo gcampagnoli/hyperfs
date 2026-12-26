@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Finestra adattiva per i file PLAIN (parametro adaptive_window, spento di default). Una finestra di lettura e una di
  * scrittura per volume, di 2^n blocchi. Si parte da un blocco e si raddoppia: di ogni gradino si prende la mediana di

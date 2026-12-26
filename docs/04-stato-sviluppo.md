@@ -542,3 +542,8 @@ Le referenze a sequenze non vengono anticipate. `packed_locate` resta una scansi
 
 **Prossimo passo consigliato.** Ripetere la misura dopo la prova di 72 ore; poi ridurre il costo di ricerca nel B-tree e di
 `packed_locate`.
+
+## Limiti noti: funzioni mancanti
+
+ACL, export NFS, `fallocate`, `O_DIRECT`, ridimensionamento, reflink, scrittura parziale nei file PACKED, codec a moduli,
+nuovi predefiniti per il lock e verifica su 6.18: vedi [`17-limiti-risolti.md`](17-limiti-risolti.md).

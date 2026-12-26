@@ -310,7 +310,7 @@ std::vector<Reader::Xattr> Reader::xattrs(u64 ino) const {
 
 Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
     Bytes out(in.size, 0);
-    scan_range(ino, HFS_FILE_EXTENT_ITEM, 0, [&](const Key& k, std::span<const u8> d) {
+    auto item = [&](const Key& k, std::span<const u8> d) {
         if (d.empty()) throw Error("estensione vuota");
         hfs_file_extent fe{};
         if (d[0] == HFS_EXT_PACKED) fe.kind = HFS_EXT_PACKED;
@@ -344,6 +344,9 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                 if (pos >= in.size) break;
                 std::memcpy(out.data() + pos, blk.data(), std::min<u64>(HFS_BLOCK_SIZE, in.size - pos));
             }
+        } else if (fe.kind == HFS_EXT_PREALLOC) {
+            if (fe.phys_block + fe.nblocks > sb_.total_blocks || fe.nblocks * HFS_BLOCK_SIZE != fe.len)
+                throw Error("estensione PREALLOC incoerente");   // si legge come zeri
         } else if (fe.kind == HFS_EXT_PACKED) {
             hfs_packed_extent pe; std::memcpy(&pe, d.data(), sizeof pe);
             if (d.size() < sizeof pe || d.size() != sizeof pe + u64(pe.nrefs) * sizeof(hfs_packed_ref)) throw Error("estensione PACKED: lunghezza errata");
@@ -359,7 +362,7 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                     if (h.nrefs < (h.enc ? 1u : 2u) || sd->size() != sizeof h + u64(h.nrefs) * sizeof(hfs_packed_ref) || h.len != len) throw Error("sequenza " + std::to_string(r.id) + " incoerente");
                     u64 start = pos;
                     if (h.enc) {                        // contenuto decodificato dei figli, poi ricodifica
-                        if (h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(h.width, h.eol)) throw Error("sequenza " + std::to_string(r.id) + ": codec sconosciuto");
+                        if (h.enc == HFS_ENC_HEX ? !hfs_hex_valid(h.width, h.eol) : h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(h.width, h.eol)) throw Error("sequenza " + std::to_string(r.id) + ": codec sconosciuto");
                         Bytes dec;
                         for (u32 j = 0; j < h.nrefs; j++) {
                             hfs_packed_ref c; std::memcpy(&c, sd->data() + sizeof h + j * sizeof c, sizeof c);
@@ -367,8 +370,9 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                             if (raw.size() != c.len || dec.size() + raw.size() > HFS_ENC_MAX_DECODED) throw Error("sequenza " + std::to_string(r.id) + ": figlio errato");
                             dec.insert(dec.end(), raw.begin(), raw.end());
                         }
-                        if (hfs_b64_len(dec.size(), h.width, h.eol) != len) throw Error("sequenza " + std::to_string(r.id) + ": lunghezza codificata errata");
-                        hfs_b64_encode(dec.data(), dec.size(), h.width, h.eol, out.data() + pos);
+                        if ((h.enc == HFS_ENC_HEX ? hfs_hex_len(dec.size(), h.width, h.eol) : hfs_b64_len(dec.size(), h.width, h.eol)) != len) throw Error("sequenza " + std::to_string(r.id) + ": lunghezza codificata errata");
+                        if (h.enc == HFS_ENC_HEX) hfs_hex_encode(dec.data(), dec.size(), h.width, h.eol, out.data() + pos);
+                        else hfs_b64_encode(dec.data(), dec.size(), h.width, h.eol, out.data() + pos);
                         pos += len;
                         return;
                     }
@@ -390,7 +394,9 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
             }
         } else throw Error("tipo di estensione sconosciuto");
         return true;
-    });
+    };
+    if (in.flags & HFS_INO_OVERLAY) scan_range(ino, HFS_BASE_ITEM, 0, item);     // prima la base, poi le estensioni sopra
+    scan_range(ino, HFS_FILE_EXTENT_ITEM, 0, item);
     return out;
 }
 
@@ -490,6 +496,7 @@ void Builder::add_dirent(u64 dir, std::string_view name, u64 ino, u8 ftype) {
 
 void Builder::add_xattr(u64 ino, std::string_view name, std::string_view value) {
     if (name.empty() || name.size() > 255) throw Error("nome xattr non valido");
+    if (!name.rfind("system.posix_acl_", 0)) has_acl_ = true;
     hfs_xattr_entry e{}; e.name_len = u32(name.size()); e.value_len = u32(value.size());
     Bytes d(sizeof e + name.size() + value.size());
     std::memcpy(d.data(), &e, sizeof e);
@@ -642,6 +649,7 @@ void Builder::finish() {
     sb.magic = HFS_SB_MAGIC; sb.version = HFS_FORMAT_VERSION; sb.block_size = HFS_BLOCK_SIZE;
     sb.total_blocks = total; sb.used_blocks = next_block_ + mirrors_; sb.gen = gen;
     if (opt_.dup_meta) sb.feat_incompat |= HFS_INCOMPAT_DUPMETA;
+    if (has_acl_) sb.feat_incompat |= HFS_INCOMPAT_ACL;
     sb.root_blocknr = level[0].blocknr; sb.root_gen = gen; sb.next_ino = next_ino_; sb.ctime_ns = now_ns();
     sb.profile = img_.device_profile();
     if (opt_.io_min) sb.profile.min_io_size = u32(opt_.io_min);

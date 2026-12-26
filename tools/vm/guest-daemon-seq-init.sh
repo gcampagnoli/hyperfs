@@ -77,6 +77,8 @@ N=$N2
 echo "PASSO 3: una scrittura ripristina solo quel file; le sequenze restano per gli altri"
 printf 'ZZ' | dd of=/mnt/d/c2 bs=1 seek=100000 conv=notrunc 2>/dev/null
 [ "$(leaf /mnt/d/c2)" = 0 ] || fail "c2 doveva tornare PLAIN"
+# e' PLAIN con la base: finche' non si ripristina tiene i riferimenti alle sequenze
+/hyperfs-ctl /mnt unpack /mnt/d/c2 >/dev/null || fail "ripristino di c2"
 [ "$(seqs)" = "$N" ] || fail "le sequenze servono ancora a c1 e c3 ($N -> $(seqs))"
 cmp /mnt/d/c1 /tmp/ref/c1 || fail "c1 cambiato"
 echo "PASSO 4: rimontaggio e ripasso del demone: niente piu' da fare"

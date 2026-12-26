@@ -81,7 +81,10 @@ echo "CONTENUTO_IDENTICO B3 ripristinato (era fatto di sequenze)"
 echo "PASSO 7: scrittura in un file fattorizzato (ripristino implicito), poi eliminazione dell'ultimo"
 cp /mnt/B4 /tmp/B4.copy
 echo "coda" >> /mnt/B4; sync
-[ "$(seqs)" = 0 ] || fail "scrivere in B4 doveva liberare tutte le sequenze (ancora $(seqs), riferimenti $(seqrefs))"
+# la scrittura non ripristina il file: i chunk restano la base e le sequenze servono ancora
+cmp -n $(stat -c %s /tmp/B4.copy) /mnt/B4 /tmp/B4.copy || fail "B4 diverso dopo la scrittura parziale"
+$C /mnt unpack /mnt/B4 >/dev/null || fail "ripristino di B4"; sync
+[ "$(seqs)" = 0 ] || fail "ripristinare B4 doveva liberare tutte le sequenze (ancora $(seqs), riferimenti $(seqrefs))"
 cmp -n $(stat -c %s /tmp/B4.copy) /mnt/B4 /tmp/B4.copy || fail "B4 diverso dopo la scrittura"
 echo "CONTENUTO_IDENTICO B4 dopo la scrittura (e nessuna sequenza rimasta)"
 echo "PASSO 8: B5 con due livelli, rimontaggio, lettura"

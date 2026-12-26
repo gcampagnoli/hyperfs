@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * HyperFS: foglia PACKED.
  *
@@ -713,6 +713,12 @@ static inline bool ref_seq(const struct hfs_packed_ref *r) { return le32_to_cpu(
 static inline u32 ref_len(const struct hfs_packed_ref *r) { return le32_to_cpu(r->len) & ~HFS_SEQ_FLAG; }
 static inline struct hfs_packed_ref *seq_refs(u8 *buf) { return (struct hfs_packed_ref *)(buf + sizeof(struct hfs_seq_item)); }
 
+/* Il codec gia' preso dal volume (al montaggio o dalla prima archiviazione): qui non si carica nulla. */
+static inline const struct hfs_codec_ops *hfs_codec_use_loaded(struct super_block *sb, u32 id)
+{
+	return id && id < HFS_ENC_SLOTS ? READ_ONCE(HFS_SB(sb)->codecs[id]) : NULL;
+}
+
 /* Legge e valida una sequenza (buf: SEQ_BUF byte). *n = numero di riferimenti. */
 static int seq_get(struct super_block *sb, u64 id, u8 *buf, u32 *n)
 {
@@ -738,10 +744,11 @@ static int seq_get(struct super_block *sb, u64 id, u8 *buf, u32 *n)
 		sum += ref_len(&r[i]);
 	}
 	if (h->enc) {		/* len e' la lunghezza codificata del contenuto dei figli */
-		if (h->enc != HFS_ENC_BASE64 || h->depth != 1 || sum > HFS_ENC_MAX_DECODED ||
-		    !hfs_b64_valid(le16_to_cpu(h->width), h->eol))
+		const struct hfs_codec_ops *co = hfs_codec_use_loaded(sb, h->enc);
+
+		if (!co || h->depth != 1 || sum > HFS_ENC_MAX_DECODED || !co->valid(le16_to_cpu(h->width), h->eol))
 			return -EUCLEAN;
-		sum = hfs_b64_len(sum, le16_to_cpu(h->width), h->eol);
+		sum = co->len(sum, le16_to_cpu(h->width), h->eol);
 		if (sum > HFS_ENC_MAX)
 			return -EUCLEAN;
 	}
@@ -1083,8 +1090,14 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 	int ret;
 
 	*had = false;
-	if (!first_is_packed(sb, ino))
-		return 0;
+	if (!first_is_packed(sb, ino)) {		/* la base di un file scritto in parte: le estensioni restano al chiamante */
+		ret = pfile_collect(sb, ino, HFS_BASE_ITEM, &f);
+		if (ret)
+			return ret == -ENOENT ? 0 : ret;
+		ret = drop_items(sb, ino, HFS_BASE_ITEM, &f);
+		pfile_free(&f);
+		return ret;
+	}
 	ret = pfile_collect(sb, ino, HFS_FILE_EXTENT_ITEM, &f);
 	if (ret == -ENOENT)
 		return 0;
@@ -1095,6 +1108,101 @@ int hfs_packed_drop(struct super_block *sb, u64 ino, bool *had)
 	if (!ret && sbi->st_packed_files)
 		sbi->st_packed_files--;
 	pfile_free(&f);
+	return ret;
+}
+
+/* Aggiunge un riferimento a un chunk o a una sequenza (i figli di una sequenza restano contati una volta sola). */
+static int ref_acquire(struct super_block *sb, const struct hfs_packed_ref *r)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u64 id = le64_to_cpu(r->id);
+	int ret;
+
+	if (!ref_seq(r)) {
+		struct hfs_chunk_item ci;
+
+		ret = chunk_get(sb, id, &ci);
+		if (ret)
+			return ret == -ENOENT ? -EUCLEAN : ret;
+		le32_add_cpu(&ci.refs, 1);
+		ret = chunk_put(sb, id, &ci);
+		if (!ret)
+			sbi->st_chunk_refs++;
+	} else {
+		struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, id);
+		u8 *buf = kmalloc(SEQ_BUF, GFP_NOFS);
+		u32 n;
+
+		if (!buf)
+			return -ENOMEM;
+		ret = seq_get(sb, id, buf, &n);
+		if (!ret) {
+			le32_add_cpu(&((struct hfs_seq_item *)buf)->refs, 1);
+			ret = hfs_item_replace(sb, &k, buf, sizeof(struct hfs_seq_item) + n * sizeof(struct hfs_packed_ref));
+		}
+		if (!ret)
+			sbi->st_seq_refs++;
+		kfree(buf);
+	}
+	return ret;
+}
+
+/*
+ * Reflink di un file PACKED intero in un file vuoto: gli stessi elementi, con un riferimento in piu' a ogni chunk o
+ * sequenza. I due inode si bloccano nel chiamante (inode_lock e invalidate_lock). Una sola transazione.
+ */
+int hfs_packed_clone(struct inode *src, struct inode *dst)
+{
+	struct super_block *sb = src->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_inode_info *si = HFS_I(src);
+	struct pfile f = {};
+	u8 *item;
+	u32 i, j, r = 0;
+	int ret;
+
+	item = kmalloc(sizeof(struct hfs_packed_extent) + HFS_PACKED_MAX_REFS * sizeof(struct hfs_packed_ref), GFP_NOFS);
+	if (!item)
+		return -ENOMEM;
+	mutex_lock(&si->pack_lock);
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	ret = pfile_collect(sb, src->i_ino, HFS_FILE_EXTENT_ITEM, &f);
+	if (!ret && f.total != i_size_read(src))
+		ret = -EUCLEAN;
+	if (!ret)
+		ret = hfs_make_room(sb, (3 * (u64)READ_ONCE(sbi->tree_height) + 3) * min_t(u64, f.nr + f.ni, 256) + 32);
+	if (ret)
+		goto out_end;
+	for (i = 0; i < f.ni && !ret; i++) {
+		struct hfs_key ks = hfs_mkkey(src->i_ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
+		struct hfs_key kd = hfs_mkkey(dst->i_ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
+		u32 len;
+
+		ret = hfs_item_get(sb, &ks, item, sizeof(struct hfs_packed_extent) +
+				   HFS_PACKED_MAX_REFS * sizeof(struct hfs_packed_ref), &len);
+		if (!ret)
+			ret = hfs_item_insert(sb, &kd, item, len);
+		for (j = 0; j < f.nrefs[i] && !ret; j++)
+			ret = ref_acquire(sb, &f.refs[r + j]);
+		r += f.nrefs[i];
+	}
+	if (!ret) {
+		HFS_I(dst)->leaf_type = HFS_LEAF_PACKED;
+		dst->i_blocks = src->i_blocks;
+		i_size_write(dst, i_size_read(src));
+		sbi->st_packed_files++;
+		ret = hfs_update_inode(dst);
+	}
+	if (ret)
+		hfs_abort(sb, "clonazione PACKED", ret);
+out_end:
+	hfs_end(sb);
+out:
+	mutex_unlock(&si->pack_lock);
+	pfile_free(&f);
+	kfree(item);
 	return ret;
 }
 
@@ -1407,17 +1515,17 @@ static int node_decode(struct super_block *sb, u64 id, u32 len, struct pcache *p
 		}
 		off += l;
 	}
-	if (!ret && hfs_b64_encode(pc->dec, off, le16_to_cpu(h->width), h->eol, pc->raw) != len)
+	if (!ret && sbi->codecs[h->enc]->encode(pc->dec, off, le16_to_cpu(h->width), h->eol, pc->raw) != len)
 		ret = -EUCLEAN;
 	kfree(buf);
 	return ret;
 }
 
 /* Trova il chunk che contiene pos. tree_lock in lettura. */
-static int packed_locate(struct super_block *sb, u64 ino, u64 pos, u64 *id, u64 *cstart, u32 *clen, bool *node)
+static int packed_locate(struct super_block *sb, u64 ino, u8 ktype, u64 pos, u64 *id, u64 *cstart, u32 *clen, bool *node)
 {
 	struct hfs_cursor c;
-	struct hfs_key key, want = hfs_mkkey(ino, HFS_FILE_EXTENT_ITEM, pos);
+	struct hfs_key key, want = hfs_mkkey(ino, ktype, pos);
 	const struct hfs_packed_extent *pe;
 	struct hfs_packed_ref cur;
 	const void *data;
@@ -1431,7 +1539,7 @@ static int packed_locate(struct super_block *sb, u64 ino, u64 pos, u64 *id, u64 
 		ret = hfs_cursor_item(&c, &key, &data, &len);
 	if (ret)
 		goto out;
-	if (le64_to_cpu(key.objectid) != ino || key.type != HFS_FILE_EXTENT_ITEM) {
+	if (le64_to_cpu(key.objectid) != ino || key.type != ktype) {
 		ret = -ENOENT;
 		goto out;
 	}
@@ -1518,16 +1626,24 @@ static int pcache_load(struct inode *inode, struct pcache *pc, u64 pos)
 	u64 id, cstart;
 	u32 clen;
 	bool node = false;
+	u8 ktype = HFS_FILE_EXTENT_ITEM;
 	int ret;
 
 	if (pc->valid && pos >= pc->start && pos < pc->start + pc->len)
 		return 0;
 	down_read(&sbi->tree_lock);
-	if (HFS_I(inode)->leaf_type != HFS_LEAF_PACKED) {	/* ripristinato dopo il controllo di chi legge */
-		up_read(&sbi->tree_lock);
-		return -EAGAIN;
+	if (HFS_I(inode)->leaf_type != HFS_LEAF_PACKED) {
+		if (!(HFS_I(inode)->hflags & HFS_INO_OVERLAY)) {	/* ripristinato dopo il controllo di chi legge */
+			up_read(&sbi->tree_lock);
+			return -EAGAIN;
+		}
+		ktype = HFS_BASE_ITEM;
 	}
-	ret = packed_locate(sb, inode->i_ino, pos, &id, &cstart, &clen, &node);
+	ret = packed_locate(sb, inode->i_ino, ktype, pos, &id, &cstart, &clen, &node);
+	if (ret == -ENOENT && ktype == HFS_BASE_ITEM) {		/* oltre la fine della base: chi chiama mette zeri */
+		up_read(&sbi->tree_lock);
+		return -ENOENT;
+	}
 	if (!ret && node) {
 		ret = node_decode(sb, id, clen, pc);
 		goto loaded;
@@ -1564,6 +1680,10 @@ static int packed_fill(struct inode *inode, struct pcache *pc, struct folio *fol
 		u32 n;
 
 		ret = pcache_load(inode, pc, cur);
+		if (ret == -ENOENT && (READ_ONCE(HFS_I(inode)->hflags) & HFS_INO_OVERLAY)) {
+			folio_zero_segment(folio, cur - pos, HFS_BLOCK_SIZE);	/* oltre la base */
+			break;
+		}
 		if (ret)
 			return ret;
 		n = min_t(u64, end - cur, pc->start + pc->len - cur);
@@ -1817,6 +1937,69 @@ static int unpack_emit(void *ctx, const u8 *p, u32 len)
 	return ret;
 }
 
+/*
+ * Prima scrittura in un file PACKED: invece di ripristinarlo tutto, i suoi elementi diventano la base (HFS_BASE_ITEM) di un
+ * file PLAIN senza estensioni; i blocchi scritti la coprono uno a uno, gli altri si leggono ancora dai chunk. Costa quanto
+ * gli elementi dell'indice, non quanto il file. Il chiamante tiene inode_lock o invalidate_lock.
+ */
+int hfs_packed_to_overlay(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_inode_info *hi = HFS_I(inode);
+	size_t max = sizeof(struct hfs_packed_extent) + HFS_PACKED_MAX_REFS * sizeof(struct hfs_packed_ref);
+	struct pfile f = {};
+	u8 *item = NULL;
+	u32 i, len;
+	int ret = 0;
+
+	mutex_lock(&hi->pack_lock);
+	if (hi->leaf_type != HFS_LEAF_PACKED)
+		goto out;
+	item = kmalloc(max, GFP_NOFS);
+	if (!item) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	ret = pfile_collect(sb, inode->i_ino, HFS_FILE_EXTENT_ITEM, &f);
+	if (!ret && f.total != i_size_read(inode))
+		ret = -EUCLEAN;
+	if (!ret)
+		ret = hfs_make_room(sb, (2 * (u64)READ_ONCE(sbi->tree_height) + 4) * min_t(u64, f.ni, 256) + 32);
+	if (ret)
+		goto out_end;
+	for (i = 0; i < f.ni && !ret; i++) {
+		struct hfs_key ko = hfs_mkkey(inode->i_ino, HFS_FILE_EXTENT_ITEM, f.offs[i]);
+		struct hfs_key kn = hfs_mkkey(inode->i_ino, HFS_BASE_ITEM, f.offs[i]);
+
+		ret = hfs_item_get(sb, &ko, item, max, &len);
+		if (!ret)
+			ret = hfs_item_delete(sb, &ko);
+		if (!ret)
+			ret = hfs_item_insert(sb, &kn, item, len);
+	}
+	if (!ret) {
+		sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_OVERLAY);
+		hi->hflags |= HFS_INO_OVERLAY;
+		hi->leaf_type = HFS_LEAF_PLAIN;
+		if (sbi->st_packed_files)
+			sbi->st_packed_files--;
+		ret = hfs_update_inode(inode);
+	}
+	if (ret)
+		hfs_abort(sb, "scrittura in un file PACKED", ret);
+out_end:
+	hfs_end(sb);
+out:
+	mutex_unlock(&hi->pack_lock);
+	pfile_free(&f);
+	kfree(item);
+	return ret;
+}
+
 int hfs_unpack_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
@@ -1828,11 +2011,13 @@ int hfs_unpack_inode(struct inode *inode)
 	struct page *pg = NULL;
 	u64 *phys = NULL, nblk, size, i;
 	u32 *crcs = NULL, nb = 0;
-	bool began = false;
+	bool began = false, over;
+	u8 ktype;
 	int ret = 0;
 
 	mutex_lock(&hi->pack_lock);
-	if (hi->leaf_type != HFS_LEAF_PACKED)
+	over = hi->hflags & HFS_INO_OVERLAY;
+	if (hi->leaf_type != HFS_LEAF_PACKED && !over)
 		goto out_unlock;
 	if (sb_rdonly(sb) || sbi->aborted) {
 		ret = -EROFS;
@@ -1864,11 +2049,16 @@ int hfs_unpack_inode(struct inode *inode)
 	if (ret)
 		goto out_unlock;
 	began = true;
-	ret = pfile_collect(sb, inode->i_ino, HFS_FILE_EXTENT_ITEM, &f);
+	ktype = over ? HFS_BASE_ITEM : HFS_FILE_EXTENT_ITEM;
+	ret = pfile_collect(sb, inode->i_ino, ktype, &f);
 	if (ret) {
 		if (ret == -ENOENT)
 			ret = -EUCLEAN;
 		goto out_end;
+	}
+	if (over && f.total <= size) {		/* la base puo' essere piu' corta del file */
+		size = f.total;
+		nblk = DIV_ROUND_UP(size, HFS_BLOCK_SIZE);
 	}
 	if (f.total != size) {
 		ret = -EUCLEAN;
@@ -1895,14 +2085,30 @@ int hfs_unpack_inode(struct inode *inode)
 	}
 	/* fase 2: una sola transazione sull'albero */
 	{
-		bool had;
+		bool had, mapped = false;
+		u64 end = DIV_ROUND_UP_ULL(i_size_read(inode), HFS_BLOCK_SIZE), n = 0, total = 0;
 
 		ret = hfs_packed_drop(sb, inode->i_ino, &had);
 		if (!ret) {
 			hi->leaf_type = HFS_LEAF_PLAIN;
+			hi->hflags &= ~HFS_INO_OVERLAY;
 			inode->i_blocks = 0;
-			for (i = 0; i < nb && !ret; i++)
-				ret = hfs_map_block(sb, inode, i, phys[i], crcs[i]);
+			for (i = 0; i < nb && !ret; i++) {
+				if (over)	/* i blocchi gia' scritti valgono piu' della base */
+					ret = hfs_extent_span(sb, inode->i_ino, i, i + 1, &mapped, &n);
+				if (!ret && mapped)
+					hfs_free_block(sb, phys[i]);
+				else if (!ret)
+					ret = hfs_map_block(sb, inode, i, phys[i], crcs[i]);
+			}
+		}
+		if (!ret && over) {
+			for (i = 0; i < end && !ret; i += n) {
+				ret = hfs_extent_span(sb, inode->i_ino, i, end, &mapped, &n);
+				if (!ret && mapped)
+					total += n;
+			}
+			inode->i_blocks = total * (HFS_BLOCK_SIZE >> 9);
 		}
 		if (!ret)
 			ret = hfs_update_inode(inode);
@@ -2076,6 +2282,11 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	ret = -EBUSY;
 	if (atomic_read(&HFS_I(inode)->opens))
 		goto out;
+	if (HFS_I(inode)->hflags & HFS_INO_OVERLAY) {	/* dopo i controlli: il ripristino aggiorna la generazione */
+		ret = hfs_unpack_inode(inode);
+		if (ret)
+			goto out;
+	}
 
 	ret = -ENOMEM;
 	s.pc = kvmalloc_array(p.nchunks, sizeof(*s.pc), GFP_KERNEL);
@@ -2111,7 +2322,13 @@ static int do_pack(struct super_block *sb, void __user *arg)
 		if (!c->enc) {
 			sum_raw += c->raw_len;
 		} else {
-			if (c->enc != HFS_ENC_BASE64 || !hfs_b64_valid(c->enc_width, c->enc_eol) || c->enc_first > 1)
+			const struct hfs_codec_ops *co = hfs_codec_use(sb, c->enc);
+
+			if (!co) {
+				ret = -ENOPKG;
+				goto out;
+			}
+			if (!co->valid(c->enc_width, c->enc_eol) || c->enc_first > 1)
 				goto out;
 			if (c->enc_first) {
 				gpos = gn = 0;
@@ -2123,7 +2340,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			if (++gn > HFS_SEQ_MAX_REFS || gpos > HFS_ENC_MAX_DECODED)
 				goto out;
 			if (group_last(s.pc, i, p.nchunks)) {
-				u32 elen = hfs_b64_len(gpos, c->enc_width, c->enc_eol);
+				u32 elen = co->len(gpos, c->enc_width, c->enc_eol);
 
 				if (elen > HFS_ENC_MAX)
 					goto out;
@@ -2273,7 +2490,7 @@ checked:
 		}
 		gpos += c->raw_len;
 		if (group_last(s.pc, i, p.nchunks)) {	/* il tratto ricodificato deve essere quello del file */
-			u32 elen = hfs_b64_encode(gbuf, gpos, c->enc_width, c->enc_eol, ebuf);
+			u32 elen = sbi->codecs[c->enc]->encode(gbuf, gpos, c->enc_width, c->enc_eol, ebuf);
 
 			if (memcmp(ebuf, s.fbuf + foff + pos, elen)) {
 				ret = -EILSEQ;
@@ -2389,7 +2606,7 @@ checked:
 				if (group_last(s.pc, i, p.nchunks)) {	/* nodo con codec, poi il riferimento al nodo */
 					struct hfs_seq_item *h = (void *)node;
 					struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, sid);
-					u32 elen = hfs_b64_len(gpos, c->enc_width, c->enc_eol);
+					u32 elen = sbi->codecs[c->enc]->len(gpos, c->enc_width, c->enc_eol);
 
 					memset(h, 0, sizeof(*h));
 					h->refs = cpu_to_le32(1);
@@ -2406,6 +2623,10 @@ checked:
 					sbi->st_seqs++;
 					sbi->st_seq_refs++;
 					sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_SEQ | HFS_INCOMPAT_CODEC);
+					if (c->enc != HFS_ENC_BASE64) {
+						sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_CODEC_EXT);
+						sbi->disk.codecs |= cpu_to_le32(1u << c->enc);
+					}
 					iref[nin].id = cpu_to_le64(sid++);
 					iref[nin].len = cpu_to_le32(elen | HFS_SEQ_FLAG);
 					nin++;
@@ -2530,7 +2751,7 @@ static int do_unpack(struct super_block *sb, void __user *arg)
 		return PTR_ERR(inode);
 	inode_lock(inode);
 	ret = -EINVAL;
-	if (!S_ISREG(inode->i_mode) || HFS_I(inode)->leaf_type != HFS_LEAF_PACKED)
+	if (!S_ISREG(inode->i_mode) || (HFS_I(inode)->leaf_type != HFS_LEAF_PACKED && !(HFS_I(inode)->hflags & HFS_INO_OVERLAY)))
 		goto out;
 	ret = -ESTALE;
 	if (HFS_I(inode)->gen != u.expect_gen)

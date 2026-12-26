@@ -1,7 +1,8 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: operazioni sui nomi (lookup, readdir, create, mkdir, unlink, rename, ...). */
-#include <linux/slab.h>
 #include "hyperfs.h"
+#include <linux/posix_acl.h>
+#include <linux/slab.h>
 
 u64 hfs_name_hash(const char *name, unsigned int len)
 {
@@ -273,6 +274,7 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 {
 	struct super_block *sb = dir->i_sb;
 	struct inode *inode;
+	struct posix_acl *def_acl, *acl;
 	size_t slen = symname ? strlen(symname) : 0;
 	int ret;
 
@@ -280,13 +282,18 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 		return -ENAMETOOLONG;
 	if (symname && slen >= HFS_MAX_SYMLINK + 1)
 		return -ENAMETOOLONG;
-	ret = hfs_begin(sb);
+	/* fuori dalla transazione (legge l'ACL della cartella); applica anche la umask */
+	ret = posix_acl_create(dir, &mode, &def_acl, &acl);
 	if (ret)
 		return ret;
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out_acl;
 	inode = hfs_new_inode(dir, mode, rdev);
 	if (IS_ERR(inode)) {
 		hfs_end(sb);
-		return PTR_ERR(inode);
+		ret = PTR_ERR(inode);
+		goto out_acl;
 	}
 	if (symname) {
 		struct hfs_file_extent *fe;
@@ -336,23 +343,43 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	}
 	if (ret)
 		goto fail_abort;
-	if (S_ISDIR(mode))
+	if (S_ISDIR(mode)) {
 		inc_nlink(dir);
+		hfs_note_parent(sb, inode->i_ino, dir->i_ino);
+	}
 	touch_dir(dir);
 	ret = hfs_update_inode(dir);
 	if (ret)
 		goto fail_abort;
+	if (def_acl) {
+		ret = hfs_acl_write_locked(inode, def_acl, ACL_TYPE_DEFAULT);
+		if (ret)
+			goto fail_abort;
+	}
+	if (acl) {
+		ret = hfs_acl_write_locked(inode, acl, ACL_TYPE_ACCESS);
+		if (ret)
+			goto fail_abort;
+	}
+	if (!S_ISLNK(mode)) {
+		set_cached_acl(inode, ACL_TYPE_DEFAULT, def_acl);
+		set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
+	}
 	insert_inode_hash(inode);
 	hfs_end(sb);
 	d_instantiate(dentry, inode);
 	*out = inode;
-	return 0;
+	ret = 0;
+	goto out_acl;
 fail_abort:
 	hfs_abort(sb, "creazione", ret);
 fail_inode:
 	clear_nlink(inode);
 	hfs_end(sb);
 	iput(inode);
+out_acl:
+	posix_acl_release(def_acl);
+	posix_acl_release(acl);
 	return ret;
 }
 
@@ -486,6 +513,7 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 		inode_set_ctime_current(inode);
 		drop_nlink(dir);
 		touch_dir(dir);
+		hfs_note_parent(sb, inode->i_ino, 0);
 		ret = hfs_update_inode(inode);
 		if (!ret)
 			ret = hfs_update_inode(dir);
@@ -531,6 +559,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 		if (S_ISDIR(target->i_mode)) {
 			clear_nlink(target);
 			drop_nlink(new_dir);
+			hfs_note_parent(sb, target->i_ino, 0);
 		} else {
 			drop_nlink(target);
 		}
@@ -549,6 +578,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 	if (dir_move && old_dir != new_dir) {
 		drop_nlink(old_dir);
 		inc_nlink(new_dir);
+		hfs_note_parent(sb, inode->i_ino, new_dir->i_ino);
 	}
 	inode_set_ctime_current(inode);
 	touch_dir(old_dir);
@@ -582,6 +612,8 @@ const struct inode_operations hfs_dir_iops = {
 	.rename		= hfs_rename,
 	.setattr	= hfs_setattr,
 	.listxattr	= hfs_listxattr,
+	.get_inode_acl	= hfs_get_inode_acl,
+	.set_acl	= hfs_set_acl,
 };
 
 const struct file_operations hfs_dir_fops = {
@@ -602,4 +634,6 @@ const struct inode_operations hfs_symlink_iops = {
 const struct inode_operations hfs_special_iops = {
 	.setattr	= hfs_setattr,
 	.listxattr	= hfs_listxattr,
+	.get_inode_acl	= hfs_get_inode_acl,
+	.set_acl	= hfs_set_acl,
 };
