@@ -573,5 +573,5 @@ troncate). In nessun archivio un file non gestito viene perso: resta intero.
 
 La divisione sviluppo/verifica e le misure a dizionario congelato sono state rifatte dopo due
 correzioni: le foto finivano tutte in un solo gruppo, e il dizionario congelato contava le copie
-identiche come riuso. Base: commit `7c70036` più le modifiche poi registrate in `0c42d34`; R e R8 su `0c42d34` più modifiche
+identiche come riuso. Base: commit `df43b83` più le modifiche poi registrate in `bee3659`; R e R8 su `bee3659` più modifiche
 non ancora registrate.
