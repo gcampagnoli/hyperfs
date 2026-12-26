@@ -1,4 +1,6 @@
 #include "hyperfs.hpp"
+#include <memory>
+#include "hfs_mp3.h"
 #include <cstdio>
 #include <sys/sysmacros.h>
 #include <zstd.h>
@@ -362,13 +364,22 @@ Bytes Reader::read_file(u64 ino, const hfs_inode_item& in, bool verify) const {
                     if (h.nrefs < (h.enc ? 1u : 2u) || sd->size() != sizeof h + u64(h.nrefs) * sizeof(hfs_packed_ref) || h.len != len) throw Error("sequenza " + std::to_string(r.id) + " incoerente");
                     u64 start = pos;
                     if (h.enc) {                        // contenuto decodificato dei figli, poi ricodifica
-                        if (h.enc == HFS_ENC_HEX ? !hfs_hex_valid(h.width, h.eol) : h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(h.width, h.eol)) throw Error("sequenza " + std::to_string(r.id) + ": codec sconosciuto");
+                        if (h.enc != HFS_ENC_MP3 && (h.enc == HFS_ENC_HEX ? !hfs_hex_valid(h.width, h.eol) : h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(h.width, h.eol))) throw Error("sequenza " + std::to_string(r.id) + ": codec sconosciuto");
                         Bytes dec;
                         for (u32 j = 0; j < h.nrefs; j++) {
                             hfs_packed_ref c; std::memcpy(&c, sd->data() + sizeof h + j * sizeof c, sizeof c);
                             Bytes raw = read_chunk(c.id);
                             if (raw.size() != c.len || dec.size() + raw.size() > HFS_ENC_MAX_DECODED) throw Error("sequenza " + std::to_string(r.id) + ": figlio errato");
                             dec.insert(dec.end(), raw.begin(), raw.end());
+                        }
+                        if (h.enc == HFS_ENC_MP3) {
+                            const Bytes* model = h.width ? &read_dict(h.width) : nullptr;
+                            if (h.eol || (model && model->size() != HM3_MODEL_SIZE)) throw Error("sequenza " + std::to_string(r.id) + ": modello errato");
+                            auto ws = std::make_unique<hm3_ws>();
+                            if (hm3_decode(ws.get(), model ? model->data() : nullptr, dec.data(), (u32)dec.size(), out.data() + pos, len))
+                                throw Error("sequenza " + std::to_string(r.id) + ": blocco MP3 non ricostruibile");
+                            pos += len;
+                            return;
                         }
                         if ((h.enc == HFS_ENC_HEX ? hfs_hex_len(dec.size(), h.width, h.eol) : hfs_b64_len(dec.size(), h.width, h.eol)) != len) throw Error("sequenza " + std::to_string(r.id) + ": lunghezza codificata errata");
                         if (h.enc == HFS_ENC_HEX) hfs_hex_encode(dec.data(), dec.size(), h.width, h.eol, out.data() + pos);
@@ -424,14 +435,14 @@ const Bytes& Reader::read_dict(u32 id, hfs_dict_item* out) const {
     if (out) *out = di;
     auto c = dicts_.find(id);
     if (c != dicts_.end()) return c->second;
-    if (!di.size || di.size > HFS_MAX_DICT || di.nblocks != (di.size + HFS_BLOCK_SIZE - 1) / HFS_BLOCK_SIZE ||
+    if (!di.size || (di.size > HFS_MAX_DICT && di.size != HFS_MODEL_SIZE) || di.nblocks != (di.size + HFS_BLOCK_SIZE - 1) / HFS_BLOCK_SIZE ||
         di.start < HFS_FIRST_DATA_BLOCK || di.start + di.nblocks > sb_.total_blocks)
         throw Error("dizionario " + std::to_string(id) + ": posizione non valida");
     Bytes b(di.size);
     img_.read_bytes(di.start * HFS_BLOCK_SIZE, b.data(), b.size());
     if (crc32c(~0u, b) != di.crc) throw Error("dizionario " + std::to_string(id) + ": crc32c errato");
     uint32_t magic; std::memcpy(&magic, b.data(), 4);
-    if (magic != HFS_DICT_MAGIC) throw Error("dizionario " + std::to_string(id) + ": magic errato");
+    if (magic != (di.size == HFS_MODEL_SIZE ? HFS_MODEL_MAGIC : HFS_DICT_MAGIC)) throw Error("dizionario " + std::to_string(id) + ": magic errato");
     return dicts_.emplace(id, std::move(b)).first->second;
 }
 

@@ -282,6 +282,14 @@ struct hfs_packed_ref {
 #define HFS_ENC_NONE		0u
 #define HFS_ENC_BASE64		1u
 #define HFS_ENC_HEX		2u	/* codec in un modulo a parte (hyperfs-codec-2) */
+#define HFS_ENC_MP3		3u	/* MP3 ricompressi (modulo hyperfs-codec-3, include/hfs_mp3.h) */
+/*
+ * Codec 3: il contenuto decodificato del nodo e' un blocco compresso (lunghezza originale + flusso aritmetico); `width`
+ * e' l'id del modello usato (0 = nessuno), eol = 0 e `len` e' la lunghezza del blocco originale. Il modello e' un
+ * elemento DICT (stesso spazio di id, stessi riferimenti) la cui sigla non e' quella di zstd: `zdict_id` = HFS_MODEL_MAGIC.
+ */
+#define HFS_MODEL_MAGIC		0x4D334D48u	/* = HM3_MODEL_MAGIC */
+#define HFS_MODEL_SIZE		(512u + (8u << 19))	/* = HM3_MODEL_SIZE */
 #define HFS_ENC_SLOTS		32u	/* id dei codec: 1..31 (bit di hfs_super_block.codecs) */
 #define HFS_ENC_MAX_DECODED	(88u * 1024)	/* per nodo: con chunk di almeno 1 KiB i figli stanno in HFS_SEQ_MAX_REFS */
 #define HFS_ENC_MAX		(128u * 1024)	/* lunghezza codificata massima di un nodo */

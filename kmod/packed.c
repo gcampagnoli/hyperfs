@@ -121,7 +121,7 @@ static int dict_read_bytes(struct super_block *sb, const struct hfs_dict_item *d
 	u32 size = le32_to_cpu(di->size), nb = le32_to_cpu(di->nblocks), b, done = 0;
 	u64 start = le64_to_cpu(di->start);
 
-	if (!size || size > HFS_MAX_DICT || nb != DIV_ROUND_UP(size, HFS_BLOCK_SIZE) || start < HFS_FIRST_DATA_BLOCK ||
+	if (!size || (size > HFS_MAX_DICT && size != HFS_MODEL_SIZE) || nb != DIV_ROUND_UP(size, HFS_BLOCK_SIZE) || start < HFS_FIRST_DATA_BLOCK ||
 	    start + nb > HFS_SB(sb)->total_blocks)
 		return -EUCLEAN;
 	hfs_breadahead_range(sb, start, nb);
@@ -232,6 +232,10 @@ static struct hfs_ddict *ddict_get(struct super_block *sb, u32 id)
 		d = ERR_PTR(ret);
 		goto out;
 	}
+	if (le32_to_cpu(di.zdict_id) == HFS_MODEL_MAGIC) {	/* un modello non e' un dizionario zstd */
+		d = ERR_PTR(-EUCLEAN);
+		goto out;
+	}
 	size = le32_to_cpu(di.size);
 	if (!size || size > HFS_MAX_DICT) {
 		d = ERR_PTR(-EUCLEAN);
@@ -332,6 +336,176 @@ static int dict_adjust(struct super_block *sb, u32 id, int delta)
 		return -EUCLEAN;
 	di.refs = cpu_to_le32(refs + delta);
 	return dict_put(sb, id, &di);
+}
+
+/* ------------------------------------------------------------------ modelli dei codec con join, e nodi gia' ricostruiti */
+struct hfs_model {
+	u32 id, users;
+	u64 stamp;
+	u8 *data;			/* HFS_MODEL_SIZE byte */
+};
+struct hfs_ncache {
+	u64 id, stamp;
+	u32 len;
+	u8 data[];
+};
+
+/* Modello in memoria con un uso preso (model_put). tree_lock preso: il contenuto di un DICT non cambia mai. */
+static struct hfs_model *model_get(struct super_block *sb, u32 id)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_dict_item di;
+	struct hfs_model *m;
+	int i, victim = -1, ret;
+
+	mutex_lock(&sbi->mlock);
+	for (i = 0; i < ARRAY_SIZE(sbi->models); i++) {
+		m = sbi->models[i];
+		if (m && m->id == id)
+			goto found;
+		if (!m)
+			victim = i;
+		else if (!m->users && (victim < 0 || (sbi->models[victim] && m->stamp < sbi->models[victim]->stamp)))
+			victim = i;
+	}
+	ret = dict_get(sb, id, &di);
+	if (!ret && (le32_to_cpu(di.zdict_id) != HFS_MODEL_MAGIC || le32_to_cpu(di.size) != HFS_MODEL_SIZE))
+		ret = -EUCLEAN;
+	if (ret)
+		goto fail;
+	ret = -ENOMEM;
+	m = kzalloc(sizeof(*m), GFP_NOFS);
+	if (!m)
+		goto fail;
+	m->id = id;
+	m->data = kvmalloc(HFS_MODEL_SIZE, GFP_NOFS);
+	if (m->data)
+		ret = dict_read_bytes(sb, &di, m->data);
+	if (ret) {
+		kvfree(m->data);
+		kfree(m);
+		goto fail;
+	}
+	if (victim < 0) {		/* tutti in uso: il modello vive solo per questo uso */
+		m->users = 1;
+		m->stamp = U64_MAX;
+		mutex_unlock(&sbi->mlock);
+		return m;
+	}
+	if (sbi->models[victim]) {
+		kvfree(sbi->models[victim]->data);
+		kfree(sbi->models[victim]);
+	}
+	sbi->models[victim] = m;
+found:
+	m->users++;
+	m->stamp = ++sbi->mstamp;
+	mutex_unlock(&sbi->mlock);
+	return m;
+fail:
+	mutex_unlock(&sbi->mlock);
+	return ERR_PTR(ret == -ENOENT ? -EUCLEAN : ret);
+}
+
+static void model_put(struct hfs_sb_info *sbi, struct hfs_model *m)
+{
+	if (!m)
+		return;
+	mutex_lock(&sbi->mlock);
+	m->users--;
+	if (m->stamp == U64_MAX && !m->users) {
+		kvfree(m->data);
+		kfree(m);
+	}
+	mutex_unlock(&sbi->mlock);
+}
+
+/* Il dizionario 'id' si cancella (refs == 0, tree_lock in scrittura): l'id potra' essere riusato. */
+static void model_drop(struct hfs_sb_info *sbi, u32 id)
+{
+	int i;
+
+	mutex_lock(&sbi->mlock);
+	for (i = 0; i < ARRAY_SIZE(sbi->models); i++)
+		if (sbi->models[i] && sbi->models[i]->id == id && !sbi->models[i]->users) {
+			kvfree(sbi->models[i]->data);
+			kfree(sbi->models[i]);
+			sbi->models[i] = NULL;
+		}
+	mutex_unlock(&sbi->mlock);
+}
+
+static bool ncache_lookup(struct hfs_sb_info *sbi, u64 id, u32 len, u8 *dst)
+{
+	bool hit = false;
+	int i;
+
+	mutex_lock(&sbi->mlock);
+	for (i = 0; i < ARRAY_SIZE(sbi->ncache) && !hit; i++) {
+		struct hfs_ncache *c = sbi->ncache[i];
+
+		if (c && c->id == id && c->len == len) {
+			memcpy(dst, c->data, len);
+			c->stamp = ++sbi->mstamp;
+			hit = true;
+		}
+	}
+	mutex_unlock(&sbi->mlock);
+	return hit;
+}
+
+static void ncache_insert(struct hfs_sb_info *sbi, u64 id, const u8 *data, u32 len)
+{
+	struct hfs_ncache *c = kvmalloc(struct_size(c, data, len), GFP_NOFS);
+	int i, victim = 0;
+
+	if (!c)
+		return;
+	c->id = id;
+	c->len = len;
+	memcpy(c->data, data, len);
+	mutex_lock(&sbi->mlock);
+	for (i = 0; i < ARRAY_SIZE(sbi->ncache); i++) {
+		if (!sbi->ncache[i] || sbi->ncache[i]->id == id) {
+			victim = i;
+			break;
+		}
+		if (sbi->ncache[i]->stamp < sbi->ncache[victim]->stamp)
+			victim = i;
+	}
+	c->stamp = ++sbi->mstamp;
+	kvfree(sbi->ncache[victim]);
+	sbi->ncache[victim] = c;
+	mutex_unlock(&sbi->mlock);
+}
+
+static void ncache_drop(struct hfs_sb_info *sbi, u64 id)
+{
+	int i;
+
+	mutex_lock(&sbi->mlock);
+	for (i = 0; i < ARRAY_SIZE(sbi->ncache); i++)
+		if (sbi->ncache[i] && sbi->ncache[i]->id == id) {
+			kvfree(sbi->ncache[i]);
+			sbi->ncache[i] = NULL;
+		}
+	mutex_unlock(&sbi->mlock);
+}
+
+static void model_free_all(struct hfs_sb_info *sbi)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sbi->models); i++)
+		if (sbi->models[i]) {
+			kvfree(sbi->models[i]->data);
+			kfree(sbi->models[i]);
+			sbi->models[i] = NULL;
+		}
+	for (i = 0; i < ARRAY_SIZE(sbi->ncache); i++) {
+		kvfree(sbi->ncache[i]);
+		sbi->ncache[i] = NULL;
+	}
 }
 
 /* ------------------------------------------------------------------ decodifica */
@@ -557,6 +731,7 @@ void hfs_packed_free(struct hfs_sb_info *sbi)
 	zws_free_all(sbi);
 	cc_free_all(sbi);
 	ddict_drop_all(sbi);
+	model_free_all(sbi);
 }
 
 /* Chiude il segmento aperto: restituisce i blocchi in coda mai usati (o tutto il segmento se non ha chunk vivi). */
@@ -748,7 +923,10 @@ static int seq_get(struct super_block *sb, u64 id, u8 *buf, u32 *n)
 
 		if (!co || h->depth != 1 || sum > HFS_ENC_MAX_DECODED || !co->valid(le16_to_cpu(h->width), h->eol))
 			return -EUCLEAN;
-		sum = co->len(sum, le16_to_cpu(h->width), h->eol);
+		if (co->join)		/* la lunghezza la controlla join */
+			sum = le64_to_cpu(h->len);
+		else
+			sum = co->len(sum, le16_to_cpu(h->width), h->eol);
 		if (sum > HFS_ENC_MAX)
 			return -EUCLEAN;
 	}
@@ -793,6 +971,9 @@ static int seq_deref(struct super_block *sb, u64 id, u32 maxdepth)
 
 		ret = hfs_item_delete(sb, &k);
 		sbi->st_seqs--;
+		ncache_drop(sbi, id);
+		if (!ret && h->enc == HFS_ENC_MP3)
+			ret = dict_adjust(sb, le16_to_cpu(h->width), -1);
 		for (i = 0; i < n && !ret; i++)
 			ret = ref_release(sb, &seq_refs(buf)[i], h->depth - 1);
 	}
@@ -1455,6 +1636,9 @@ struct pcache {
 	u64 id, start;
 	u32 len;
 	bool valid;
+	u32 join_enc, join_n, join_len;		/* node_join da fare */
+	u64 join_id;
+	struct hfs_model *model;
 };
 
 static int pcache_init(struct pcache *pc)
@@ -1477,7 +1661,25 @@ static void pcache_free(struct pcache *pc)
 	kvfree(pc->dec);
 }
 
-/* Ricostruisce in pc->raw i byte del nodo con codec 'id' (len = lunghezza attesa). tree_lock tenuto. */
+/* Secondo tempo dei codec con join: nessun accesso all'albero, si chiama anche senza tree_lock. */
+static int node_join(struct super_block *sb, struct pcache *pc)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	const struct hfs_codec_ops *co = sbi->codecs[pc->join_enc];
+	int ret = co->join(pc->model ? pc->model->data : NULL, pc->dec, pc->join_n, pc->raw, pc->join_len);
+
+	model_put(sbi, pc->model);
+	pc->model = NULL;
+	if (!ret)
+		ncache_insert(sbi, pc->join_id, pc->raw, pc->join_len);
+	pc->join_enc = 0;
+	return ret == -ENOMEM ? ret : ret ? -EIO : 0;
+}
+
+/*
+ * Ricostruisce in pc->raw i byte del nodo con codec 'id' (len = lunghezza attesa). tree_lock tenuto. Per un codec con
+ * join raccoglie soltanto contenuto e modello: se pc->join_enc resta non nullo si deve chiamare node_join.
+ */
 static int node_decode(struct super_block *sb, u64 id, u32 len, struct pcache *pc)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
@@ -1487,6 +1689,9 @@ static int node_decode(struct super_block *sb, u64 id, u32 len, struct pcache *p
 	u8 *buf;
 	int ret;
 
+	pc->join_enc = 0;
+	if (ncache_lookup(sbi, id, len, pc->raw))
+		return 0;
 	if (!pc->dec) {
 		pc->dec = kvmalloc(HFS_ENC_MAX_DECODED, GFP_NOFS);
 		if (!pc->dec)
@@ -1515,8 +1720,23 @@ static int node_decode(struct super_block *sb, u64 id, u32 len, struct pcache *p
 		}
 		off += l;
 	}
-	if (!ret && sbi->codecs[h->enc]->encode(pc->dec, off, le16_to_cpu(h->width), h->eol, pc->raw) != len)
+	if (!ret && sbi->codecs[h->enc]->join) {
+		if (le16_to_cpu(h->width)) {
+			pc->model = model_get(sb, le16_to_cpu(h->width));
+			if (IS_ERR(pc->model)) {
+				ret = PTR_ERR(pc->model);
+				pc->model = NULL;
+			}
+		}
+		if (!ret) {
+			pc->join_enc = h->enc;
+			pc->join_n = off;
+			pc->join_len = len;
+			pc->join_id = id;
+		}
+	} else if (!ret && sbi->codecs[h->enc]->encode(pc->dec, off, le16_to_cpu(h->width), h->eol, pc->raw) != len) {
 		ret = -EUCLEAN;
+	}
 	kfree(buf);
 	return ret;
 }
@@ -1662,6 +1882,10 @@ static int pcache_load(struct inode *inode, struct pcache *pc, u64 pos)
 		cc_insert(sbi, id, pc->raw, clen);
 loaded:
 	up_read(&sbi->tree_lock);
+	if (!ret && node && pc->join_enc) {
+		pc->valid = false;
+		ret = node_join(sb, pc);
+	}
 	if (ret)
 		return ret;
 	pc->valid = true;
@@ -1886,6 +2110,8 @@ static int ref_bytes(struct super_block *sb, const struct hfs_packed_ref *r, u32
 		ret = -EUCLEAN;
 	if (!ret && h->enc) {
 		ret = node_decode(sb, id, l, pc);
+		if (!ret && pc->join_enc)
+			ret = node_join(sb, pc);
 		if (!ret)
 			ret = emit(ctx, pc->raw, l);
 	} else {
@@ -2243,6 +2469,9 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	u8 *raw = NULL, *tmp = NULL, *gbuf = NULL, *ebuf = NULL, *node = NULL;
 	u32 gpos = 0, gn = 0, ngroups = 0;
 	u64 sid = 0;
+	u32 *glen = NULL;		/* lunghezza nel file del gruppo che finisce al chunk i */
+	struct hfs_model *model = NULL;
+	u32 elen_cur = 0;
 	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes = 0, base, foff, flen;
 	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est;
 	bool began = false, locked = false, ilocked = false, plocked = false, reply = false, part, direct;
@@ -2301,7 +2530,8 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	gbuf = kvmalloc(HFS_ENC_MAX_DECODED, GFP_KERNEL);
 	ebuf = kvmalloc(HFS_ENC_MAX, GFP_KERNEL);
 	node = kmalloc(SEQ_BUF, GFP_KERNEL);
-	if (!s.pc || !s.doff || !s.isnew || !s.dbuf || !raw || !tmp || !rl.r || !iref || !gref || !gbuf || !ebuf || !node)
+	glen = kvcalloc(p.nchunks, sizeof(*glen), GFP_KERNEL);
+	if (!glen || !s.pc || !s.doff || !s.isnew || !s.dbuf || !raw || !tmp || !rl.r || !iref || !gref || !gbuf || !ebuf || !node)
 		goto out;
 	ret = -EFAULT;
 	if (copy_from_user(s.pc, u64_to_user_ptr(p.chunks), p.nchunks * sizeof(*s.pc)) ||
@@ -2333,6 +2563,13 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			if (c->enc_first) {
 				gpos = gn = 0;
 				ngroups++;
+				if (co->join) {		/* la lunghezza nel file e' in testa al contenuto, dato grezzo nella richiesta */
+					if (c->codec != HFS_CODEC_RAW || c->comp_len < 4 || s.doff[i] + c->comp_len > p.data_len)
+						goto out;
+					elen_cur = get_unaligned_le32(s.dbuf + s.doff[i]);
+					if (!elen_cur || elen_cur > HFS_ENC_MAX)
+						goto out;
+				}
 			} else if (!i || c[-1].enc != c->enc || c[-1].enc_width != c->enc_width || c[-1].enc_eol != c->enc_eol) {
 				goto out;
 			}
@@ -2340,10 +2577,11 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			if (++gn > HFS_SEQ_MAX_REFS || gpos > HFS_ENC_MAX_DECODED)
 				goto out;
 			if (group_last(s.pc, i, p.nchunks)) {
-				u32 elen = co->len(gpos, c->enc_width, c->enc_eol);
+				u32 elen = co->join ? elen_cur : co->len(gpos, c->enc_width, c->enc_eol);
 
 				if (elen > HFS_ENC_MAX)
 					goto out;
+				glen[i] = elen;
 				sum_raw += elen;
 			}
 		}
@@ -2490,8 +2728,33 @@ checked:
 		}
 		gpos += c->raw_len;
 		if (group_last(s.pc, i, p.nchunks)) {	/* il tratto ricodificato deve essere quello del file */
-			u32 elen = sbi->codecs[c->enc]->encode(gbuf, gpos, c->enc_width, c->enc_eol, ebuf);
+			const struct hfs_codec_ops *co = sbi->codecs[c->enc];
+			u32 elen = glen[i];
 
+			if (pos + elen > sum_raw) {
+				ret = -EILSEQ;
+				goto out;
+			}
+			if (co->join) {
+				if (c->enc_width) {
+					model_put(sbi, model);
+					model = model_get(sb, c->enc_width);
+					if (IS_ERR(model)) {
+						ret = -ENOENT;
+						model = NULL;
+						goto out;
+					}
+				}
+				ret = co->join(c->enc_width ? model->data : NULL, gbuf, gpos, ebuf, elen);
+				if (ret) {
+					ret = ret == -ENOMEM ? ret : -EILSEQ;
+					goto out;
+				}
+				cond_resched();
+			} else if (co->encode(gbuf, gpos, c->enc_width, c->enc_eol, ebuf) != elen) {
+				ret = -EILSEQ;
+				goto out;
+			}
 			if (memcmp(ebuf, s.fbuf + foff + pos, elen)) {
 				ret = -EILSEQ;
 				goto out;
@@ -2500,6 +2763,10 @@ checked:
 		}
 	}
 	gn = 0;
+	if (pos != sum_raw) {
+		ret = -EILSEQ;
+		goto out;
+	}
 
 	/* piano di allocazione: tutte le run vengono prese ora, cosi' un fallimento non lascia nulla a meta' */
 	{
@@ -2606,7 +2873,7 @@ checked:
 				if (group_last(s.pc, i, p.nchunks)) {	/* nodo con codec, poi il riferimento al nodo */
 					struct hfs_seq_item *h = (void *)node;
 					struct hfs_key k = hfs_mkkey(HFS_CHUNK_OBJ, HFS_SEQ_ITEM, sid);
-					u32 elen = sbi->codecs[c->enc]->len(gpos, c->enc_width, c->enc_eol);
+					u32 elen = glen[i];
 
 					memset(h, 0, sizeof(*h));
 					h->refs = cpu_to_le32(1);
@@ -2620,6 +2887,11 @@ checked:
 					ret = hfs_item_insert(sb, &k, node, sizeof(*h) + gn * sizeof(*gref));
 					if (ret)
 						goto fail;
+					if (c->enc == HFS_ENC_MP3) {
+						ret = dict_adjust(sb, c->enc_width, +1);
+						if (ret)
+							goto fail;
+					}
 					sbi->st_seqs++;
 					sbi->st_seq_refs++;
 					sbi->disk.feat_incompat |= cpu_to_le32(HFS_INCOMPAT_SEQ | HFS_INCOMPAT_CODEC);
@@ -2729,6 +3001,8 @@ out:
 	kfree(iref);
 	kfree(gref);
 	kvfree(gbuf);
+	kvfree(glen);
+	model_put(sbi, model);
 	kvfree(ebuf);
 	kfree(node);
 	return ret;
@@ -2782,14 +3056,15 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 
 	if (copy_from_user(&a, arg, sizeof(a)))
 		return -EFAULT;
-	if ((a.flags & ~(HFS_DICT_F_NODE | 0xffff00u)) || (!(a.flags & HFS_DICT_F_NODE) && a.flags) || a.size < 16 || a.size > HFS_MAX_DICT)
+	if ((a.flags & ~(HFS_DICT_F_NODE | 0xffff00u)) || (!(a.flags & HFS_DICT_F_NODE) && a.flags) || a.size < 16 ||
+	    (a.size > HFS_MAX_DICT && a.size != HFS_MODEL_SIZE))
 		return -EINVAL;
-	if (a.size > READ_ONCE(max_dict_bytes))
+	if (a.size != HFS_MODEL_SIZE && a.size > READ_ONCE(max_dict_bytes))
 		return -EFBIG;
 	if (sb_rdonly(sb))
 		return -EROFS;
 	buf = kvmalloc(a.size, GFP_KERNEL);
-	cmp = kvmalloc(HFS_MAX_DICT, GFP_KERNEL);
+	cmp = kvmalloc(a.size, GFP_KERNEL);
 	if (!buf || !cmp) {
 		ret = -ENOMEM;
 		goto out;
@@ -2798,7 +3073,8 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 		ret = -EFAULT;
 		goto out;
 	}
-	if (get_unaligned_le32(buf) != HFS_DICT_MAGIC) {	/* solo dizionari formattati (ZDICT) */
+	/* dizionari formattati (ZDICT) oppure modelli dei codec */
+	if (a.size == HFS_MODEL_SIZE ? get_unaligned_le32(buf) != HFS_MODEL_MAGIC : get_unaligned_le32(buf) != HFS_DICT_MAGIC) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -2874,7 +3150,7 @@ static int do_dict_add(struct super_block *sb, void __user *arg)
 	}
 	di.size = cpu_to_le32(a.size);
 	di.crc = cpu_to_le32(crc);
-	di.zdict_id = cpu_to_le32(get_unaligned_le32(buf + 4));
+	di.zdict_id = cpu_to_le32(a.size == HFS_MODEL_SIZE ? HFS_MODEL_MAGIC : get_unaligned_le32(buf + 4));
 	di.created_ns = cpu_to_le64(ktime_get_real_ns());
 	di.start = cpu_to_le64(start);
 	di.nblocks = cpu_to_le32(nb);
@@ -2977,7 +3253,7 @@ static int do_dict_read(struct super_block *sb, void __user *arg)
 
 	if (copy_from_user(&r, arg, sizeof(r)))
 		return -EFAULT;
-	buf = kvmalloc(HFS_MAX_DICT, GFP_KERNEL);
+	buf = kvmalloc(max_t(u32, HFS_MAX_DICT, HFS_MODEL_SIZE), GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	down_read(&HFS_SB(sb)->tree_lock);
@@ -3029,6 +3305,7 @@ static int do_dict_del(struct super_block *sb, void __user *arg)
 	sbi->st_dicts--;
 	sbi->st_dict_bytes -= le32_to_cpu(di.size);
 	ddict_drop(sbi, d.id);
+	model_drop(sbi, d.id);
 out:
 	hfs_end(sb);
 	return ret;

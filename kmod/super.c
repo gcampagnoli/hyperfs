@@ -192,6 +192,7 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	INIT_LIST_HEAD(&sbi->zp_free);
 	init_waitqueue_head(&sbi->zp_wq);
 	mutex_init(&sbi->dlock);
+	mutex_init(&sbi->mlock);
 	xa_init(&sbi->ddicts);
 	xa_init(&sbi->mirrors);
 	xa_init(&sbi->dup_new);

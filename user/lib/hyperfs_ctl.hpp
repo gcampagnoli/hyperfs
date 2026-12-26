@@ -10,6 +10,7 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#include "hyperfs_format.h"
 #include "hyperfs_ioctl.h"
 
 namespace hfs {
@@ -114,7 +115,7 @@ public:
         call(HYPERFS_IOC_DICT_LIST, l, "DICT_LIST"); v.resize(l.nret); return v;
     }
     std::vector<uint8_t> dict_read(uint32_t id) const {
-        std::vector<uint8_t> b(32768); hfs_ioc_dict_read r{}; r.id = id; r.buf = reinterpret_cast<uintptr_t>(b.data()); r.buflen = (uint32_t)b.size();
+        std::vector<uint8_t> b(HFS_MODEL_SIZE); hfs_ioc_dict_read r{}; r.id = id; r.buf = reinterpret_cast<uintptr_t>(b.data()); r.buflen = (uint32_t)b.size();
         call(HYPERFS_IOC_DICT_READ, r, "DICT_READ"); b.resize(r.size); return b;
     }
     void dict_del(uint32_t id) const { hfs_ioc_dict_del d{id, 0}; call(HYPERFS_IOC_DICT_DEL, d, "DICT_DEL"); }

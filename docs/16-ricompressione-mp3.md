@@ -106,3 +106,51 @@ e61c119.
 Nessun altro codice di packMP3 è stato copiato. Le tabelle sono quelle dello standard, ma i numeri
 sono arrivati da un file LGPL: se mp3bench venisse distribuito o integrato, va tenuta questa
 attribuzione rispettando la LGPL, oppure le tabelle vanno ritrascritte dallo standard.
+
+## Nel file system (26 dicembre 2026)
+
+Gli MP3 si archiviano nella foglia PACKED con il codec 3 e restano leggibili in modo trasparente.
+
+| Parte | Cosa fa |
+|---|---|
+| `include/hfs_mp3.h` | nucleo in C, senza allocazioni né virgola mobile, compilato uguale nel modulo e in spazio utente |
+| `kmod/hyperfs_codec_mp3.c` | modulo `hyperfs_codec_mp3.ko` (alias `hyperfs-codec-3`, caricato da sé) |
+| `kmod/packed.c` | codec con `join`, modelli in cache, ultimi nodi ricostruiti in cache, decodifica fuori dal lock dell'albero |
+| `user/daemon/mp3audio.hpp`, `mp3groups.hpp` | analisi, somiglianza sull'audio, modelli, divisione con Mt-KaHyPar |
+| `hyperfsd --mp3 off\|sim\|apply`, `--mp3-group-mb`, `hyperfs-mp3` | demone, e la stessa politica a richiesta |
+
+- **Formato:** blocchi da 88 KiB di file, ciascuno un nodo di sequenza con codec (`width` = id del modello, `len` =
+  lunghezza originale). Un modello è un elemento DICT di 4 194 816 byte, con la sigla `HM3M` e il conteggio dei
+  riferimenti dei dizionari. Il kernel ricostruisce e confronta ogni blocco prima di accettarlo.
+- **Modello ridotto a 4 MiB** (tabelle da 2^19 voci invece di 2^22): a blocchi di 128 KiB il risparmio passa da 11,62% a
+  11,41%. Il prototipo `mp3bench` resta con le tabelle grandi: i suoi archivi non sono quelli del file system.
+- **Somiglianza:** bande di energia, variazione nel tempo e ritmo, dallo spettro ricavato da coefficienti, fattori di
+  scala e guadagno. Ricodificati a 128 kbps 20 brani, l'originale a 320 è il primo vicino in 18 casi e fra i primi
+  cinque in 19 (su 100 originali).
+- **Scelta del modello:** si crea solo se il risparmio atteso, misurato su blocchi non usati per addestrare, supera i
+  suoi 4 MiB.
+
+Misure con i parametri definitivi (80 brani per addestrare, 20 per provare, 164,6 MB):
+
+| | Risparmio |
+|---|---|
+| senza modello | 10,10% |
+| un modello solo | 11,46% |
+| 2 modelli (gruppi di 43 e 37 brani) | 11,44% |
+| 4 modelli (gruppi di 23, 17, 23 e 17) | 11,42% |
+
+**I modelli per gruppo di somiglianza non aggiungono nulla** su questa raccolta, come già con il classificatore di prima;
+ognuno costa 4 MiB. La divisione c'è ed entra in gioco oltre `--mp3-group-mb` (predefinito 2048). Con un modello solo
+il punto di pareggio è intorno ai 310 MB di MP3.
+
+Limiti:
+
+- Lettura fredda circa 1,5 MB/s per thread (3 MB in 2,1 s in VM): basta per la riproduzione, una copia è lenta.
+- Il modello vuole 4 MiB contigui: su un volume frammentato la creazione può fallire (si archivia senza).
+- Solo MPEG-1 Layer III; il resto resta com'è.
+- Non provati: crash durante l'archiviazione, accessi concorrenti, `--mp3 sim`, volumi grandi.
+- Le tabelle di Huffman vengono da packMP3 (LGPL-3.0) e ora entrano in un modulo kernel dichiarato GPL: prima di
+  distribuirlo vanno sostituite con una trascrizione di licenza compatibile con la GPLv2.
+
+Prova: `tools/vm/run-vm-mp3-test.sh <lavoro> <cartella-mp3>` (kernel normale e con KASAN e lockdep, `fsck` e confronto
+byte per byte). Superate anche `codec`, `b64`, `dict`, `daemon-pack`, `daemon-train`, `compact`.

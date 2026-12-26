@@ -33,7 +33,7 @@ int hfs_codec_register(const struct hfs_codec_ops *ops)
 {
 	int ret = 0;
 
-	if (ops->id <= HFS_ENC_BASE64 || ops->id >= HFS_ENC_SLOTS || !ops->valid || !ops->len || !ops->encode)
+	if (ops->id <= HFS_ENC_BASE64 || ops->id >= HFS_ENC_SLOTS || !ops->valid || (!ops->join && (!ops->len || !ops->encode)))
 		return -EINVAL;
 	mutex_lock(&codec_lock);
 	if (codecs[ops->id])

@@ -679,7 +679,7 @@ struct Fsck {
                 for (u64 i = 0; i < di.nblocks; i++) claim(di.start + i, 4, w);
                 try {
                     const Bytes& b = r.read_dict(u32(id));
-                    uint32_t zid; std::memcpy(&zid, b.data() + 4, 4);
+                    uint32_t zid; std::memcpy(&zid, b.data() + (di.size == HFS_MODEL_SIZE ? 0 : 4), 4);     // modello: la sigla
                     if (zid != di.zdict_id) err(w + ": DictID diverso dall'intestazione zstd");
                 } catch (Error& e) { err(w + ": " + e.what()); }
             }
@@ -703,7 +703,16 @@ struct Fsck {
                         if (c->second.raw_len != r.len) err(w + ": lunghezza del figlio chunk " + std::to_string(r.id) + " diversa");
                     }
                 }
-                if (sq.h.enc) {
+                if (sq.h.enc == HFS_ENC_MP3) {
+                    if (!(sb.feat_incompat & HFS_INCOMPAT_CODEC) || !(sb.codecs & (1u << HFS_ENC_MP3))) err(w + ": codec non dichiarato nel superblocco");
+                    if (sq.h.eol || sum > HFS_ENC_MAX_DECODED || depth || !sq.h.len || sq.h.len > HFS_ENC_MAX) err(w + ": nodo MP3 non valido");
+                    if (sq.h.width) {
+                        auto m = dicts.find(sq.h.width);
+                        if (m == dicts.end() || m->second.size != HFS_MODEL_SIZE) err(w + ": modello " + std::to_string(sq.h.width) + " inesistente");
+                        dict_refs[sq.h.width]++;
+                    }
+                    sum = sq.h.len;          // lo verifica la ricostruzione del contenuto
+                } else if (sq.h.enc) {
                     if (!(sb.feat_incompat & HFS_INCOMPAT_CODEC)) err(w + ": nodo con codec ma il volume non dichiara la feature");
                     if (sq.h.enc == HFS_ENC_HEX && !(sb.codecs & (1u << HFS_ENC_HEX) && sb.feat_incompat & HFS_INCOMPAT_CODEC_EXT)) err(w + ": codec non dichiarato nel superblocco");
                     if ((sq.h.enc == HFS_ENC_HEX ? !hfs_hex_valid(sq.h.width, sq.h.eol) : sq.h.enc != HFS_ENC_BASE64 || !hfs_b64_valid(sq.h.width, sq.h.eol)) || sum > HFS_ENC_MAX_DECODED || depth) err(w + ": nodo con codec non valido");
@@ -717,7 +726,7 @@ struct Fsck {
                 u64 want = chunk_refs.count(id) ? chunk_refs[id] : 0;
                 if (ci.refs != want) err(w + ": refs " + std::to_string(ci.refs) + " invece di " + std::to_string(want));
                 if (!want) err(w + ": nessun riferimento (dovrebbe essere stato eliminato)");
-                if (ci.dict_id) { if (!dicts.count(ci.dict_id)) err(w + ": dizionario " + std::to_string(ci.dict_id) + " inesistente"); dict_refs[ci.dict_id]++; }
+                if (ci.dict_id) { if (!dicts.count(ci.dict_id) || dicts[ci.dict_id].size == HFS_MODEL_SIZE) err(w + ": dizionario " + std::to_string(ci.dict_id) + " inesistente"); dict_refs[ci.dict_id]++; }
                 auto sg = segs.find(ci.seg_start);
                 if (sg == segs.end()) { err(w + ": segmento " + std::to_string(ci.seg_start) + " inesistente"); continue; }
                 if (u64(ci.seg_off) + ci.comp_len > u64(sg->second.nblocks) * HFS_BLOCK_SIZE) err(w + ": esce dal segmento");

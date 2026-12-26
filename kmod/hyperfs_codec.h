@@ -18,6 +18,12 @@ struct hfs_codec_ops {
 	unsigned int (*len)(unsigned int n, unsigned int width, unsigned int eol);
 	/* scrive esattamente len(n, ...) byte e ritorna quanti ne ha scritti */
 	unsigned int (*encode)(const u8 *in, unsigned int n, unsigned int width, unsigned int eol, u8 *out);
+	/*
+	 * Codec con modello (len ed encode sono NULL): la lunghezza ricostruita non si ricava da quella del contenuto, la da'
+	 * il nodo. join ricostruisce esattamente out_len byte oppure ritorna un errore; model puo' essere NULL. Puo' dormire
+	 * e non ha lock del file system presi.
+	 */
+	int (*join)(const u8 *model, const u8 *in, unsigned int n, u8 *out, unsigned int out_len);
 };
 
 int hfs_codec_register(const struct hfs_codec_ops *ops);

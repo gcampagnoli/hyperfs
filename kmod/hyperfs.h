@@ -156,6 +156,10 @@ struct hfs_sb_info {
 	struct xarray parents;
 	bool parents_built;
 	const struct hfs_codec_ops *codecs[HFS_ENC_SLOTS];	/* codec in uso da questo volume */
+	struct mutex mlock;			/* modelli in memoria e nodi decodificati (codec con join) */
+	struct hfs_model *models[4];
+	struct hfs_ncache *ncache[16];
+	u64 mstamp;
 	struct xarray shared;		/* reflink: riferimenti in piu' dei blocchi condivisi */
 
 	/* telemetria: anello di eventi (allocato alla prima attivazione) */

@@ -29,6 +29,7 @@
 #include "cluster.hpp"
 #include "registry.hpp"
 #include "packer.hpp"
+#include "mp3groups.hpp"
 #include "resources.hpp"
 #include "membudget.hpp"
 #include "filetable.hpp"
@@ -81,6 +82,8 @@ struct Config {
     Mode dict_train = Mode::Sim;    // addestramento automatico dei dizionari (apply: li crea nel volume)
     bool base64 = false;            // archiviazione: i tratti base64 si memorizzano decodificati
     bool hex = false;               // come sopra per i tratti esadecimali (richiede il modulo hyperfs-codec-2)
+    Mode mp3 = Mode::Off;          // ricompressione degli MP3 per gruppi di somiglianza (modulo hyperfs-codec-3)
+    uint64_t mp3_group_bytes = 2048ull << 20;
     std::string identify;           // cartella dei plugin di formato: con un valore si classifica il contenuto dei file inattivi
     Mode dict_cluster = Mode::Off;  // dizionari da k-means + zstd iterativo (sim: solo confronto nel log; apply: li crea se conviene)
     unsigned dict_partitions = 4, dict_max = 16;
@@ -350,10 +353,13 @@ private:
         } catch (const std::exception&) {}
     }
 
+    std::unique_ptr<mp3::Groups> mp3_;
+    std::vector<std::string> mp3_pending_;
     // Dizionari persistiti nel volume (immutabili): si ricaricano se ne compare uno nuovo o ne sparisce uno.
     const DictSet* dicts() {
         try {
             auto info = ctl_.dict_list();
+            std::erase_if(info, [](const hfs_dict_info& d) { return d.zdict_id == HFS_MODEL_MAGIC; });
             size_t sig = info.size();
             for (auto& d : info) sig = sig * 1000003u + d.id * 31u + d.crc;
             if (!dicts_ || sig != dicts_sig_) {
@@ -605,6 +611,25 @@ private:
         }
     }
 
+    static bool is_mp3_name(const std::string& p) {
+        return p.size() > 4 && !strcasecmp(p.c_str() + p.size() - 4, ".mp3");
+    }
+    void mp3_phase() {
+        if (mp3_pending_.empty()) return;
+        std::vector<std::string> paths;
+        paths.swap(mp3_pending_);
+        try {
+            if (!mp3_) {
+                mp3::Options o;
+                o.apply = cfg_.mp3 == Mode::Apply;
+                o.group_bytes = cfg_.mp3_group_bytes;
+                if (!cfg_.state_dir.empty()) o.state = cfg_.state_dir + "/mp3.tsv";
+                mp3_ = std::make_unique<mp3::Groups>(ctl_, o, [this](const std::string& s) { log("%s", s.c_str()); });
+            }
+            mp3_->add(paths, [&] { th_.checkpoint(); });
+        } catch (const std::exception& e) { log("mp3: %s", e.what()); }
+    }
+
     void end_of_period() {
         period_no_++;
         prune();
@@ -624,6 +649,12 @@ private:
                 }
             }
             Decision d = end_period(t.st, cfg_.pol);
+            // gli MP3 inattivi vanno alla loro via (tutti insieme, dopo il giro); zstd non li ridurrebbe
+            if (cfg_.mp3 != Mode::Off && is_mp3_name(t.path) && (d == Decision::Archive || (!t.st.archived && t.st.idle >= cfg_.pol.idle_periods))) {
+                if (!t.no_pack) mp3_pending_.push_back(t.path);
+                if (d == Decision::Archive) t.st.archived = false;
+                return;
+            }
             if (d == Decision::Archive) {
                 if (cfg_.archive == Mode::Off) { t.st.archived = false; return; }
                 if (cfg_.archive == Mode::Apply) {
@@ -667,6 +698,7 @@ private:
         });
         files_.clear_pending();
         });
+        phase("mp3", [&] { mp3_phase(); });
         if (cfg_.groups != Mode::Off) phase("gruppi", [&] { groups_report(); });
         if (cfg_.compact != Mode::Off) phase("compattamento", [&] { maybe_compact(); });
         if (!cfg_.identify.empty()) phase("classificazione", [&] { maybe_identify(); });
@@ -1000,6 +1032,7 @@ static int usage() {
         "  --period SEC  --run-for SEC  --state FILE  --min-launches N\n"
         "  --hot-restores N (ripristini dopo i quali il file e' attivo, 2)\n"
         "  --idle-hours H (inattivita' in ore; sostituisce --idle-periods)  --max-mem MiB (tetto operativo, 512; 0 = nessuno)  --max-mem-file FILE (MiB riletti a ogni periodo)  --state-dir DIR (fette dello stato se non sta nel tetto, /var/tmp)  --numa off|auto|NODO  --numa-dicts on|off\n"
+        "  --mp3 off|sim|apply  --mp3-group-mb MB (ricompressione degli MP3 per somiglianza dell'audio)\n"
         "  --dict-train off|sim|apply  --dict-cluster off|sim|apply  --identify CARTELLA-PLUGIN  --base64 on|off  --hex on|off  --dict-partitions N  --dict-max N  --dict-min-kb KB  --dict-retrain-mb MB  --dict-min-gain %%\n"
         "  --pack-span-mb MB (campata di archiviazione, predefinito 16; i file grandi si archiviano a pezzi, senza limite di dimensione)\n"
         "  --idle-periods N  --restore-hits N  --window N  --min-size B  --throttle on|off (predefinito on)  -v\n");
@@ -1058,6 +1091,8 @@ int main(int argc, char** argv) try {
         else if (o == "--dict-train") c.dict_train = parse_mode(need());
         else if (o == "--dict-cluster") c.dict_cluster = parse_mode(need());
         else if (o == "--identify") c.identify = need();
+        else if (o == "--mp3") c.mp3 = parse_mode(need());
+        else if (o == "--mp3-group-mb") c.mp3_group_bytes = std::max(1ull, strtoull(need().c_str(), nullptr, 0)) << 20;
         else if (o == "--base64") c.base64 = std::string(need()) == "on";
             else if (o == "--hex") c.hex = std::string(need()) == "on";
         else if (o == "--dict-partitions") c.dict_partitions = (unsigned)std::max(1, atoi(need().c_str()));

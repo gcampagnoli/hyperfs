@@ -66,7 +66,7 @@ struct MountSource : Source {
     }
     std::vector<Di> dicts() override {
         std::vector<Di> v;
-        for (auto& d : c.dict_list()) v.push_back({d.id, d.size, d.refs, d.zdict_id, d.nblocks, d.created_ns / 1000000000, std::string((const char*)d.label, strnlen((const char*)d.label, 24))});
+        for (auto& d : c.dict_list()) if (d.zdict_id != HFS_MODEL_MAGIC) v.push_back({d.id, d.size, d.refs, d.zdict_id, d.nblocks, d.created_ns / 1000000000, std::string((const char*)d.label, strnlen((const char*)d.label, 24))});
         return v;
     }
     std::vector<uint8_t> dict_bytes(uint32_t id) override { return c.dict_read(id); }

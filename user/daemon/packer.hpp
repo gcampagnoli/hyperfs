@@ -44,7 +44,7 @@ struct DictSet {
     void add(uint16_t id, const std::vector<uint8_t>& bytes, int level = 3) { v.push_back({id, ZSTD_createCDict(bytes.data(), bytes.size(), level)}); }
     static std::unique_ptr<DictSet> load(const Control& c, int level = 3) {
         auto d = std::make_unique<DictSet>();
-        for (auto& i : c.dict_list()) d->add((uint16_t)i.id, c.dict_read(i.id), level);
+        for (auto& i : c.dict_list()) if (i.zdict_id != HFS_MODEL_MAGIC) d->add((uint16_t)i.id, c.dict_read(i.id), level);
         return d;
     }
 };

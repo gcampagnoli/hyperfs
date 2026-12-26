@@ -53,6 +53,8 @@ if(MtKaHyPar_FOUND OR EXISTS /usr/include/mtkahypar.h)
 else()
   message(WARNING "Mt-KaHyPar non trovato: si usa il partizionatore interno")
 endif()
+add_executable(hyperfs-mp3 tools/mp3.cpp)
+target_link_libraries(hyperfs-mp3 hyperfd)
 add_executable(hyperfsd daemon/hyperfsd.cpp)
 target_link_libraries(hyperfsd hyperfd)
 # ---- classificatore del contenuto: plugin di formato caricabili (user/formats) ----
