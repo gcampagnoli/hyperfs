@@ -427,9 +427,13 @@ static void model_drop(struct hfs_sb_info *sbi, u32 id)
 
 	mutex_lock(&sbi->mlock);
 	for (i = 0; i < ARRAY_SIZE(sbi->models); i++)
-		if (sbi->models[i] && sbi->models[i]->id == id && !sbi->models[i]->users) {
-			kvfree(sbi->models[i]->data);
-			kfree(sbi->models[i]);
+		if (sbi->models[i] && sbi->models[i]->id == id) {
+			if (sbi->models[i]->users) {	/* in uso da un join fuori da tree_lock: lo libera l'ultimo model_put */
+				sbi->models[i]->stamp = U64_MAX;
+			} else {
+				kvfree(sbi->models[i]->data);
+				kfree(sbi->models[i]);
+			}
 			sbi->models[i] = NULL;
 		}
 	mutex_unlock(&sbi->mlock);
@@ -2065,104 +2069,6 @@ void hfs_packed_readahead(struct inode *inode, struct readahead_control *rac)
 	pcache_free(&pc);
 }
 
-/* ------------------------------------------------------------------ ripristino PACKED -> PLAIN */
-static int write_block_sync(struct super_block *sb, struct page *pg, u64 blk)
-{
-	struct bio bio;
-	struct bio_vec bv;
-	int ret;
-
-	bio_init(&bio, sb->s_bdev, &bv, 1, REQ_OP_WRITE | REQ_SYNC);
-	bio.bi_iter.bi_sector = blk << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
-	__bio_add_page(&bio, pg, HFS_BLOCK_SIZE, 0);
-	ret = submit_bio_wait(&bio);
-	bio_uninit(&bio);
-	return ret;
-}
-
-/* Passa a emit, in ordine, i byte che il riferimento occupa nel file. */
-static int ref_bytes(struct super_block *sb, const struct hfs_packed_ref *r, u32 maxd, struct pcache *pc,
-		     int (*emit)(void *ctx, const u8 *p, u32 n), void *ctx)
-{
-	const struct hfs_seq_item *h;
-	struct hfs_chunk_item ci;
-	u32 n, i, l = ref_len(r);
-	u64 id = le64_to_cpu(r->id);
-	u8 *buf;
-	int ret;
-
-	if (!ref_seq(r)) {
-		ret = chunk_get(sb, id, &ci);
-		if (ret == -ENOENT || (!ret && le32_to_cpu(ci.raw_len) != l))
-			ret = -EUCLEAN;
-		if (!ret)
-			ret = chunk_decode(sb, &ci, pc->raw, pc->tmp);
-		return ret ? ret : emit(ctx, pc->raw, l);
-	}
-	if (!maxd)
-		return -EUCLEAN;
-	buf = kmalloc(SEQ_BUF, GFP_NOFS);
-	if (!buf)
-		return -ENOMEM;
-	h = (const void *)buf;
-	ret = seq_get(sb, id, buf, &n);
-	if (!ret && (h->depth > maxd || le64_to_cpu(h->len) != l))
-		ret = -EUCLEAN;
-	if (!ret && h->enc) {
-		ret = node_decode(sb, id, l, pc);
-		if (!ret && pc->join_enc)
-			ret = node_join(sb, pc);
-		if (!ret)
-			ret = emit(ctx, pc->raw, l);
-	} else {
-		for (i = 0; i < n && !ret; i++)
-			ret = ref_bytes(sb, &seq_refs(buf)[i], h->depth - 1, pc, emit, ctx);
-	}
-	kfree(buf);
-	return ret;
-}
-
-struct unpack_out {
-	struct super_block *sb;
-	struct page *pg;
-	u64 *phys, nblk, size, done;
-	u32 *crcs, nb, fill;
-};
-
-static int unpack_emit(void *ctx, const u8 *p, u32 len)
-{
-	struct unpack_out *o = ctx;
-	u8 *blk = page_address(o->pg);
-	u32 off = 0;
-	int ret = 0;
-
-	while (!ret && off < len) {
-		u32 n = min_t(u32, HFS_BLOCK_SIZE - o->fill, len - off);
-
-		memcpy(blk + o->fill, p + off, n);
-		o->fill += n;
-		off += n;
-		o->done += n;
-		if (o->done > o->size)
-			return -EUCLEAN;
-		if (o->fill == HFS_BLOCK_SIZE || o->done == o->size) {
-			u64 b;
-
-			if (o->fill < HFS_BLOCK_SIZE)
-				memset(blk + o->fill, 0, HFS_BLOCK_SIZE - o->fill);
-			b = hfs_alloc_block(o->sb);
-			if (!b)
-				return -ENOSPC;
-			o->phys[o->nb] = b;
-			o->crcs[o->nb] = crc32c(~0u, blk, HFS_BLOCK_SIZE);
-			o->nb++;
-			ret = write_block_sync(o->sb, o->pg, b);
-			o->fill = 0;
-		}
-	}
-	return ret;
-}
-
 /*
  * Prima scrittura in un file PACKED: invece di ripristinarlo tutto, i suoi elementi diventano la base (HFS_BASE_ITEM) di un
  * file PLAIN senza estensioni; i blocchi scritti la coprono uno a uno, gli altri si leggono ancora dai chunk. Costa quanto
@@ -2226,6 +2132,131 @@ out:
 	return ret;
 }
 
+/* ------------------------------------------------------------------ ripristino */
+#define HFS_UNPACK_STEP 64	/* blocchi per transazione: fra un passo e l'altro il volume e' libero */
+
+struct unpack_step {
+	struct page *pg[HFS_UNPACK_STEP];
+	u64 phys[HFS_UNPACK_STEP];	/* 0: nulla da scrivere */
+};
+
+static void unpack_step_free(struct unpack_step *st)
+{
+	u32 i;
+
+	if (!st)
+		return;
+	for (i = 0; i < HFS_UNPACK_STEP; i++)
+		if (st->pg[i])
+			__free_page(st->pg[i]);
+	kfree(st);
+}
+
+/* I byte della base per il blocco lblk. Nessun lock: pcache_load prende tree_lock solo per leggere e decodifica fuori. */
+static int unpack_fill(struct inode *inode, struct pcache *pc, u64 lblk, u64 size, struct page *pg)
+{
+	u8 *dst = page_address(pg);
+	u64 pos = lblk << HFS_BLOCK_SHIFT, end = min(pos + HFS_BLOCK_SIZE, size), cur = pos;
+	int ret;
+
+	while (cur < end) {
+		u32 n;
+
+		ret = pcache_load(inode, pc, cur);
+		if (ret == -ENOENT)
+			return -EUCLEAN;	/* la base finisce prima di quanto dichiarato */
+		if (ret)
+			return ret;
+		n = min_t(u64, end - cur, pc->start + pc->len - cur);
+		memcpy(dst + (cur - pos), pc->raw + (cur - pc->start), n);
+		cur += n;
+	}
+	memset(dst + (end - pos), 0, pos + HFS_BLOCK_SIZE - end);
+	return 0;
+}
+
+/* Scrive i blocchi del passo, riunendo quelli contigui in una richiesta. */
+static int unpack_write(struct super_block *sb, struct unpack_step *st, u32 n)
+{
+	u32 i = 0, k;
+	int ret = 0;
+
+	while (i < n && !ret) {
+		struct bio *bio;
+
+		if (!st->phys[i]) {
+			i++;
+			continue;
+		}
+		for (k = 1; i + k < n && st->phys[i + k] == st->phys[i] + k; k++)
+			;
+		bio = bio_alloc(sb->s_bdev, k, REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
+		bio->bi_iter.bi_sector = st->phys[i] << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+		while (k--)
+			__bio_add_page(bio, st->pg[i++], HFS_BLOCK_SIZE, 0);
+		ret = submit_bio_wait(bio);
+		bio_put(bio);
+	}
+	return ret;
+}
+
+/*
+ * Un passo, in una transazione: alloca, scrive e mappa i blocchi [lblk, lblk+n) non ancora mappati (quelli gia' scritti
+ * sopra la base valgono di piu'). Allocazione e mappatura stanno nella stessa transazione: un commit in mezzo lascerebbe
+ * blocchi occupati e non referenziati.
+ */
+static int unpack_commit_step(struct inode *inode, struct unpack_step *st, u64 lblk, u32 n)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	bool mapped;
+	u64 len;
+	u32 i;
+	int ret;
+
+	ret = hfs_begin(sb);
+	if (ret)
+		return ret;
+	ret = hfs_make_room(sb, n + (3 * (u64)READ_ONCE(sbi->tree_height) + 3) * 4 + 32);
+	if (ret)
+		goto out;
+	for (i = 0; i < n; i++) {
+		st->phys[i] = 0;
+		ret = hfs_extent_span(sb, inode->i_ino, lblk + i, lblk + i + 1, &mapped, &len);
+		if (ret)
+			goto undo;
+		if (mapped)
+			continue;
+		st->phys[i] = hfs_alloc_block(sb);
+		if (!st->phys[i]) {
+			ret = -ENOSPC;
+			goto undo;
+		}
+	}
+	ret = unpack_write(sb, st, n);
+	if (ret)
+		goto undo;
+	for (i = 0; i < n && !ret; i++)
+		if (st->phys[i])
+			ret = hfs_map_block(sb, inode, lblk + i, st->phys[i],
+					    crc32c(~0u, page_address(st->pg[i]), HFS_BLOCK_SIZE));
+	if (ret)
+		hfs_abort(sb, "ripristino PACKED", ret);
+out:
+	hfs_end(sb);
+	return ret;
+undo:
+	while (i--)
+		if (st->phys[i])
+			hfs_free_block(sb, st->phys[i]);
+	goto out;
+}
+
+/*
+ * PACKED -> PLAIN, a passi: prima il file diventa una base con sovrapposizione (come alla prima scrittura), poi i blocchi
+ * si riempiono decodificando senza tenere tree_lock, e alla fine la base si elimina. Ogni passo lascia il file coerente e
+ * leggibile: un'interruzione (errore, segnale, crash) lo lascia ripristinato in parte, con lo stesso contenuto.
+ */
 int hfs_unpack_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
@@ -2233,125 +2264,114 @@ int hfs_unpack_inode(struct inode *inode)
 	struct hfs_inode_info *hi = HFS_I(inode);
 	struct pfile f = {};
 	struct pcache pc = {};
-	struct unpack_out o = {};
-	struct page *pg = NULL;
-	u64 *phys = NULL, nblk, size, i;
-	u32 *crcs = NULL, nb = 0;
-	bool began = false, over;
-	u8 ktype;
+	struct unpack_step *st = NULL;
+	u64 nblk, size, total, lblk, i, n, items;
+	bool had, mapped;
+	u32 k, j;
 	int ret = 0;
 
-	mutex_lock(&hi->pack_lock);
-	over = hi->hflags & HFS_INO_OVERLAY;
-	if (hi->leaf_type != HFS_LEAF_PACKED && !over)
-		goto out_unlock;
-	if (sb_rdonly(sb) || sbi->aborted) {
-		ret = -EROFS;
-		goto out_unlock;
-	}
+	if (hi->leaf_type != HFS_LEAF_PACKED && !(hi->hflags & HFS_INO_OVERLAY))
+		return 0;
+	if (sb_rdonly(sb) || sbi->aborted)
+		return -EROFS;
 	size = i_size_read(inode);
 	nblk = DIV_ROUND_UP(size, HFS_BLOCK_SIZE);
 	/* i blocchi liberati di recente tornano usabili solo dopo un commit: prima di dire "pieno" lo si fa */
 	if (hfs_avail_blocks(sbi) < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32 && READ_ONCE(sbi->pending_count)) {
 		ret = hfs_commit(sb);
 		if (ret)
-			goto out_unlock;
+			return ret;
 	}
-	if (hfs_avail_blocks(sbi) < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32) {
-		ret = -ENOSPC;
+	/* si rifiuta prima di cominciare, non a meta' */
+	if (hfs_avail_blocks(sbi) < nblk + nblk / 16 + HFS_RESERVE_BLOCKS + 32)
+		return -ENOSPC;
+	ret = hfs_packed_to_overlay(inode);
+	if (ret)
+		return ret;
+
+	mutex_lock(&hi->pack_lock);
+	if (!(hi->hflags & HFS_INO_OVERLAY))	/* ripristinato da un altro mentre si aspettava */
 		goto out_unlock;
-	}
 	ret = pcache_init(&pc);
 	if (ret)
 		goto out_unlock;
-	phys = kvmalloc_array(max_t(u64, nblk, 1), sizeof(u64), GFP_NOFS);
-	crcs = kvmalloc_array(max_t(u64, nblk, 1), sizeof(u32), GFP_NOFS);
-	pg = alloc_page(GFP_NOFS);
-	if (!phys || !crcs || !pg) {
+	st = kzalloc(sizeof(*st), GFP_NOFS);
+	for (j = 0; st && j < HFS_UNPACK_STEP; j++) {
+		st->pg[j] = alloc_page(GFP_NOFS);
+		if (!st->pg[j])
+			break;
+	}
+	if (!st || j < HFS_UNPACK_STEP) {
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
-	ret = hfs_begin(sb);
-	if (ret)
-		goto out_unlock;
-	began = true;
-	ktype = over ? HFS_BASE_ITEM : HFS_FILE_EXTENT_ITEM;
-	ret = pfile_collect(sb, inode->i_ino, ktype, &f);
+
+	down_read(&sbi->tree_lock);
+	ret = pfile_collect(sb, inode->i_ino, HFS_BASE_ITEM, &f);
+	up_read(&sbi->tree_lock);
 	if (ret) {
 		if (ret == -ENOENT)
 			ret = -EUCLEAN;
-		goto out_end;
+		goto out_unlock;
 	}
-	if (over && f.total <= size) {		/* la base puo' essere piu' corta del file */
-		size = f.total;
-		nblk = DIV_ROUND_UP(size, HFS_BLOCK_SIZE);
-	}
-	if (f.total != size) {
-		ret = -EUCLEAN;
-		goto out_end;
-	}
-	/* lo spazio per la fase 2 (con uno snapshot eliminare i riferimenti non libera nulla): si verifica ora, prima di
-	 * allocare, cosi' un eventuale commit non lascia blocchi allocati e non referenziati */
-	ret = hfs_make_room(sb, nblk + (3 * (u64)READ_ONCE(sbi->tree_height) + 3) * min_t(u64, f.nr + f.ni, 256) + 32);
-	if (ret)
-		goto out_end;
-	/* fase 1: decomprime e scrive i blocchi nuovi (nessuna modifica all'albero) */
-	o = (struct unpack_out){ .sb = sb, .pg = pg, .phys = phys, .crcs = crcs, .nblk = nblk, .size = size };
-	for (i = 0; i < f.nr && !ret; i++)
-		ret = ref_bytes(sb, &f.refs[i], HFS_SEQ_MAX_DEPTH, &pc, unpack_emit, &o);
-	nb = o.nb;
-	if (!ret && (nb != nblk || o.done != size))
-		ret = -EUCLEAN;
-	if (ret) {
-		u32 j;
+	total = min(f.total, size);		/* la base puo' essere piu' corta del file: oltre restano buchi */
+	items = min_t(u64, f.nr + f.ni, 256);	/* per lo spazio dell'ultima transazione */
+	pfile_free(&f);
 
-		for (j = 0; j < nb; j++)
-			hfs_free_block(sb, phys[j]);
-		goto out_end;
+	for (lblk = 0; lblk < DIV_ROUND_UP(total, HFS_BLOCK_SIZE); lblk += k) {
+		bool need = false;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto out_unlock;
+		}
+		cond_resched();
+		k = min_t(u64, HFS_UNPACK_STEP, DIV_ROUND_UP(total, HFS_BLOCK_SIZE) - lblk);
+		for (j = 0; j < k; j++) {
+			down_read(&sbi->tree_lock);
+			ret = hfs_extent_span(sb, inode->i_ino, lblk + j, lblk + j + 1, &mapped, &n);
+			up_read(&sbi->tree_lock);
+			if (!ret && !mapped) {
+				need = true;
+				ret = unpack_fill(inode, &pc, lblk + j, total, st->pg[j]);
+			}
+			if (ret)
+				goto out_unlock;
+		}
+		if (need) {
+			ret = unpack_commit_step(inode, st, lblk, k);
+			if (ret)
+				goto out_unlock;
+		}
 	}
-	/* fase 2: una sola transazione sull'albero */
-	{
-		bool had, mapped = false;
-		u64 end = DIV_ROUND_UP_ULL(i_size_read(inode), HFS_BLOCK_SIZE), n = 0, total = 0;
+
+	/* ultima transazione: via la base */
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out_unlock;
+	ret = hfs_make_room(sb, (3 * (u64)READ_ONCE(sbi->tree_height) + 3) * items + 32);
+	if (!ret) {
+		u64 end = DIV_ROUND_UP_ULL(i_size_read(inode), HFS_BLOCK_SIZE);
 
 		ret = hfs_packed_drop(sb, inode->i_ino, &had);
+		for (i = 0, total = 0, n = 1; i < end && !ret; i += n) {
+			ret = hfs_extent_span(sb, inode->i_ino, i, end, &mapped, &n);
+			if (!ret && mapped)
+				total += n;
+		}
 		if (!ret) {
-			hi->leaf_type = HFS_LEAF_PLAIN;
 			hi->hflags &= ~HFS_INO_OVERLAY;
-			inode->i_blocks = 0;
-			for (i = 0; i < nb && !ret; i++) {
-				if (over)	/* i blocchi gia' scritti valgono piu' della base */
-					ret = hfs_extent_span(sb, inode->i_ino, i, i + 1, &mapped, &n);
-				if (!ret && mapped)
-					hfs_free_block(sb, phys[i]);
-				else if (!ret)
-					ret = hfs_map_block(sb, inode, i, phys[i], crcs[i]);
-			}
-		}
-		if (!ret && over) {
-			for (i = 0; i < end && !ret; i += n) {
-				ret = hfs_extent_span(sb, inode->i_ino, i, end, &mapped, &n);
-				if (!ret && mapped)
-					total += n;
-			}
 			inode->i_blocks = total * (HFS_BLOCK_SIZE >> 9);
-		}
-		if (!ret)
 			ret = hfs_update_inode(inode);
+		}
 		if (ret)
 			hfs_abort(sb, "ripristino PACKED", ret);
 	}
-out_end:
-	if (began)
-		hfs_end(sb);
+	hfs_end(sb);
 out_unlock:
 	mutex_unlock(&hi->pack_lock);
-	if (pg)
-		__free_page(pg);
-	pfile_free(&f);
+	unpack_step_free(st);
 	pcache_free(&pc);
-	kvfree(phys);
-	kvfree(crcs);
 	return ret;
 }
 
@@ -2439,12 +2459,94 @@ struct pack_state {
 	u8 *dbuf, *fbuf;
 	u64 *doff;			/* offset dei byte compressi di ogni chunk nel buffer dati */
 	u8 *isnew;			/* 1 se il chunk e' una prima occorrenza da creare */
+	struct pack_seen *seen;		/* quello su cui si e' basata la verifica di ogni chunk */
 };
 
 /* Il chunk i chiude un gruppo codificato? */
 static bool group_last(const struct hfs_pack_chunk *pc, u32 i, u32 n)
 {
 	return pc[i].enc && (i + 1 == n || !pc[i + 1].enc || pc[i + 1].enc_first);
+}
+
+/*
+ * La verifica si fa senza tree_lock in scrittura, per non fermare il volume: qui si annota cio' che si e' letto
+ * dall'albero, e prima di modificarlo si controlla che non sia cambiato.
+ */
+struct pack_dict_id {
+	u64 start, created;
+	u32 crc, size;
+};
+struct pack_seen {
+	struct hfs_chunk_item ci;	/* il chunk gia' presente (found) */
+	struct pack_dict_id dict;	/* dizionario di un chunk nuovo */
+	struct pack_dict_id model;	/* modello del nodo che finisce a questo chunk */
+	bool found;
+};
+
+/* Identita' del dizionario o modello 'id' (tree_lock preso). */
+static int dict_ident(struct super_block *sb, u32 id, struct pack_dict_id *o)
+{
+	struct hfs_dict_item di;
+	int ret = dict_get(sb, id, &di);
+
+	if (ret)
+		return ret;
+	o->start = le64_to_cpu(di.start);
+	o->created = le64_to_cpu(di.created_ns);
+	o->crc = le32_to_cpu(di.crc);
+	o->size = le32_to_cpu(di.size);
+	return 0;
+}
+
+static int dict_same(struct super_block *sb, u32 id, const struct pack_dict_id *was)
+{
+	struct pack_dict_id now;
+	int ret = dict_ident(sb, id, &now);
+
+	if (ret)
+		return ret == -ENOENT ? -EAGAIN : ret;
+	return now.start != was->start || now.created != was->created || now.crc != was->crc || now.size != was->size ?
+	       -EAGAIN : 0;
+}
+
+/*
+ * Con tree_lock in scrittura: cio' su cui si e' basata la verifica e' ancora li'? -EAGAIN se no. Di un chunk contano
+ * tutti i campi tranne i riferimenti: i byte di un segmento, una volta scritti, non cambiano.
+ */
+static int pack_still_valid(struct super_block *sb, const struct hfs_ioc_pack *p, const struct pack_state *s)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < p->nchunks; i++) {
+		const struct hfs_pack_chunk *c = &s->pc[i];
+		const struct pack_seen *v = &s->seen[i];
+		struct hfs_chunk_item ci;
+
+		ret = chunk_get(sb, hash_id(c->hash), &ci);
+		if (ret && ret != -ENOENT)
+			return ret;
+		if (v->found) {
+			if (ret)
+				return -EAGAIN;
+			ci.refs = v->ci.refs;
+			if (memcmp(&ci, &v->ci, sizeof(ci)))
+				return -EAGAIN;
+		} else if (!ret) {
+			return -EAGAIN;
+		}
+		if (s->isnew[i] && c->dict_id) {
+			ret = dict_same(sb, c->dict_id, &v->dict);
+			if (ret)
+				return ret;
+		}
+		if (c->enc == HFS_ENC_MP3 && c->enc_width && group_last(s->pc, i, p->nchunks)) {
+			ret = dict_same(sb, c->enc_width, &v->model);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
 }
 
 /* Fase A: un chunk di file si confronta subito; uno di un gruppo si accumula e si confronta ricodificato alla fine. */
@@ -2456,6 +2558,8 @@ static int pack_check(const struct hfs_pack_chunk *c, const u8 *raw, const u8 *f
 	}
 	return memcmp(raw, file, c->raw_len) ? -EILSEQ : 0;
 }
+
+#define HFS_PACK_VERIFY_TRIES 3
 
 static int do_pack(struct super_block *sb, void __user *arg)
 {
@@ -2473,7 +2577,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	struct hfs_model *model = NULL;
 	u32 elen_cur = 0;
 	u64 size, pos, total_comp = 0, sum_raw = 0, doff = 0, istart = 0, nbytes = 0, base, foff, flen;
-	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est;
+	u32 i, nnew = 0, ndup = 0, nin = 0, nitems_est, tries = 0;
 	bool began = false, locked = false, ilocked = false, plocked = false, reply = false, part, direct;
 	int ret;
 
@@ -2522,6 +2626,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	s.doff = kvmalloc_array(p.nchunks, sizeof(u64), GFP_KERNEL);
 	s.isnew = kvzalloc(p.nchunks, GFP_KERNEL);
 	s.dbuf = kvmalloc(max_t(u64, p.data_len, 1), GFP_KERNEL);
+	s.seen = kvcalloc(p.nchunks, sizeof(*s.seen), GFP_KERNEL);
 	raw = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
 	tmp = kvmalloc(HFS_MAX_CHUNK, GFP_KERNEL);
 	rl.r = kvcalloc(p.nchunks, sizeof(*rl.r), GFP_KERNEL);
@@ -2531,7 +2636,7 @@ static int do_pack(struct super_block *sb, void __user *arg)
 	ebuf = kvmalloc(HFS_ENC_MAX, GFP_KERNEL);
 	node = kmalloc(SEQ_BUF, GFP_KERNEL);
 	glen = kvcalloc(p.nchunks, sizeof(*glen), GFP_KERNEL);
-	if (!glen || !s.pc || !s.doff || !s.isnew || !s.dbuf || !raw || !tmp || !rl.r || !iref || !gref || !gbuf || !ebuf || !node)
+	if (!glen || !s.seen || !s.pc || !s.doff || !s.isnew || !s.dbuf || !raw || !tmp || !rl.r || !iref || !gref || !gbuf || !ebuf || !node)
 		goto out;
 	ret = -EFAULT;
 	if (copy_from_user(s.pc, u64_to_user_ptr(p.chunks), p.nchunks * sizeof(*s.pc)) ||
@@ -2662,66 +2767,81 @@ static int do_pack(struct super_block *sb, void __user *arg)
 			goto out;
 	}
 
-	/* fase A: verifica di ogni chunk contro il file; nessuna modifica all'albero */
+	hfs_end(sb);
+	began = false;
+
+	/*
+	 * fase A: verifica di ogni chunk contro il file; nessuna modifica all'albero. Puo' durare minuti (un codec con
+	 * modello ricodifica tutto), quindi tree_lock si prende solo in lettura e solo per leggere un chunk, un
+	 * dizionario o un modello; decodifica del codec e confronti si fanno senza.
+	 */
+verify:
+	gpos = 0;
+	nnew = ndup = 0;
+	total_comp = 0;
+	memset(s.isnew, 0, p.nchunks);
+	memset(s.seen, 0, p.nchunks * sizeof(*s.seen));
+	xa_destroy(&seen);
 	for (pos = 0, i = 0; i < p.nchunks; i++) {
 		struct hfs_pack_chunk *c = &s.pc[i];
+		struct pack_seen *v = &s.seen[i];
 		struct hfs_chunk_item ci;
 		u64 id = hash_id(c->hash);
 		void *prev = xa_load(&seen, id);
 
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto out;
+		}
+		cond_resched();
 		if (c->enc && c->enc_first)
 			gpos = 0;
 
+		down_read(&sbi->tree_lock);
 		ret = chunk_get(sb, id, &ci);
 		if (ret && ret != -ENOENT)
-			goto out;
+			goto out_read;
 		if (!ret) {				/* gia' presente nel volume */
 			if (memcmp(ci.hash, c->hash, 32) || le32_to_cpu(ci.raw_len) != c->raw_len) {
 				ret = memcmp(ci.hash, c->hash, 32) ? -EEXIST : -EILSEQ;
-				goto out;
+				goto out_read;
 			}
 			ret = chunk_decode(sb, &ci, raw, tmp);
-			if (!ret)
-				ret = pack_check(c, raw, s.fbuf + foff + pos, gbuf, gpos);
-			if (ret)
-				goto out;
+			v->ci = ci;
+			v->found = true;
 			ndup++;
-			goto checked;
-		}
-		if (prev) {				/* uguale a un chunk nuovo di questo stesso file */
+		} else if (prev) {			/* uguale a un chunk nuovo di questo stesso file */
 			u32 j = xa_to_value(prev);
 
 			if (memcmp(s.pc[j].hash, c->hash, 32) || s.pc[j].raw_len != c->raw_len) {
 				ret = memcmp(s.pc[j].hash, c->hash, 32) ? -EEXIST : -EILSEQ;
-				goto out;
+				goto out_read;
 			}
 			/* il confronto con i byte del file si fa sul chunk di riferimento: ricostruiscilo */
 			ret = decode_bytes(sb, s.pc[j].codec, s.pc[j].dict_id, s.dbuf + s.doff[j], s.pc[j].comp_len, raw, s.pc[j].raw_len);
-			if (!ret)
-				ret = pack_check(c, raw, s.fbuf + foff + pos, gbuf, gpos);
-			if (ret)
-				goto out;
 			ndup++;
-			goto checked;
-		}
-		if (!c->comp_len) {			/* chunk "gia' presente" che non c'e' */
+		} else if (!c->comp_len) {		/* chunk "gia' presente" che non c'e' */
 			ret = -ENOENT;
-			goto out;
+		} else {
+			ret = c->dict_id ? dict_ident(sb, c->dict_id, &v->dict) : 0;
+			if (!ret)
+				ret = decode_bytes(sb, c->codec, c->dict_id, s.dbuf + s.doff[i], c->comp_len, raw, c->raw_len);
+			if (ret == -EUCLEAN)
+				ret = -EINVAL;		/* dati compressi non validi */
+			if (!ret)
+				ret = xa_err(xa_store(&seen, id, xa_mk_value(i), GFP_KERNEL));
+			if (!ret) {
+				s.isnew[i] = 1;
+				nnew++;
+				total_comp += c->comp_len;
+			}
 		}
-		ret = decode_bytes(sb, c->codec, c->dict_id, s.dbuf + s.doff[i], c->comp_len, raw, c->raw_len);
-		if (ret == -EUCLEAN)
-			ret = -EINVAL;			/* dati compressi non validi */
-		if (!ret)
-			ret = pack_check(c, raw, s.fbuf + foff + pos, gbuf, gpos);
+		if (ret)
+			goto out_read;
+		up_read(&sbi->tree_lock);
+		ret = pack_check(c, raw, s.fbuf + foff + pos, gbuf, gpos);
 		if (ret)
 			goto out;
-		ret = xa_err(xa_store(&seen, id, xa_mk_value(i), GFP_KERNEL));
-		if (ret)
-			goto out;
-		s.isnew[i] = 1;
-		nnew++;
-		total_comp += c->comp_len;
-checked:
 		if (!c->enc) {
 			pos += c->raw_len;
 			continue;
@@ -2738,19 +2858,25 @@ checked:
 			if (co->join) {
 				if (c->enc_width) {
 					model_put(sbi, model);
-					model = model_get(sb, c->enc_width);
-					if (IS_ERR(model)) {
-						ret = -ENOENT;
-						model = NULL;
-						goto out;
+					model = NULL;
+					down_read(&sbi->tree_lock);
+					ret = dict_ident(sb, c->enc_width, &v->model);
+					if (!ret) {
+						model = model_get(sb, c->enc_width);
+						if (IS_ERR(model)) {
+							ret = -ENOENT;
+							model = NULL;
+						}
 					}
+					if (ret)
+						goto out_read;
+					up_read(&sbi->tree_lock);
 				}
 				ret = co->join(c->enc_width ? model->data : NULL, gbuf, gpos, ebuf, elen);
 				if (ret) {
 					ret = ret == -ENOMEM ? ret : -EILSEQ;
 					goto out;
 				}
-				cond_resched();
 			} else if (co->encode(gbuf, gpos, c->enc_width, c->enc_eol, ebuf) != elen) {
 				ret = -EILSEQ;
 				goto out;
@@ -2767,6 +2893,22 @@ checked:
 		ret = -EILSEQ;
 		goto out;
 	}
+
+
+	/* da qui in scrittura: prima di toccare l'albero, cio' che la verifica ha letto deve essere ancora li' */
+	ret = hfs_begin(sb);
+	if (ret)
+		goto out;
+	began = true;
+	ret = pack_still_valid(sb, &p, &s);
+	if (ret == -EAGAIN && ++tries < HFS_PACK_VERIFY_TRIES) {
+		hfs_end(sb);
+		began = false;
+		pr_info_ratelimited("hyperfs: l'albero e' cambiato durante la verifica, si ripete (inode %llu)\n", p.ino);
+		goto verify;
+	}
+	if (ret)
+		goto out;
 
 	/* piano di allocazione: tutte le run vengono prese ora, cosi' un fallimento non lascia nulla a meta' */
 	{
@@ -2970,6 +3112,9 @@ checked:
 fail:
 	hfs_abort(sb, "archiviazione PACKED", ret);
 	goto out;
+out_read:
+	up_read(&sbi->tree_lock);
+	goto out;
 unplan:
 	{
 		u32 j;
@@ -2995,6 +3140,7 @@ out:
 	kvfree(s.isnew);
 	kvfree(s.dbuf);
 	kvfree(s.fbuf);
+	kvfree(s.seen);
 	kvfree(raw);
 	kvfree(tmp);
 	kvfree(rl.r);

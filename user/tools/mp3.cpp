@@ -2,6 +2,7 @@
 // hyperfs-mp3 <punto-di-montaggio> [opzioni] <file o cartelle>: la politica MP3 di hyperfsd, a richiesta.
 //   --group-mb N   limite di un gruppo (predefinito 2048)    --model auto|on|off
 //   --state FILE   appartenenza ai gruppi fra un'esecuzione e l'altra
+//   --threads N    thread di compressione (predefinito: meta dei processori)
 //   --dry-run      calcola e riferisce, senza modificare
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@ int main(int argc, char** argv) try {
         if (s == "--group-mb" && i + 1 < argc) o.group_bytes = std::max(1ull, strtoull(argv[++i], nullptr, 0)) << 20;
         else if (s == "--state" && i + 1 < argc) o.state = argv[++i];
         else if (s == "--model" && i + 1 < argc) { const std::string v = argv[++i]; o.model = v == "on" ? 1 : v == "off" ? 0 : -1; }
+        else if (s == "--threads" && i + 1 < argc) o.threads = (unsigned)atoi(argv[++i]);
         else if (s == "--dry-run") o.apply = false;
         else arg.push_back(s);
     }

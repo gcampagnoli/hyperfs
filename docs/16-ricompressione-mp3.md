@@ -124,6 +124,15 @@ Gli MP3 si archiviano nella foglia PACKED con il codec 3 e restano leggibili in 
   riferimenti dei dizionari. Il kernel ricostruisce e confronta ogni blocco prima di accettarlo.
 - **Modello ridotto a 4 MiB** (tabelle da 2^19 voci invece di 2^22): a blocchi di 128 KiB il risparmio passa da 11,62% a
   11,41%. Il prototipo `mp3bench` resta con le tabelle grandi: i suoi archivi non sono quelli del file system.
+- **Verifica senza fermare il volume:** all'archiviazione `tree_lock` si prende in lettura solo per leggere un chunk,
+  un dizionario o un modello; ricodifica e confronti si fanno senza. Prima di scrivere, con il lock in scrittura, si
+  controlla che chunk, dizionari e modelli letti non siano cambiati; altrimenti la verifica si ripete (fino a 3 volte,
+  poi `EAGAIN`). La sosta più lunga di una scrittura concorrente passa da 9,8 s a circa 0,1 s.
+- **Ripristino a passi:** il file diventa prima una base con sovrapposizione (come alla prima scrittura), poi i blocchi
+  si riempiono 64 per transazione, decodificando senza `tree_lock`; alla fine la base si elimina. Un'interruzione lascia
+  il file ripristinato in parte, con lo stesso contenuto. Su 165 MB la sosta più lunga di una scrittura concorrente
+  passa da 9,9 s a 26 ms; il tempo resta circa 126 s. Ogni ripristino ora dichiara nel volume la feature della
+  sovrapposizione.
 - **Somiglianza:** bande di energia, variazione nel tempo e ritmo, dallo spettro ricavato da coefficienti, fattori di
   scala e guadagno. Ricodificati a 128 kbps 20 brani, l'originale a 320 è il primo vicino in 18 casi e fra i primi
   cinque in 19 (su 100 originali).
@@ -148,7 +157,9 @@ Limiti:
 - Lettura fredda circa 1,5 MB/s per thread (3 MB in 2,1 s in VM): basta per la riproduzione, una copia è lenta.
 - Il modello vuole 4 MiB contigui: su un volume frammentato la creazione può fallire (si archivia senza).
 - Solo MPEG-1 Layer III; il resto resta com'è.
-- Non provati: crash durante l'archiviazione, accessi concorrenti, `--mp3 sim`, volumi grandi.
+- La cancellazione del file che si sta archiviando aspetta la fine della verifica, e con lei la cartella che lo
+  contiene (dedotto dal codice, non misurato).
+- Non provati: crash durante l'archiviazione, `--mp3 sim`, volumi grandi.
 - Le tabelle di Huffman vengono da packMP3 (LGPL-3.0) e ora entrano in un modulo kernel dichiarato GPL: prima di
   distribuirlo vanno sostituite con una trascrizione di licenza compatibile con la GPLv2.
 

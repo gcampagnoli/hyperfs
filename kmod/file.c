@@ -148,13 +148,16 @@ static int hfs_read_block_folio(struct inode *inode, struct folio *folio)
 	struct bio *bio;
 	u64 phys;
 	u32 crc;
+	bool over;
 	int ret;
 
 again:
 	down_read(&sbi->tree_lock);
+	/* insieme alla ricerca: un ripristino a passi puo' finire fra le due, e un blocco della base passerebbe per un buco */
+	over = HFS_I(inode)->hflags & HFS_INO_OVERLAY;
 	ret = hfs_lookup_block(sb, inode->i_ino, folio->index, &phys, &crc);
 	up_read(&sbi->tree_lock);
-	if (ret == -ENOENT && (READ_ONCE(HFS_I(inode)->hflags) & HFS_INO_OVERLAY)) {
+	if (ret == -ENOENT && over) {
 		ret = hfs_packed_read_folio(inode, folio);	/* dalla base */
 		if (ret == -EAGAIN)		/* ripristinato nel frattempo: ora e' mappato */
 			goto again;

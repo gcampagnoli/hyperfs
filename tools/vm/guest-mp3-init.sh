@@ -64,6 +64,54 @@ check "scritture sopra la base"
 check "ripristinati"
 rm $4 /mnt/ref/${4##*/} || fail rm
 check "dopo una cancellazione"
+echo "== volume in uso durante l'archiviazione: file creati e cancellati, chunk condivisi che spariscono"
+mkdir /mnt/p; for f in /files/b0[1-4].mp3; do cp $f /mnt/p/a-${f##*/}; cp $f /mnt/p/z-${f##*/}; done; sync
+/hyperfs-mp3 /mnt --model off --state /tmp/p.tsv /mnt/p/a-*.mp3 >/dev/null || fail "archiviazione delle prime copie"
+# le seconde copie si deduplicano sulle prime, che intanto si cancellano una alla volta: la verifica si deve ripetere
+/hyperfs-mp3 /mnt --model off --state /tmp/p2.tsv /mnt/p/z-*.mp3 > /tmp/p.log 2>&1 & PP=$!
+n=0; max=0; k=0
+while kill -0 $PP 2>/dev/null; do
+	T0=$(cut -d' ' -f1 /proc/uptime | tr -d .)
+	echo x > /mnt/p/sonda && rm /mnt/p/sonda || fail "scrittura durante l'archiviazione"
+	T1=$(cut -d' ' -f1 /proc/uptime | tr -d .); d=$((T1-T0)); [ $d -gt $max ] && max=$d
+	n=$((n+1)); if [ $((n % 16)) -eq 8 ] && [ $k -lt 4 ]; then k=$((k+1)); rm /mnt/p/a-b0$k.mp3 && sync; fi
+	usleep 50000
+done
+wait $PP || { cat /tmp/p.log; fail "archiviazione durante le cancellazioni"; }
+echo "INFO $n scritture durante l'archiviazione, la piu' lenta $((max*10)) ms; verifiche ripetute: $(dmesg | grep -c 'si ripete')"
+[ $max -lt 100 ] || fail "scritture ferme durante l'archiviazione"
+drop; for f in /files/b0[1-4].mp3; do cmp /mnt/p/z-${f##*/} $f || fail "copia archiviata diversa"; done
+rm -r /mnt/p; sync
+echo "== due archiviazioni insieme dello stesso contenuto"
+mkdir /mnt/q; for f in /files/b0[5-8].mp3; do cp $f /mnt/q/a-${f##*/}; cp $f /mnt/q/z-${f##*/}; done; sync
+/hyperfs-mp3 /mnt --model off --state /tmp/q.tsv /mnt/q/a-*.mp3 >/tmp/q1.log 2>&1 & P1=$!
+/hyperfs-mp3 /mnt --model off --state /tmp/q2.tsv /mnt/q/z-*.mp3 >/tmp/q2.log 2>&1 & P2=$!
+wait $P1 || { cat /tmp/q1.log; fail "prima archiviazione"; }
+wait $P2 || { cat /tmp/q2.log; fail "seconda archiviazione"; }
+echo "INFO verifiche ripetute in tutto: $(dmesg | grep -c 'si ripete')"
+drop; for f in /files/b0[5-8].mp3; do cmp /mnt/q/a-${f##*/} $f && cmp /mnt/q/z-${f##*/} $f || fail "copia archiviata diversa"; done
+rm -r /mnt/q; sync
+echo "== ripristino a passi: scritture e letture intanto"
+mkdir /mnt/u; for f in /files/b0[1-6].mp3; do cp $f /mnt/u/; done; sync
+/hyperfs-mp3 /mnt --model off --state /tmp/u.tsv /mnt/u >/dev/null || fail "archiviazione per il ripristino"
+drop
+( for f in /mnt/u/*.mp3; do /hyperfs-ctl /mnt unpack $f >/dev/null || exit 1; done ) > /tmp/u.log 2>&1 & PP=$!
+n=0; max=0; r=0
+while kill -0 $PP 2>/dev/null; do
+	T0=$(cut -d' ' -f1 /proc/uptime | tr -d .)
+	echo x > /mnt/u/sonda && rm /mnt/u/sonda || fail "scrittura durante il ripristino"
+	T1=$(cut -d' ' -f1 /proc/uptime | tr -d .); d=$((T1-T0)); [ $d -gt $max ] && max=$d
+	n=$((n+1)); [ $((n % 4)) -eq 0 ] && sync
+	if [ $((n % 8)) -eq 0 ]; then
+		r=$((r%6+1)); echo 1 > /proc/sys/vm/drop_caches; cmp /mnt/u/b0$r.mp3 /files/b0$r.mp3 || fail "lettura durante il ripristino: b0$r"
+	fi
+	usleep 50000
+done
+wait $PP || { cat /tmp/u.log; fail "ripristino durante le scritture"; }
+echo "INFO $n scritture durante il ripristino, la piu' lenta $((max*10)) ms"
+[ $max -lt 100 ] || fail "scritture ferme durante il ripristino"
+drop; for f in /files/b0[1-6].mp3; do cmp /mnt/u/${f##*/} $f || fail "ripristinato diverso"; done
+rm -r /mnt/u; sync
 echo "== demone"
 cp /files/demone.bin /mnt/d/nuovo.mp3; cp /files/demone.bin /tmp/demone.ref; sync
 /hyperfsd run /mnt/d --period 1 --run-for 14 --idle-hours 0.00083 --min-size 100 --mp3 apply --archive apply --restore off --state-dir /tmp 2>&1 | grep -E 'mp3|ARCHIVIATO' | head -5
