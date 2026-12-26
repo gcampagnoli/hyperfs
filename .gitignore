@@ -7,3 +7,4 @@ kmod/.*.cmd
 kmod/modules.order
 kmod/Module.symvers
 kmod/.tmp_versions
+CLAUDE.local.md
