@@ -18,6 +18,7 @@
 #include <linux/bitmap.h>
 #include <linux/fs.h>
 #include <linux/moduleparam.h>
+#include <linux/sched/mm.h>
 #include "hyperfs.h"
 
 /* Tipo di supporto: 0 = automatico (dal kernel), 1 = disco rotante, 2 = SSD. Letto al montaggio. */
@@ -55,21 +56,21 @@ static int discard_run(struct super_block *sb, u64 start, u64 n)
 }
 
 /* Dopo un commit riuscito: i blocchi liberati nel commit vengono scartati (le run piu' corte della granularita' no). */
-static void discard_pending(struct super_block *sb)
+static void discard_pending(struct super_block *sb, const unsigned long *map)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	u64 b = 0, e;
 
 	if (!sbi->discard_on)
 		return;
-	while ((b = find_next_bit(sbi->pending_map, sbi->total_blocks, b)) < sbi->total_blocks) {
+	while ((b = find_next_bit(map, sbi->total_blocks, b)) < sbi->total_blocks) {
 		/* i blocchi raggiungibili da uno snapshot restano in uso: non si scartano */
 		if (sbi->snap_map && test_bit(b, sbi->snap_map)) {
 			b++;
 			continue;
 		}
 		e = b + 1;
-		while (e < sbi->total_blocks && test_bit(e, sbi->pending_map) && !(sbi->snap_map && test_bit(e, sbi->snap_map)))
+		while (e < sbi->total_blocks && test_bit(e, map) && !(sbi->snap_map && test_bit(e, sbi->snap_map)))
 			e++;
 		if (e - b >= sbi->discard_min) {
 			int ret = discard_run(sb, b, e - b);
@@ -197,7 +198,7 @@ u64 hfs_alloc_block_far(struct super_block *sb, u64 from)
  */
 static bool align_runs;
 module_param(align_runs, bool, 0644);
-MODULE_PARM_DESC(align_runs, "allinea le run di blocchi all'I/O minimo del supporto (predefinito: no)");
+MODULE_PARM_DESC(align_runs, "allinea le run di blocchi all'I/O minimo del supporto (predefinito: si')");
 
 static u32 run_align(struct hfs_sb_info *sbi)
 {
@@ -502,7 +503,8 @@ int hfs_prepare_rw(struct super_block *sb)
 		return 0;
 	sbi->used_map = kvcalloc(longs, sizeof(long), GFP_KERNEL);
 	sbi->pending_map = kvcalloc(longs, sizeof(long), GFP_KERNEL);
-	if (!sbi->used_map || !sbi->pending_map) {
+	sbi->flight_map = kvcalloc(longs, sizeof(long), GFP_KERNEL);
+	if (!sbi->used_map || !sbi->pending_map || !sbi->flight_map) {
 		ret = -ENOMEM;
 		goto fail;
 	}
@@ -539,7 +541,8 @@ int hfs_prepare_rw(struct super_block *sb)
 fail:
 	kvfree(sbi->used_map);
 	kvfree(sbi->pending_map);
-	sbi->used_map = sbi->pending_map = NULL;
+	kvfree(sbi->flight_map);
+	sbi->used_map = sbi->pending_map = sbi->flight_map = NULL;
 	return ret;
 }
 
@@ -743,12 +746,22 @@ void hfs_end(struct super_block *sb)
 		schedule_delayed_work(&sbi->commit_work, HFS_COMMIT_DELAY);
 }
 
-static int do_commit(struct super_block *sb)
+/*
+ * Commit. Tre passi: chiusura della transazione (tree_lock in scrittura), scrittura su disco, rilascio dei blocchi
+ * liberati (di nuovo tree_lock). Con split_commit la scrittura avviene senza tree_lock e la transazione successiva
+ * intanto lavora: un nodo si modifica sul posto solo se la sua generazione e' cur_gen, quindi basta incrementare
+ * cur_gen perche' tutto cio' che il superblocco in scrittura raggiunge non venga piu' toccato. I blocchi liberati da
+ * quella transazione restano in uso finche' il suo superblocco non e' durevole; pending_count li conta ancora, cosi' chi
+ * cerca spazio sa che un commit ne liberera'.
+ */
+
+/* Chiude la transazione. tree_lock in scrittura, nessun'altra in volo. 1 = da scrivere, 0 = niente da fare. */
+static int commit_freeze(struct super_block *sb)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
-	struct buffer_head *bh;
+	struct hfs_flight *f = &sbi->flight;
 	struct hfs_super_block *d = &sbi->disk;
-	u64 slot, b;
+	u64 b, kept = 0;
 	int ret;
 
 	if (sbi->aborted)
@@ -761,34 +774,20 @@ static int do_commit(struct super_block *sb)
 		hfs_abort(sb, "chiusura del segmento", ret);
 		return ret;
 	}
-	wait_event(sbi->io->wq, atomic_read(&sbi->io->inflight) == 0);
-	if (atomic_read(&sbi->io_error)) {
-		hfs_abort(sb, "errore di scrittura dei dati", -EIO);
-		return -EIO;
-	}
 	hfs_seal_flush(sb, true);		/* prima delle copie: copiano il nodo col suo checksum */
 	ret = hfs_dup_flush(sb);		/* le copie dei nodi nuovi, prima di portare tutto su disco */
 	if (ret) {
 		hfs_abort(sb, "copie dei metadati", ret);
 		return ret;
 	}
-	ret = sync_blockdev(sb->s_bdev);		/* tutti i nodi sporchi */
-	if (!ret)
-		ret = blkdev_issue_flush(sb->s_bdev);	/* dati e nodi durevoli prima del superblocco */
-	if (ret) {
-		hfs_abort(sb, "scrittura dei nodi", ret);
-		return ret;
-	}
+	xa_destroy(&sbi->dup_new);
 
-	{	/* i blocchi liberati ma raggiungibili da uno snapshot restano in uso */
-		u64 kept = 0;
-
-		if (sbi->snap_map)
-			for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
-				if (test_bit(b, sbi->snap_map))
-					kept++;
-		sbi->commit_released = sbi->pending_count - kept;
-	}
+	/* i blocchi liberati ma raggiungibili da uno snapshot restano in uso */
+	if (sbi->snap_map)
+		for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
+			if (test_bit(b, sbi->snap_map))
+				kept++;
+	sbi->commit_released = sbi->pending_count - kept;
 	d->snap_table = cpu_to_le64(HFS_BREF(sbi->snap_table, sbi->snap_table_m));
 	d->snap_count = cpu_to_le32(sbi->snap_count);
 	d->total_blocks = cpu_to_le64(sbi->total_blocks);
@@ -799,15 +798,50 @@ static int do_commit(struct super_block *sb)
 	d->used_blocks = cpu_to_le64(sbi->commit_used ? sbi->commit_used :
 				     sbi->total_blocks - (sbi->free_blocks + sbi->commit_released));
 	d->csum = 0;
-	slot = sbi->cur_gen & 1;
-	bh = sb_getblk(sb, slot);
-	if (!bh) {
-		hfs_abort(sb, "superblocco", -ENOMEM);
+
+	f->sb = *d;
+	f->gen = sbi->cur_gen;
+	f->released = sbi->commit_released;
+	f->count = sbi->pending_count;
+	f->ret = 0;
+	f->why = NULL;
+	f->io = sbi->io;
+	swap(sbi->io, sbi->io_spare);		/* i bio della transazione nuova si contano a parte */
+	swap(sbi->pending_map, sbi->flight_map);
+	reinit_completion(&f->done);
+	f->active = true;
+	WRITE_ONCE(sbi->cur_gen, sbi->cur_gen + 1);
+	sbi->txn_dirty = false;
+	return 1;
+}
+
+static int commit_write_disk(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_flight *f = &sbi->flight;
+	struct buffer_head *bh;
+	int ret;
+
+	wait_event(f->io->wq, atomic_read(&f->io->inflight) == 0);
+	f->why = "errore di scrittura dei dati";
+	if (atomic_read(&sbi->io_error))
+		return -EIO;
+	f->why = "scrittura dei nodi";
+	ret = sync_blockdev(sb->s_bdev);		/* tutti i nodi sporchi (anche quelli gia' nuovi: non nuoce) */
+	if (!ret)
+		ret = blkdev_issue_flush(sb->s_bdev);	/* dati e nodi durevoli prima del superblocco */
+	if (ret)
+		return ret;
+	f->why = "volume gia' in errore";
+	if (READ_ONCE(sbi->aborted))
+		return -EROFS;
+	f->why = "superblocco";
+	bh = sb_getblk(sb, f->gen & 1);
+	if (!bh)
 		return -ENOMEM;
-	}
 	lock_buffer(bh);
 	memset(bh->b_data, 0, HFS_BLOCK_SIZE);
-	memcpy(bh->b_data, d, sizeof(*d));
+	memcpy(bh->b_data, &f->sb, sizeof(f->sb));
 	((struct hfs_super_block *)bh->b_data)->csum =
 		cpu_to_le32(crc32c(~0u, bh->b_data + 4, HFS_BLOCK_SIZE - 4));
 	set_buffer_uptodate(bh);
@@ -815,25 +849,66 @@ static int do_commit(struct super_block *sb)
 	mark_buffer_dirty(bh);
 	ret = __sync_dirty_buffer(bh, REQ_SYNC | REQ_PREFLUSH | REQ_FUA);
 	brelse(bh);
-	if (ret) {
-		hfs_abort(sb, "scrittura del superblocco", ret);
-		return ret;
-	}
+	return ret;
+}
 
-	/* commit riuscito: i blocchi liberati diventano riusabili (prima si scartano, se il supporto lo vuole) */
-	discard_pending(sb);
-	xa_destroy(&sbi->dup_new);
-	for_each_set_bit(b, sbi->pending_map, sbi->total_blocks)
+/* Scrive la transazione chiusa. Non usa tree_lock: chi lo tiene puo' aspettare 'done'. */
+static void commit_write(struct super_block *sb)
+{
+	struct hfs_flight *f = &HFS_SB(sb)->flight;
+	unsigned int nofs = memalloc_nofs_save();	/* il recupero di memoria non deve rientrare nel file system */
+
+	f->ret = commit_write_disk(sb);
+	memalloc_nofs_restore(nofs);
+	complete_all(&f->done);
+}
+
+/* Esito della scrittura: i blocchi liberati diventano riusabili. tree_lock in scrittura. */
+static int commit_finish(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_flight *f = &sbi->flight;
+	u64 b;
+
+	f->active = false;
+	if (f->ret) {
+		hfs_abort(sb, f->why, f->ret);
+		return f->ret;
+	}
+	discard_pending(sb, sbi->flight_map);	/* prima si scartano, se il supporto lo vuole */
+	for_each_set_bit(b, sbi->flight_map, sbi->total_blocks)
 		if (!sbi->snap_map || !test_bit(b, sbi->snap_map))
 			__clear_bit(b, sbi->used_map);
-	sbi->free_blocks += sbi->commit_released;
-	bitmap_zero(sbi->pending_map, sbi->total_blocks);
-	sbi->pending_count = 0;
+	sbi->free_blocks += f->released;
+	bitmap_zero(sbi->flight_map, sbi->total_blocks);
+	sbi->pending_count -= f->count;
 	sbi->wr_fit = 1u << HFS_WIN_MAX_LOG;	/* i blocchi liberati possono aver riaperto run lunghe */
-	smp_store_release(&sbi->gen, sbi->cur_gen);	/* letto senza lock da hfs_commit_group */
-	WRITE_ONCE(sbi->cur_gen, sbi->cur_gen + 1);
-	sbi->txn_dirty = false;
+	smp_store_release(&sbi->gen, f->gen);	/* letto senza lock da hfs_commit_group */
 	return 0;
+}
+
+/* Se c'e' una transazione in volo la si aspetta e la si conclude. tree_lock in scrittura. */
+static void commit_reap(struct super_block *sb)
+{
+	struct hfs_flight *f = &HFS_SB(sb)->flight;
+
+	if (!f->active)
+		return;
+	wait_for_completion(&f->done);
+	commit_finish(sb);
+}
+
+/* Commit completo con tree_lock tenuto in scrittura: al ritorno tutto e' su disco. */
+static int do_commit(struct super_block *sb)
+{
+	int ret;
+
+	commit_reap(sb);
+	ret = commit_freeze(sb);
+	if (ret <= 0)
+		return ret;
+	commit_write(sb);
+	return commit_finish(sb);
 }
 
 int hfs_commit_locked(struct super_block *sb)
@@ -841,7 +916,36 @@ int hfs_commit_locked(struct super_block *sb)
 	return do_commit(sb);
 }
 
-int hfs_commit(struct super_block *sb)
+/*
+ * Commit in due fasi (parametro split_commit, acceso di default): il disco si aspetta senza tree_lock. commit_lock tenuto,
+ * cosi' c'e' una sola transazione in volo avviata da qui.
+ */
+static bool split_commit = true;
+module_param(split_commit, bool, 0644);
+MODULE_PARM_DESC(split_commit, "il commit scrive su disco senza il lock dell'albero (predefinito: no)");
+
+static int commit_split(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	int ret;
+
+	down_write(&sbi->tree_lock);
+	commit_reap(sb);
+	ret = commit_freeze(sb);
+	up_write(&sbi->tree_lock);
+	if (ret <= 0)
+		return ret;
+	commit_write(sb);
+	down_write(&sbi->tree_lock);
+	if (sbi->flight.active)
+		ret = commit_finish(sb);
+	else
+		ret = sbi->flight.ret;		/* l'ha gia' conclusa un commit completo */
+	up_write(&sbi->tree_lock);
+	return ret;
+}
+
+static int commit_whole(struct super_block *sb)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	int ret;
@@ -849,6 +953,20 @@ int hfs_commit(struct super_block *sb)
 	down_write(&sbi->tree_lock);
 	ret = do_commit(sb);
 	up_write(&sbi->tree_lock);
+	return ret;
+}
+
+/* Senza tree_lock. */
+int hfs_commit(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	int ret;
+
+	if (!READ_ONCE(split_commit))
+		return commit_whole(sb);
+	mutex_lock(&sbi->commit_lock);
+	ret = commit_split(sb);
+	mutex_unlock(&sbi->commit_lock);
 	return ret;
 }
 
@@ -860,7 +978,7 @@ int hfs_commit(struct super_block *sb)
 int hfs_resize(struct super_block *sb, u64 *blocks)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
-	unsigned long *used = NULL, *pend = NULL, *snap = NULL;
+	unsigned long *used = NULL, *pend = NULL, *snap = NULL, *fly = NULL;
 	u64 dev = bdev_nr_bytes(sb->s_bdev) >> HFS_BLOCK_SHIFT, want = *blocks ?: dev, old;
 	size_t longs;
 	int ret;
@@ -873,7 +991,8 @@ int hfs_resize(struct super_block *sb, u64 *blocks)
 	used = kvcalloc(longs, sizeof(long), GFP_KERNEL);
 	pend = kvcalloc(longs, sizeof(long), GFP_KERNEL);
 	snap = kvcalloc(longs, sizeof(long), GFP_KERNEL);
-	if (!used || !pend || !snap) {
+	fly = kvcalloc(longs, sizeof(long), GFP_KERNEL);
+	if (!used || !pend || !snap || !fly) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -900,6 +1019,7 @@ int hfs_resize(struct super_block *sb, u64 *blocks)
 		bitmap_clear(used, want, longs * BITS_PER_LONG - want);
 	swap(used, sbi->used_map);
 	swap(pend, sbi->pending_map);
+	swap(fly, sbi->flight_map);
 	if (sbi->snap_map) {
 		bitmap_copy(snap, sbi->snap_map, min(old, want));
 		if (want < old)
@@ -922,6 +1042,7 @@ out:
 	kvfree(used);
 	kvfree(pend);
 	kvfree(snap);
+	kvfree(fly);
 	return ret;
 }
 
@@ -946,7 +1067,7 @@ int hfs_commit_group(struct super_block *sb)
 	want = READ_ONCE(sbi->cur_gen);
 	mutex_lock(&sbi->commit_lock);
 	if (smp_load_acquire(&sbi->gen) < want)
-		ret = hfs_commit(sb);
+		ret = READ_ONCE(split_commit) ? commit_split(sb) : commit_whole(sb);
 	mutex_unlock(&sbi->commit_lock);
 	return ret;
 }

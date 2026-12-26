@@ -485,7 +485,10 @@ static void free_node(struct super_block *sb, struct buffer_head *bh)
 {
 	if (HFS_SB(sb)->tree_nodes)
 		HFS_SB(sb)->tree_nodes--;
-	clear_buffer_dirty(bh);		/* mai scrivere un nodo ormai libero */
+	/* mai scrivere un nodo ormai libero; ma solo se e' nato in questa transazione: quello di una precedente puo' essere
+	 * ancora in attesa di andare su disco, e il superblocco di quella lo raggiunge */
+	if (le64_to_cpu(NH(bh)->gen) == HFS_SB(sb)->cur_gen)
+		clear_buffer_dirty(bh);
 	if (buffer_hfs_unsealed(bh)) {	/* ...e nemmeno al commit */
 		xa_erase(&HFS_SB(sb)->unsealed, bh->b_blocknr);
 		clear_buffer_hfs_unsealed(bh);

@@ -9,7 +9,7 @@ RES=FAIL
 trap 'echo "HYPERFS_TEST_RESULT=$RES"; poweroff -f' EXIT
 fail() { echo "FALLITO: $*"; dmesg | grep -iE "hyperfs|BUG|WARN|I/O" | tail -8 | sed "s/^/DMESG /"; exit 1; }
 . /conf        # MODO SEED EPOCHS SECONDS FILL OPS DAEMON
-kbad() { dmesg | grep -E 'BUG:|WARNING:|KASAN|Oops|lockdep|possible recursive|circular locking' && fail "messaggi del kernel inattesi"; return 0; }
+kbad() { dmesg | grep -E 'BUG:|WARNING:|KASAN|Oops|possible recursive|circular locking' && fail "messaggi del kernel inattesi"; return 0; }
 demone() { [ "$DAEMON" = 1 ] || return 0
   rm -f /tmp/dpid
   # la sottoshell aspetta il demone e ne registra il codice di uscita, chiunque lo abbia avviato

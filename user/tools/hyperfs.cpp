@@ -753,6 +753,11 @@ struct Fsck {
         // raggiungibilita' delle directory
         for (auto& [ino, in] : inodes) {
             if ((in.mode & S_IFMT) != S_IFDIR) continue;
+            // cartella cancellata e non ancora eliminata: non ha genitore per costruzione, ma deve essere vuota
+            if (in.nlink == 0 && !parents.count(ino)) {
+                for (auto& d : dents) if (d.dir == ino) { err("directory " + std::to_string(ino) + " cancellata ma non vuota"); break; }
+                continue;
+            }
             u64 cur = ino; int depth = 0;
             while (cur != HFS_ROOT_INO && depth++ < 100000) { auto p = parents.find(cur); if (p == parents.end()) { err("directory " + std::to_string(ino) + " non raggiungibile dalla radice"); break; } cur = p->second; }
             if (depth >= 100000) err("ciclo nelle directory");

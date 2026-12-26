@@ -57,6 +57,18 @@ struct hfs_ccshard {
 	u64 bytes, hits, miss, evict;		/* sotto lock */
 } ____cacheline_aligned_in_smp;
 
+/* Transazione chiusa che sta andando su disco (commit in due fasi). Una sola alla volta. */
+struct hfs_flight {
+	bool active;				/* cambia solo con tree_lock in scrittura */
+	struct completion done;			/* la scrittura su disco e' finita (bene o male) */
+	int ret;
+	const char *why;			/* passo fallito */
+	u64 gen;
+	u64 released, count;			/* blocchi da rendere liberi; quanti di pending_count le appartengono */
+	struct hfs_io *io;			/* i bio di dati di quella transazione */
+	struct hfs_super_block sb;		/* il superblocco da scrivere, fotografato alla chiusura */
+};
+
 struct hfs_sb_info {
 	struct hfs_tuner rd_win, wr_win;
 	struct delayed_work win_work;		/* salva le finestre quando il volume e' fermo */
@@ -74,6 +86,8 @@ struct hfs_sb_info {
 	struct rw_semaphore tree_lock;		/* scrittura: modifiche e commit; lettura: ricerche */
 	unsigned long *used_map;		/* blocchi in uso (anche quelli in attesa di liberazione) */
 	unsigned long *pending_map;		/* liberati in questa transazione, riusabili dopo il commit */
+	unsigned long *flight_map;		/* liberati nella transazione in scrittura su disco */
+	struct hfs_flight flight;
 	u64 free_blocks;
 	u64 pending_count;
 	u64 alloc_hint;
@@ -88,7 +102,8 @@ struct hfs_sb_info {
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
-	struct hfs_io *io;
+	struct hfs_io *io;			/* bio della transazione in corso */
+	struct hfs_io *io_spare;		/* e quella che la sostituisce alla chiusura */
 	atomic_t io_error;
 	struct delayed_work commit_work;
 

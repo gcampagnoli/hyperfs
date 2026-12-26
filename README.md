@@ -121,6 +121,7 @@ soltanto; i codec che ricostruiscono dati sono quelli del modulo (base64, ed esa
 | `wb_batch=N` | pagine per transazione in scrittura (predefinito 256, 0 = una alla volta) |
 | `adaptive_window` | finestra 2ⁿ di lettura e scrittura dei file PLAIN, appresa e salvata |
 | `group_commit` | gli `fsync` concorrenti condividono un commit |
+| `split_commit` | il commit scrive su disco senza il lock dell'albero (acceso; vedi [`docs/18`](docs/18-commit-e-fsync.md)) |
 | `lazy_delete` | cancellazione dei dati in background |
 | `lazy_seal` | checksum dei nodi calcolato una volta al commit |
 | `verify_once` | checksum verificato una volta per nodo letto (una corruzione in RAM successiva non si vede) |

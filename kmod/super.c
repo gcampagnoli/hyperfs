@@ -90,6 +90,7 @@ static void hfs_free_sbi(struct super_block *sb)
 	cancel_delayed_work_sync(&sbi->commit_work);
 	kvfree(sbi->used_map);
 	kvfree(sbi->pending_map);
+	kvfree(sbi->flight_map);
 	kvfree(sbi->snap_map);
 	kfree(sbi->snap_arg);
 	hfs_snap_mount_del(sbi);
@@ -104,6 +105,8 @@ static void hfs_free_sbi(struct super_block *sb)
 	hfs_codecs_put(sbi);
 	if (sbi->io)
 		hfs_io_put(sbi->io);
+	if (sbi->io_spare)
+		hfs_io_put(sbi->io_spare);
 	kfree(sbi);
 	sb->s_fs_info = NULL;
 }
@@ -187,6 +190,15 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 		kfree(sbi);
 		return NULL;
 	}
+	sbi->io_spare = kzalloc(sizeof(*sbi->io_spare), GFP_KERNEL);
+	if (!sbi->io_spare) {
+		kfree(sbi->io);
+		kfree(sbi);
+		return NULL;
+	}
+	init_waitqueue_head(&sbi->io_spare->wq);
+	refcount_set(&sbi->io_spare->ref, 1);
+	init_completion(&sbi->flight.done);
 	hfs_cc_init(sbi);
 	spin_lock_init(&sbi->zp_lock);
 	INIT_LIST_HEAD(&sbi->zp_free);
@@ -374,6 +386,7 @@ static int hfs_get_snap_tree(struct fs_context *fc)
 	sbi->snap_arg = kstrdup(fc->fs_private, GFP_KERNEL);
 	if (!sbi->snap_arg) {
 		hfs_io_put(sbi->io);
+		hfs_io_put(sbi->io_spare);
 		kfree(sbi);
 		return -ENOMEM;
 	}
@@ -445,6 +458,7 @@ static void hfs_free_fc(struct fs_context *fc)
 	kfree(fc->fs_private);
 	if (sbi) {				/* montaggio di snapshot non usato (gia' presente, o errore prima della sget) */
 		hfs_io_put(sbi->io);
+		hfs_io_put(sbi->io_spare);
 		kfree(sbi->snap_arg);
 		kfree(sbi);
 		fc->s_fs_info = NULL;

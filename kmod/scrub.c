@@ -248,7 +248,7 @@ static void walk(struct scrub *s, u64 blocknr, int level, int depth)
 		struct buffer_head *c = sb_find_get_block(s->sb, blk);
 
 		fresh = s->live && c && buffer_uptodate(c) &&
-			le64_to_cpu(((const struct hfs_node_header *)c->b_data)->gen) >= sbi->cur_gen;
+			le64_to_cpu(((const struct hfs_node_header *)c->b_data)->gen) > READ_ONCE(sbi->gen);
 		brelse(c);
 	}
 	if (fresh) {
