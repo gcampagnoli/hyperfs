@@ -108,15 +108,15 @@ public:
     }
 
     // ---- uso di un file. Falso: in memoria e sconosciuto (il chiamante puo' rifare la scansione).
-    bool touch(uint64_t ino, bool wrote, uint64_t end_off) {
+    bool touch(uint64_t ino, bool wrote, uint64_t end_off, uint32_t hits = 1) {
         if (parts_ == 1) {
             auto it = mem_.find(ino);
             if (it == mem_.end()) return false;
-            use(it->second, 1, wrote, end_off);
+            use(it->second, hits, wrote, end_off);
             return true;
         }
         auto& p = pending_[ino];
-        p.hits++; p.wrote |= wrote; p.end = std::max(p.end, end_off);
+        p.hits += hits; p.wrote |= wrote; p.end = std::max(p.end, end_off);
         return true;
     }
     void clear_pending() { pending_.clear(); }

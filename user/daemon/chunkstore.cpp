@@ -25,7 +25,15 @@ std::string hex(const Hash& h) {
 std::vector<uint8_t> read_whole(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("impossibile aprire " + path);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    // a blocchi grandi: ogni read() del demone e' un evento nell'anello del volume, e a blocchi di 8 KiB un file grande lo riempie
+    std::vector<uint8_t> out;
+    constexpr size_t kBlock = 1u << 20;
+    for (size_t n = 0;; ) {
+        out.resize(n + kBlock);
+        f.read((char*)out.data() + n, kBlock);
+        n += (size_t)f.gcount();
+        if (!f) { out.resize(n); return out; }
+    }
 }
 
 Recipe ChunkStore::add(std::span<const uint8_t> data, ArchiveStats& st) {

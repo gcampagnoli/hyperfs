@@ -185,7 +185,9 @@ public:
             cfg_.pol.idle_periods, cfg_.period_s, cfg_.max_mem_mb ? (std::to_string(cfg_.max_mem_mb) + " MiB").c_str() : "illimitata",
             res::max_dict_bytes(), res::module_param("cache_kb").value_or(-1), res::module_param("numa_replicas").value_or(-1));
         mem_.limit = (uint64_t)cfg_.max_mem_mb << 20;
-        files_.init = [](uint64_t, Tracked& t) {
+        th_.on_tick = [this] { tick(); };
+        files_.init = [this](uint64_t, Tracked& t) {
+            tick();
             struct stat sb;
             if (::lstat(t.path.c_str(), &sb) == 0) t.st.size = sb.st_size;
             t.st.kind = classify(t.path, head_of(t.path));
@@ -208,28 +210,27 @@ public:
         if (cfg_.archive == Mode::Apply || cfg_.restore == Mode::Apply)
             files_.for_each([&](uint64_t ino, Tracked& t) { sync_archived(ino, t); });
         ctl_.telemetry(true);
-        uint64_t since = ctl_.info().ev_next;
+        since_ = ctl_.info().ev_next;
+        following_ = true;
         auto t0 = std::chrono::steady_clock::now(), period_start = t0;
-        uint64_t last_ns = 0;
         log("avviato: %llu file noti, archivio=%s ripristino=%s gruppi=%s lancio=%s", (unsigned long long)files_.size(), mname(cfg_.archive), mname(cfg_.restore),
             mname(cfg_.groups), mname(cfg_.launch));
         while (!g_stop) {
-            uint64_t dropped = 0;
-            for (;;) {
-                auto v = ctl_.events(since, 1024, &dropped);
-                for (auto& e : v) { handle(e); last_ns = e.ns; }
-                if (v.size() < 1024) break;
-            }
-            if (dropped != dropped_) { log("attenzione: %llu eventi persi", (unsigned long long)(dropped - dropped_)); dropped_ = dropped; }
-            tracer_.expire(last_ns ? last_ns : 0);
+            drain();
+            apply_uses();
+            if (lost_ != dropped_) { log("attenzione: %llu eventi persi", (unsigned long long)(lost_ - dropped_)); dropped_ = lost_; }
+            tracer_.expire(last_ns_);
             auto now = std::chrono::steady_clock::now();
-            if (cfg_.launch != Mode::Off) maybe_launch(last_ns);
+            if (cfg_.launch != Mode::Off) maybe_launch(last_ns_);
             if (std::chrono::duration<double>(now - period_start).count() >= cfg_.period_s) { reload_budget(); end_of_period(); period_start = now; }
             if (cfg_.run_for_s > 0 && std::chrono::duration<double>(now - t0).count() >= cfg_.run_for_s) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         tracer_.expire(~0ULL >> 1);
         if (cfg_.launch != Mode::Off) maybe_launch(~0ULL >> 1);
+        drain();
+        apply_uses();
+        following_ = false;
         ctl_.telemetry(false);
         save_state();
         std::string per_phase;
@@ -287,6 +288,12 @@ private:
     ChunkStore store_;
     LaunchTracer tracer_;
     uint64_t dropped_ = 0;
+    struct Use { uint32_t hits = 0; bool wrote = false; uint64_t end = 0; };
+    std::unordered_map<uint64_t, Use> used_;                 // usi visti e non ancora riportati nella tabella
+    uint64_t since_ = 0, lost_ = 0, last_ns_ = 0;
+    unsigned ticks_ = 0;
+    std::chrono::steady_clock::time_point last_drain_{};
+    bool following_ = false;                                 // telemetria attiva
     // dedup degli incomprimibili: impronte dei candidati e chunk gia' nel volume
     struct DD { ChunkDigest d; uint64_t size = 0; int64_t mtime = 0; };
     std::map<uint64_t, DD> dd_;
@@ -327,17 +334,43 @@ private:
         files_.end_scan(prune);
     }
 
-    void handle(const hfs_event& e) {
-        if (e.pid == (uint32_t)getpid()) return;       // le letture del demone stesso non sono uso del file
-        tracer_.feed(e);
-        if (e.type == HFS_EV_OPEN || e.type == HFS_EV_OPEN_EXEC || e.type == HFS_EV_MMAP_EXEC || e.type == HFS_EV_READ || e.type == HFS_EV_WRITE) {
-            const bool wrote = e.type == HFS_EV_WRITE;      // aprire, leggere, scrivere, eseguire o mappare: tutto e' uso
-            if (files_.touch(e.ino, wrote, e.off + e.len)) return;
-            auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration<double>(now - last_scan_).count() < 1.0) return;     // al piu' una scansione al secondo
-            scan();
-            files_.touch(e.ino, wrote, e.off + e.len);
+    // L'anello del kernel ha solo HFS_RING_ENTRIES voci e ci finiscono anche le letture del demone: va svuotato pure durante
+    // il lavoro di fine periodo, altrimenti gli eventi delle applicazioni si perdono. drain() non tocca la tabella dei file
+    // (si puo' chiamare mentre la si percorre): accumula gli usi, al piu' una voce per file, che apply_uses() applica dopo.
+    void drain() {
+        uint64_t dropped = lost_;
+        for (;;) {
+            auto v = ctl_.events(since_, 1024, &dropped);
+            for (auto& e : v) {
+                last_ns_ = e.ns;
+                if (e.pid == (uint32_t)getpid()) continue;      // le letture del demone stesso non sono uso del file
+                tracer_.feed(e);
+                if (e.type != HFS_EV_OPEN && e.type != HFS_EV_OPEN_EXEC && e.type != HFS_EV_MMAP_EXEC && e.type != HFS_EV_READ && e.type != HFS_EV_WRITE) continue;
+                Use& u = used_[e.ino];                          // aprire, leggere, scrivere, eseguire o mappare: tutto e' uso
+                u.hits++; u.wrote |= e.type == HFS_EV_WRITE; u.end = std::max<uint64_t>(u.end, e.off + e.len);
+            }
+            if (v.size() < 1024) break;
         }
+        lost_ = dropped;
+        ticks_ = 0; last_drain_ = std::chrono::steady_clock::now();
+    }
+
+    // Da chiamare fra un file (o un lotto) e il successivo: svuota l'anello ogni 32 chiamate o ogni 10 ms.
+    void tick() {
+        if (!following_) return;
+        if (++ticks_ >= 32 || std::chrono::steady_clock::now() - last_drain_ >= std::chrono::milliseconds(10)) drain();
+    }
+
+    void apply_uses() {
+        if (used_.empty()) return;
+        std::unordered_map<uint64_t, Use> now_used;
+        now_used.swap(used_);                                   // scan() qui sotto puo' richiamare drain()
+        std::vector<std::pair<uint64_t, Use>> unknown;
+        for (auto& [ino, u] : now_used)
+            if (!files_.touch(ino, u.wrote, u.end, u.hits)) unknown.emplace_back(ino, u);
+        if (unknown.empty() || std::chrono::duration<double>(std::chrono::steady_clock::now() - last_scan_).count() < 1.0) return;     // al piu' una scansione al secondo
+        scan();
+        for (auto& [ino, u] : unknown) files_.touch(ino, u.wrote, u.end, u.hits);
     }
 
     // Con archivio reale lo stato vero e' nel kernel: la foglia PACKED. Un'applicazione che scrive un file archiviato lo
@@ -507,6 +540,7 @@ private:
                 auto& s = t.st;
                 bool kind_ok = s.kind == Kind::Mail || s.kind == Kind::Other || s.kind == Kind::Elf;
                 // prossimo ad essere archiviato: inattivo da idle_periods-1 periodi (questo e' il periodo che manca)
+                tick();
                 if (items.size() >= max_items || s.archived || t.no_pack || !kind_ok || s.cooldown > 1 || s.cur_hits || s.size < cfg_.pol.min_size || s.size > (16u << 20)) return;
                 if (s.idle + 1 < cfg_.pol.idle_periods) return;
                 auto h = head_of(t.path);
@@ -938,7 +972,7 @@ private:
             std::vector<std::vector<uint8_t>> grp;
             uint64_t used = 0, quota = mem_.share(32ull << 20, 1, 4);       // campione del gruppo per addestramento e verifica
             for (size_t i = 0; i < mail_inos.size() && used < quota; i++)
-                if (part[i] == gi) try { grp.push_back(read_whole(mail_paths[i])); used += grp.back().size(); } catch (const std::exception&) {}
+                if (part[i] == gi) try { tick(); grp.push_back(read_whole(mail_paths[i])); used += grp.back().size(); } catch (const std::exception&) {}
             if (grp.empty()) continue;
             auto r = train_and_eval(gi, grp);
             log("SIMULA dizionario gruppo %d: %zu file, guadagno sul campione di valutazione %.1f%% -> %s", gi, r.files, 100 * r.gain(), r.accepted ? "accettato" : "scartato");

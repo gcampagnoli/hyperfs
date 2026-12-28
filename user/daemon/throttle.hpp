@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -38,6 +39,7 @@ public:
 
     // Da chiamare fra un lotto di lavoro e il successivo.
     void checkpoint() {
+        if (on_tick) on_tick();             // chiamata a ogni lotto, anche senza cortesia
         if (!on_) return;
         auto t0 = Clock::now();
         if (!busy()) { in_episode_ = false; return; }
@@ -49,11 +51,13 @@ public:
         while (std::chrono::duration<double>(Clock::now() - t0).count() < max_wait_s_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             suspended_ms_ += 50;
+            if (on_tick) on_tick();
             if (!busy()) { if (verbose_) { printf("hyperfsd: RIPRESO t=%llu\n", (unsigned long long)mono_ns()); fflush(stdout); } in_episode_ = false; return; }
         }
         // limite di attesa raggiunto: lascia passare un lotto
     }
 
+    std::function<void()> on_tick;
     static uint64_t mono_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     uint64_t episodes() const { return episodes_; }
     uint64_t suspended_ms() const { return suspended_ms_; }
