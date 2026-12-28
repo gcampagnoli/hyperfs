@@ -119,6 +119,7 @@ static void hfs_put_super(struct super_block *sb)
 	cancel_delayed_work_sync(&HFS_SB(sb)->win_work);
 	hfs_win_save(sb);			/* lo smontaggio e' l'ultimo momento di riposo */
 	hfs_seal_flush(sb, false);		/* resta qualcosa solo dopo un abort: si sganciano i buffer */
+	hfs_ncache_release(sb);
 	hfs_free_sbi(sb);
 }
 
@@ -136,8 +137,10 @@ static void hfs_kill_sb(struct super_block *sb)
 		}
 		free_anon_bdev(dev);
 	} else {
-		if (sbi && !sb->s_root)		/* montaggio fallito: put_super non passera' */
+		if (sbi && !sb->s_root) {	/* montaggio fallito: put_super non passera' */
 			hfs_seal_flush(sb, false);
+			hfs_ncache_release(sb);
+		}
 		kill_block_super(sb);
 	}
 	hfs_free_sbi(sb);	/* montaggio fallito: put_super non e' stato chiamato */
@@ -261,6 +264,7 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		errorf(fc, "hyperfs: impossibile usare blocchi da 4 KiB");
 		return -EINVAL;
 	}
+	hfs_ncache_init(sb);
 	if (hfs_read_super(sb, &disk)) {
 		errorf(fc, "hyperfs: superblocco non valido");
 		return -EINVAL;

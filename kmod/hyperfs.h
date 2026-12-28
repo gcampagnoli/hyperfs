@@ -69,6 +69,9 @@ struct hfs_flight {
 	struct hfs_super_block sb;		/* il superblocco da scrivere, fotografato alla chiusura */
 };
 
+#define HFS_NCACHE_BITS		12	/* 4096 nodi, al massimo 16 MiB tenuti in memoria */
+#define HFS_NCACHE_LOCKS	64
+
 struct hfs_sb_info {
 	struct hfs_tuner rd_win, wr_win;
 	struct delayed_work win_work;		/* salva le finestre quando il volume e' fermo */
@@ -99,6 +102,8 @@ struct hfs_sb_info {
 	struct llist_head reclaim_list;
 	struct delayed_work reclaim_work;
 	atomic_t reclaim_pending;
+	atomic_t reclaim_urgent;	/* qualcuno aspetta la coda */
+	unsigned long reclaim_first, reclaim_last;	/* jiffies */
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
@@ -141,6 +146,8 @@ struct hfs_sb_info {
 	struct xarray mirrors;			/* blocco primario -> copia */
 	struct xarray dup_new;			/* nodi nuovi della transazione: copie da scrivere al commit */
 	struct xarray unsealed;			/* lazy_seal: nodi col checksum da calcolare al commit */
+	struct buffer_head **nodes_cache;	/* nodi dell'albero gia' letti (parametro node_cache), o NULL */
+	spinlock_t nodes_lock[HFS_NCACHE_LOCKS];
 	u32 nunsealed;
 	u64 snap_table_m;			/* copia della tabella snapshot (0 = nessuna) */
 	atomic64_t st_repaired;			/* nodi riparati dalla copia */
@@ -354,6 +361,8 @@ int hfs_packed_read_folio(struct inode *inode, struct folio *folio);	/* folio bl
 #define HFS_MEDIA_SSD 2
 /* snapshot (snap.c) */
 int hfs_snap_load(struct super_block *sb);			/* legge la tabella dal superblocco */
+void hfs_ncache_init(struct super_block *sb);
+void hfs_ncache_release(struct super_block *sb);			/* prima che il dispositivo si chiuda */
 int hfs_snap_prepare(struct super_block *sb);			/* al montaggio rw: snap_map e blocchi degli snapshot */
 long hfs_snap_ioctl(struct super_block *sb, unsigned int cmd, void __user *arg);
 int hfs_snap_select(struct super_block *sb, const char *arg);	/* montaggio di uno snapshot: sceglie la radice */

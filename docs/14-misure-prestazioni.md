@@ -55,7 +55,23 @@ verificati, `fsck` pulito dopo ogni corsa su HyperFS. Dati grezzi: `runs/full/re
 - Alcune prove sui file piccoli oscillano fino al 40-60% fra ripetizioni.
 - KASAN/lockdep: solo un carico ridotto a 8 thread, in emulazione, senza segnalazioni.
 
-## Cancellazione differita (parametro `lazy_delete`, predefinito spento)
+## Cancellazione differita (parametro `lazy_delete`, predefinito acceso dal 28-12-2026)
+
+Dal 28-12-2026 il lavoro in background aspetta che le cancellazioni si fermino (50 ms di quiete); parte lo stesso con
+la coda a meta' (32768 inode) o dopo 5 secondi. `sync`, smontaggio e spazio esaurito la svuotano subito. Lo spazio dei
+file cancellati torna quindi libero con un ritardo.
+
+`unlink` al ritorno delle chiamate, VM su file immagine, 32 vCPU, 64000 file, mediane di 3 (op/s):
+
+| thread | spento | acceso | acceso + `node_cache=1` |
+|---:|---:|---:|---:|
+| 1 | 70633 | 88812 | 107639 |
+| 8 | 59302 | 88712 | 123966 |
+| 32 | 59895 | 89003 | 115269 |
+
+Contando anche `syncfs`, a 32 thread: 59037, 65721, 95009.
+
+Le misure che seguono sono precedenti, con il lavoro avviato dopo 50 ms senza aspettare.
 
 Stesso modulo, parametro spento/acceso, 3 ripetizioni per punto, 18 esecuzioni tutte ok con fsck pulito.
 Mediane in operazioni/s (min-max). "ritorno" = prima di syncfs; l'altra riga include syncfs e svuotamento della coda.

@@ -8,6 +8,7 @@
  * Ogni nodo viene "sigillato" (checksum ricalcolato, buffer sporco) dopo ogni modifica, cosi'
  * che qualunque nodo in cache o su disco abbia sempre un checksum valido.
  */
+#include <linux/hash.h>
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include "hyperfs.h"
@@ -132,6 +133,80 @@ module_param(verify_once, bool, 0644);
 MODULE_PARM_DESC(verify_once, "checksum dei nodi solo alla prima lettura (predefinito: no)");
 
 
+/*
+ * Parametro node_cache (spento di default, letto al montaggio): i buffer dei nodi letti si tengono in una tabella, cosi'
+ * ritrovarli non passa dalla cache dei buffer del kernel. Il contenuto e' lo stesso buffer: cambia solo il costo della
+ * ricerca, che si paga con tree_lock preso. Il checksum si controlla come senza la tabella.
+ */
+static bool node_cache;
+module_param(node_cache, bool, 0644);
+MODULE_PARM_DESC(node_cache, "tiene i buffer dei nodi gia' letti, vale dal montaggio successivo (predefinito: no)");
+
+void hfs_ncache_init(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	int i;
+
+	for (i = 0; i < HFS_NCACHE_LOCKS; i++)
+		spin_lock_init(&sbi->nodes_lock[i]);
+	if (READ_ONCE(node_cache))	/* se manca la memoria si va avanti senza */
+		sbi->nodes_cache = kvcalloc(1 << HFS_NCACHE_BITS, sizeof(*sbi->nodes_cache), GFP_KERNEL);
+}
+
+void hfs_ncache_release(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	u32 i;
+
+	if (!sbi->nodes_cache)
+		return;
+	for (i = 0; i < 1 << HFS_NCACHE_BITS; i++)
+		brelse(sbi->nodes_cache[i]);
+	kvfree(sbi->nodes_cache);
+	sbi->nodes_cache = NULL;
+}
+
+/* mette bh (o niente) nel posto di blocknr e lascia andare quello che c'era */
+static void ncache_put(struct hfs_sb_info *sbi, u64 blocknr, struct buffer_head *bh)
+{
+	u32 slot = hash_64(blocknr, HFS_NCACHE_BITS);
+	spinlock_t *lock = &sbi->nodes_lock[slot % HFS_NCACHE_LOCKS];
+	struct buffer_head *old;
+
+	if (bh)
+		get_bh(bh);
+	spin_lock(lock);
+	old = sbi->nodes_cache[slot];
+	sbi->nodes_cache[slot] = bh;
+	spin_unlock(lock);
+	brelse(old);
+}
+
+static struct buffer_head *node_bread(struct super_block *sb, u64 blocknr)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct buffer_head *bh;
+	spinlock_t *lock;
+	u32 slot;
+
+	if (!sbi->nodes_cache)
+		return sb_bread(sb, blocknr);
+	slot = hash_64(blocknr, HFS_NCACHE_BITS);
+	lock = &sbi->nodes_lock[slot % HFS_NCACHE_LOCKS];
+	spin_lock(lock);
+	bh = sbi->nodes_cache[slot];
+	if (bh && bh->b_blocknr == blocknr && buffer_mapped(bh) && buffer_uptodate(bh)) {
+		get_bh(bh);
+		spin_unlock(lock);
+		return bh;
+	}
+	spin_unlock(lock);
+	bh = sb_bread(sb, blocknr);
+	if (bh)
+		ncache_put(sbi, blocknr, bh);
+	return bh;
+}
+
 /* Legge un nodo (bref) e ne verifica magic, posizione, checksum, livello e numero di elementi. */
 struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_level)
 {
@@ -152,7 +227,7 @@ struct buffer_head *hfs_read_node(struct super_block *sb, u64 blocknr, int want_
 	if (!mirror && sbi->dup)
 		mirror = HFS_BREF_MIRROR(hfs_node_ref(sbi, blocknr));
 again:
-	bh = sb_bread(sb, blocknr);
+	bh = node_bread(sb, blocknr);
 	if (!bh) {
 		if (mirror && !tried && !repair_node(sb, blocknr, mirror, want_level)) {
 			tried = true;
@@ -172,6 +247,8 @@ again:
 	    HDR_SZ + (u64)n * (h->level ? sizeof(struct hfs_node_ptr) : sizeof(struct hfs_leaf_item)) > HFS_BLOCK_SIZE ||
 	    n == 0) {
 		clear_buffer_hfs_verified(bh);
+		if (HFS_SB(sb)->nodes_cache)
+			ncache_put(HFS_SB(sb), blocknr, NULL);
 		brelse(bh);
 		if (mirror && !tried && !repair_node(sb, blocknr, mirror, want_level)) {
 			tried = true;

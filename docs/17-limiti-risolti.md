@@ -51,7 +51,7 @@ Resta da fare, e non è stato fatto:
 - **Lock per nodo** o gruppi di allocazione: riscrittura di `btree.c` e dell'allocatore. btrfs, che li ha, sulle
   cancellazioni concorrenti non scala comunque (vedi `14-misure-prestazioni.md`).
 - `verify_once` rende molto ma resta spento: una corruzione in RAM di un nodo già letto non si vedrebbe.
-- `lazy_delete` resta spento: cambia quando lo spazio torna libero.
+- `lazy_delete` e' acceso di default dal 28-12-2026: lo spazio dei file cancellati torna libero con un ritardo.
 
 ## Scrittura parziale nei file PACKED
 
