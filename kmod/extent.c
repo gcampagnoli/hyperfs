@@ -146,7 +146,8 @@ int hfs_map_block(struct super_block *sb, struct inode *inode, u64 lblk, u64 phy
 		u64 r = e.nblk - i - 1;			/* blocchi a destra */
 		struct ext l = e, m, rt;
 
-		ret = del_ext(sb, ino, e.lblk);
+		/* sinistra o parte nuova hanno la chiave di e e la riscrivono; solo un prealloc va tolto prima */
+		ret = e.pre ? del_ext(sb, ino, e.lblk) : 0;
 		if (ret)
 			goto out;
 		m = (struct ext){ .lblk = lblk, .nblk = 1, .phys = phys, .cs = &crc };
@@ -221,7 +222,7 @@ int hfs_map_blocks(struct super_block *sb, struct inode *inode, u64 lblk, u64 ph
 
 			k = min_t(u64, k, e.nblk - i);
 			r = e.nblk - i - k;
-			ret = del_ext(sb, ino, e.lblk);
+			ret = e.pre ? del_ext(sb, ino, e.lblk) : 0;	/* stessa chiave: si riscrive */
 			if (ret)
 				goto out;
 			m = (struct ext){ .lblk = lblk, .nblk = k, .phys = phys, .cs = crc };

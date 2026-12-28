@@ -55,6 +55,23 @@ verificati, `fsck` pulito dopo ogni corsa su HyperFS. Dati grezzi: `runs/full/re
 - Alcune prove sui file piccoli oscillano fino al 40-60% fra ripetizioni.
 - KASAN/lockdep: solo un carico ridotto a 8 thread, in emulazione, senza segnalazioni.
 
+## Scrittura: una sola discesa per voce e `node_cache` di default (29-12-2026)
+
+Una voce dell'albero si riscrive con una sola discesa anche se cambia dimensione o non c'era; una sovrascrittura non
+cancella e reinserisce piu' le voci dell'estensione. `node_cache` e' acceso di default.
+
+VM su file immagine, 32 vCPU, 8 GiB, 32 thread, mediane di 3 (op/s). "prima" e' `eb11149`.
+
+| prova | prima | dopo | ext4 |
+|---|---:|---:|---:|
+| scrittura casuale 4K | 22296 | 41678 | 58111 |
+| creazione | 15693 | 24580 | 62525 |
+| creazione in cartella comune | 20253 | 27043 | 29861 |
+| `append` + `fdatasync` | 1486 | 2028 | 3326 |
+| cancellazione | 65721 | 85290 | 305078 |
+
+Passano le 57 prove in VM sul kernel normale e su quello di debug.
+
 ## Cancellazione differita (parametro `lazy_delete`, predefinito acceso dal 28-12-2026)
 
 Dal 28-12-2026 il lavoro in background aspetta che le cancellazioni si fermino (50 ms di quiete); parte lo stesso con

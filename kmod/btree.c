@@ -134,13 +134,13 @@ MODULE_PARM_DESC(verify_once, "checksum dei nodi solo alla prima lettura (predef
 
 
 /*
- * Parametro node_cache (spento di default, letto al montaggio): i buffer dei nodi letti si tengono in una tabella, cosi'
+ * Parametro node_cache (acceso di default, letto al montaggio): i buffer dei nodi letti si tengono in una tabella, cosi'
  * ritrovarli non passa dalla cache dei buffer del kernel. Il contenuto e' lo stesso buffer: cambia solo il costo della
  * ricerca, che si paga con tree_lock preso. Il checksum si controlla come senza la tabella.
  */
-static bool node_cache;
+static bool node_cache = true;
 module_param(node_cache, bool, 0644);
-MODULE_PARM_DESC(node_cache, "tiene i buffer dei nodi gia' letti, vale dal montaggio successivo (predefinito: no)");
+MODULE_PARM_DESC(node_cache, "tiene i buffer dei nodi gia' letti, vale dal montaggio successivo (predefinito: si)");
 
 void hfs_ncache_init(struct super_block *sb)
 {
@@ -1037,39 +1037,72 @@ out:
 	return ret;
 }
 
-int hfs_item_update(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)
+/*
+ * Scrive l'elemento con una sola discesa quando sta nella foglia: stessa dimensione (sul posto), dimensione diversa
+ * (tolto e rimesso nella stessa posizione) o, con create, elemento nuovo. Se non ci sta si passa da cancellazione e
+ * inserimento, che dividono la foglia.
+ */
+static int item_put(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len, bool create)
 {
 	struct hfs_cursor c;
-	int ret;
+	struct hfs_leaf_item *it = NULL;
+	struct buffer_head *bh;
+	int ret, have = 0;
+	bool found;
+	u32 pos;
 
+	if (len > HFS_MAX_ITEM_DATA)
+		return -EINVAL;
 	hfs_cursor_init(&c, sb);
 	ret = cow_seek(&c, key, 0);
 	if (ret)
 		return ret;
-	if (c.idx[0] < node_nritems(c.bh[0]) && !hfs_key_cmp(&leaf_item(c.bh[0], c.idx[0])->key, key)) {
-		struct hfs_leaf_item *it = leaf_item(c.bh[0], c.idx[0]);
-
+	bh = c.bh[0];
+	pos = c.idx[0];
+	found = pos < node_nritems(bh) && !hfs_key_cmp(&leaf_item(bh, pos)->key, key);
+	if (!found && !create) {
+		hfs_cursor_release(&c);
+		return -ENOENT;
+	}
+	if (found) {
+		it = leaf_item(bh, pos);
 		if (le32_to_cpu(it->data_size) == len) {
-			memcpy(c.bh[0]->b_data + le32_to_cpu(it->data_off), data, len);
-			hfs_seal(sb, c.bh[0]);
+			memcpy(bh->b_data + le32_to_cpu(it->data_off), data, len);
+			goto done;
+		}
+		have = le32_to_cpu(it->data_size) + sizeof(*it);
+	}
+	if (leaf_free(bh) + have >= (int)(len + sizeof(*it))) {
+		if (found)
+			leaf_delete(bh, pos);
+		leaf_insert(bh, pos, key, data, len);
+		if (!found && pos == 0) {
+			hfs_seal(sb, bh);
+			update_first_keys(&c, 0);
 			hfs_cursor_release(&c);
 			return 0;
 		}
-		hfs_cursor_release(&c);
+		goto done;
+	}
+	hfs_cursor_release(&c);
+	if (found) {
 		ret = hfs_item_delete(sb, key);
 		if (ret)
 			return ret;
-		return hfs_item_insert(sb, key, data, len);
 	}
+	return hfs_item_insert(sb, key, data, len);
+done:
+	hfs_seal(sb, bh);
 	hfs_cursor_release(&c);
-	return -ENOENT;
+	return 0;
+}
+
+int hfs_item_update(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)
+{
+	return item_put(sb, key, data, len, false);
 }
 
 int hfs_item_replace(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)
 {
-	int ret = hfs_item_update(sb, key, data, len);
-
-	if (ret == -ENOENT)
-		return hfs_item_insert(sb, key, data, len);
-	return ret;
+	return item_put(sb, key, data, len, true);
 }
