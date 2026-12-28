@@ -8,6 +8,8 @@ echo 3 > /proc/sys/kernel/printk 2>/dev/null
 RES=FAIL
 trap 'echo "HYPERFS_TEST_RESULT=$RES"; poweroff -f' EXIT
 fail() { echo "FALLITO: $*"; exit 1; }
+# aspetta che la condizione ($2...) sia vera, al massimo $1 secondi: su un kernel di debug i tempi si allungano di molto
+attendi() { _n=$1; shift; while [ $_n -gt 0 ]; do eval "$*" && return 0; sleep 1; _n=$((_n-1)); done; return 1; }
 insmod /hyperfs.ko && mount -t hyperfs /dev/vda /mnt || fail mount
 echo "PASSO 1: ${NFILES:=40000} file piccoli, 160 MiB di contenuti, un file che ripete 100 volte lo stesso blocco di 512 KiB"
 mkdir -p /mnt/small /mnt/blob /mnt/big
@@ -46,13 +48,17 @@ echo 3 > /proc/sys/vm/drop_caches
 echo "PASSO 4: risultato parziale per memoria, poi piu' memoria senza riavviare il demone"
 for i in 1 2 3; do cat /tmp/u > /mnt/big/c$i; /hyperfs-ctl /mnt pack /mnt/big/c$i || fail "pack c$i"; done; sync
 echo 1 > /tmp/tetto
-/hyperfsd run /mnt --period 2 --run-for 40 --idle-periods 2 --min-size 10000000 --window 4 --restore off --launch off --throttle off --archive apply \
+/hyperfsd run /mnt --period 2 --run-for 600 --idle-periods 2 --min-size 10000000 --window 4 --restore off --launch off --throttle off --archive apply \
   --groups off --compact off --dict-train off --dedup off --treelayout off --seqdedup sim --seq-batch-refs 200 --max-mem-file /tmp/tetto > /tmp/r.log 2>&1 &
-p=$!; sleep 14
+p=$!
+attendi 120 'grep -q PARZIALE /tmp/r.log'
+sleep 12   # sei periodi: i tentativi devono diradarsi
 grep -q "PARZIALE" /tmp/r.log || { cut -c1-220 /tmp/r.log | grep -v SIMULA.archivia | head -30 | sed "s/^/D| r: /"; fail "con 1 MiB di tetto atteso un risultato parziale"; }
 N1=$(grep -c "SIMULA dedup gerarchica" /tmp/r.log)
 echo 512 > /tmp/tetto
-wait $p || fail "demone uscito con errore"
+attendi 180 'grep "SIMULA dedup gerarchica" /tmp/r.log | tail -1 | grep -vq PARZIALE'
+sleep 20   # la passata completa non deve ripetersi
+kill -TERM $p; wait $p || fail "demone uscito con errore"
 grep -E 'tetto di memoria ora|SIMULA dedup|incompleta' /tmp/r.log | cut -c1-260 | sed 's/^/D| ripresa: /' | tail -6
 N2=$(grep -c "SIMULA dedup gerarchica" /tmp/r.log)
 echo "INFO simulazioni prima=$N1 dopo=$N2"
@@ -66,13 +72,15 @@ echo "PASSO 5: stato dei file a fette (16 MiB): archiviazione, ripristino, file 
 rm -f /mnt/big/grande /mnt/big/c? /mnt/blob/b*
 mkdir /mnt/arch; i=1; while [ $i -le 300 ]; do (echo "messaggio $i"; head -c 20000 /tmp/u) > /mnt/arch/f$i; i=$((i+1)); done; sync
 (cd /mnt/arch && sha256sum f1 f2 f3 f299) > /tmp/sum
-/hyperfsd run /mnt --period 4 --run-for 90 --idle-periods 2 --min-size 10000 --window 4 --restore-hits 2 --max-mem 16 --launch off --throttle off \
+/hyperfsd run /mnt --period 4 --run-for 600 --idle-periods 2 --min-size 10000 --window 4 --restore-hits 2 --max-mem 16 --launch off --throttle off \
   --archive apply --restore apply $OFF --state /tmp/stato > /tmp/s.log 2>&1 &
 p=$!
-w=0; while [ $(grep -c "ARCHIVIATO /mnt/arch/f" /tmp/s.log) -lt 300 ] && [ $w -lt 60 ]; do sleep 1; w=$((w+1)); done
+attendi 180 '[ $(grep -c "ARCHIVIATO /mnt/arch/f" /tmp/s.log) -ge 300 ]'
 (echo nuovo; head -c 20000 /tmp/u) > /mnt/arch/nuovo; rm /mnt/arch/f300
-for i in 1 2 3 4; do echo 3 > /proc/sys/vm/drop_caches; cat /mnt/arch/f1 > /dev/null; sleep 1; done
-wait $p || fail "demone a fette uscito con errore"
+# si rilegge f1 finche' il demone lo ripristina: sotto carico fanotify puo' perdere eventi
+i=0; while [ $i -lt 60 ] && ! grep -q "RIPRISTINATO /mnt/arch/f1 " /tmp/s.log; do echo 3 > /proc/sys/vm/drop_caches; cat /mnt/arch/f1 > /dev/null; sleep 2; i=$((i+1)); done
+attendi 120 'grep -q "ARCHIVIATO /mnt/arch/nuovo" /tmp/s.log'
+kill -TERM $p; wait $p || fail "demone a fette uscito con errore"
 grep -E 'memoria|fette|RINVIATO|RIPRISTINATO|arch/nuovo' /tmp/s.log | cut -c1-200 | sed 's/^/D| fette: /' | head -12
 grep -q "fette su disco" /tmp/s.log || fail "lo stato doveva andare a fette"
 A=$(grep -c "ARCHIVIATO /mnt/arch/f" /tmp/s.log); U=$(grep "ARCHIVIATO /mnt/arch/f" /tmp/s.log | awk '{print $3}' | sort -u | wc -l)

@@ -6,6 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); TOP=$HERE/../..
 W=${1:?uso}; CORPUS=${2:?uso}
 KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}; KO=${KO:-$TOP/kmod/hyperfs.ko}
 KVMOPT=${KVMOPT:--enable-kvm -cpu host}; HFS=${HFS:-$TOP/user/build}; BB=$(command -v busybox)
+[ -d "$CORPUS/u01" ] && [ -d "$CORPUS/u07" ] || { echo ">>> corpus non adatto: serve la cartella rappresentativo/ di tools/f6/gen_corpus.py (caselle u01..u07)" >&2; exit 2; }
 rm -rf "$W"; mkdir -p "$W/initrd"/{bin,sbin,proc,sys,dev,tmp,mnt}
 "$HFS/hyperfs-import" ${MKFSARGS:-} --slack-mb ${SLACK_MB:-200} "$CORPUS" "$W/c.img" | tail -1
 cp "$BB" "$W/initrd/bin/busybox"; cp "$KO" "$W/initrd/hyperfs.ko"; cp "$HFS/hyperfs-ctl" "$HFS/hyperfs-dictstat" "$HFS/hyperfsd" "$W/initrd/"

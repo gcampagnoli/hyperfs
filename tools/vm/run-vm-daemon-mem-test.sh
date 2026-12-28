@@ -13,7 +13,7 @@ for b in "$BB" "$HFS/hyperfsd" "$HFS/hyperfs-ctl"; do for l in $(ldd "$b" 2>/dev
 cp "${PRIMA:-$HFS/hyperfsd}" "$W/initrd/hyperfsd.prima"
 install -m755 "$HERE/guest-daemon-mem-init.sh" "$W/initrd/init"
 ( cd "$W/initrd" && find . | cpio -o -H newc --quiet | gzip -1 > "$W/initrd.img" )
-timeout 900 qemu-system-x86_64 $KVMOPT -smp 2 -m 2G -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.img" \
+timeout 1800 qemu-system-x86_64 $KVMOPT -smp 2 -m 2G -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.img" \
   -append "console=ttyS0 panic=-1 loglevel=5 rdinit=/init" -drive file="$W/d.img",if=virtio,format=raw -display none \
   -serial mon:stdio 2>&1 | tr -d '\r' > "$W/vm.log" || true
 grep -aE '^(PASSO|MEM|D\||INFO|FALLITO|HYPERFS)|BUG:|KASAN' "$W/vm.log" | cut -c1-220

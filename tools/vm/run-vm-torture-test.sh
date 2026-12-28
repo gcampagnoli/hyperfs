@@ -6,6 +6,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); TOP=$(cd "$HERE/../.." && pwd)
 MODE=${1:?uso: run-vm-torture-test.sh crash|durata <cartella>}; W=${2:?manca la cartella di lavoro}
+case $MODE in crash|durata) ;; *) echo "uso: run-vm-torture-test.sh crash|durata <cartella>" >&2; exit 2;; esac   # prima del rm -rf di $W
 SEED=${SEED:-1}; EPOCHS=${EPOCHS:-30}; OPS=${OPS:-60}; FILL=${FILL:-0}; DAEMON=${DAEMON:-0}
 SAMPLES=${SAMPLES:-60}; KEEP=${KEEP:-6}; SECONDS_RUN=${SECONDS_RUN:-259200}; EVERY=${EVERY:-200}
 KVER=${KVER:-$(uname -r)}; KERNEL=${KERNEL:-/boot/vmlinuz-$KVER}; KO=${KO:-$TOP/kmod/hyperfs.ko}
