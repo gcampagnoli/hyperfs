@@ -189,8 +189,7 @@ public:
         files_.init = [this](uint64_t, Tracked& t) {
             tick();
             struct stat sb;
-            if (::lstat(t.path.c_str(), &sb) == 0) t.st.size = sb.st_size;
-            t.st.kind = classify(t.path, head_of(t.path));
+            if (::lstat(t.path.c_str(), &sb) == 0) { t.st.size = sb.st_size; classify_file(t, sb); }
         };
         files_.drop = [this](Tracked& t) { if (t.has_recipe) { store_.release(t.recipe); t.has_recipe = false; } };
         {
@@ -315,6 +314,23 @@ private:
         va_list a; va_start(a, fmt);
         fputs("hyperfsd: ", stdout); vprintf(fmt, a); fputc('\n', stdout); fflush(stdout);
         va_end(a);
+    }
+
+    // Classifica il file dall'intestazione, ma solo se e' cambiato dall'ultima lettura: rileggerli tutti a ogni periodo costa
+    // tempo, accessi al disco ed eventi nell'anello. La firma usa la ctime (cambia a ogni scrittura o rinomina e non si puo'
+    // riportare indietro) e il percorso (la classe dipende anche dal nome).
+    void classify_file(Tracked& t, const struct stat& sb) {
+        uint64_t sig = 1469598103934665603ULL;
+        for (uint64_t v : {(uint64_t)sb.st_size, (uint64_t)sb.st_mtim.tv_sec, (uint64_t)sb.st_mtim.tv_nsec, (uint64_t)sb.st_ctim.tv_sec,
+                           (uint64_t)sb.st_ctim.tv_nsec, (uint64_t)std::hash<std::string>{}(t.path)})
+            sig = (sig ^ v) * 1099511628211ULL;
+        if (!sig) sig = 1;
+        if (sig == t.class_sig) return;
+        const auto head = head_of(t.path);
+        const Kind nk = classify(t.path, head);
+        // un contenuto risultato incomprimibile al campionamento resta tale finche' il file non cambia dimensione
+        if (!(t.st.kind == Kind::Compressed && nk == Kind::Other && t.incompressible_size == (uint64_t)sb.st_size)) t.st.kind = nk;
+        t.class_sig = head.empty() && sb.st_size ? 0 : sig;       // intestazione non letta: si riprova
     }
 
     // Scoperta dei file. prune: toglie le voci dei file che non ci sono piu'.
@@ -676,11 +692,7 @@ private:
             struct stat sb;
             if (::lstat(t.path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
                 t.st.size = sb.st_size;
-                if (!t.st.archived && t.st.kind != Kind::Hot) {
-                    Kind nk = classify(t.path, head_of(t.path));
-                    // un contenuto risultato incomprimibile al campionamento resta tale finche' il file non cambia dimensione
-                    if (!(t.st.kind == Kind::Compressed && nk == Kind::Other && t.incompressible_size == t.st.size)) t.st.kind = nk;
-                }
+                if (!t.st.archived && t.st.kind != Kind::Hot) classify_file(t, sb);
             }
             Decision d = end_period(t.st, cfg_.pol);
             // gli MP3 inattivi vanno alla loro via (tutti insieme, dopo il giro); zstd non li ridurrebbe

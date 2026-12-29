@@ -2,7 +2,9 @@
 #include <blake3.h>
 #include <zstd.h>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 
 namespace hfs {
 
@@ -25,15 +27,18 @@ std::string hex(const Hash& h) {
 std::vector<uint8_t> read_whole(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("impossibile aprire " + path);
-    // a blocchi grandi: ogni read() del demone e' un evento nell'anello del volume, e a blocchi di 8 KiB un file grande lo riempie
+    // a blocchi grandi: ogni read() del demone e' un evento nell'anello del volume, e a blocchi di 8 KiB un file grande lo riempie.
+    // Si riserva la dimensione del file e non di piu': chi raggruppa tiene in memoria il contenuto di migliaia di file.
     std::vector<uint8_t> out;
+    std::error_code ec;
+    if (auto size = std::filesystem::file_size(path, ec); !ec) out.reserve(size);
     constexpr size_t kBlock = 1u << 20;
-    for (size_t n = 0;; ) {
-        out.resize(n + kBlock);
-        f.read((char*)out.data() + n, kBlock);
-        n += (size_t)f.gcount();
-        if (!f) { out.resize(n); return out; }
-    }
+    const auto buf = std::make_unique_for_overwrite<char[]>(kBlock);
+    do {
+        f.read(buf.get(), kBlock);
+        out.insert(out.end(), buf.get(), buf.get() + f.gcount());
+    } while (f);
+    return out;
 }
 
 Recipe ChunkStore::add(std::span<const uint8_t> data, ArchiveStats& st) {

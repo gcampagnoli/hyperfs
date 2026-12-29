@@ -33,6 +33,7 @@ struct Tracked {
     bool no_pack = false;          // il kernel ha rifiutato per sempre l'archiviazione (dimensione, tipo)
     uint8_t dd_verdict = 0;        // ultimo verdetto registrato sulla dedup degli incomprimibili (per non ripetere il log)
     int32_t mail_group = -1;       // gruppo dell'ipergrafo (posta), per il riordino fisico
+    uint64_t class_sig = 0;        // firma del file quando se n'e' letta l'intestazione per classificarlo (0 = da leggere)
 };
 
 class FileTable {
@@ -161,7 +162,7 @@ public:
         std::ostringstream o;
         o << ino << ' ' << (int)t.st.kind << ' ' << t.st.archived << ' ' << t.st.idle << ' ' << t.st.cooldown << ' ' << t.st.size << ' '
           << t.st.cur_hits << ' ' << t.st.cur_wrote << ' ' << t.st.restores << ' ' << t.incompressible_size << ' ' << t.no_pack << ' ' << (int)t.dd_verdict << ' '
-          << t.mail_group << ' ' << t.st.hits.size();
+          << t.mail_group << ' ' << t.class_sig << ' ' << t.st.hits.size();
         for (uint32_t h : t.st.hits) o << ' ' << h;
         o << ' ' << esc(t.path);
         return o.str();
@@ -169,7 +170,7 @@ public:
     static bool parse(const std::string& line, uint64_t& ino, Tracked& t) {
         std::istringstream is(line);
         int kind, verdict; bool arch; size_t nh = 0;
-        if (!(is >> ino >> kind >> arch >> t.st.idle >> t.st.cooldown >> t.st.size >> t.st.cur_hits >> t.st.cur_wrote >> t.st.restores >> t.incompressible_size >> t.no_pack >> verdict >> t.mail_group >> nh) || nh > 100000) return false;
+        if (!(is >> ino >> kind >> arch >> t.st.idle >> t.st.cooldown >> t.st.size >> t.st.cur_hits >> t.st.cur_wrote >> t.st.restores >> t.incompressible_size >> t.no_pack >> verdict >> t.mail_group >> t.class_sig >> nh) || nh > 100000) return false;
         t.st.kind = (Kind)kind; t.st.archived = arch; t.dd_verdict = (uint8_t)verdict;
         t.st.hits.resize(nh);
         for (auto& h : t.st.hits) if (!(is >> h)) return false;
