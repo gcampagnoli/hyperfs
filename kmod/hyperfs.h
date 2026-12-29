@@ -104,6 +104,9 @@ struct hfs_sb_info {
 	atomic_t reclaim_pending;
 	atomic_t reclaim_urgent;	/* qualcuno aspetta la coda */
 	unsigned long reclaim_first, reclaim_last;	/* jiffies */
+	/* inode differiti, vedi defer.c */
+	struct xarray deferred;			/* ino -> struct hfs_deferred */
+	atomic_t defer_count;
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
@@ -325,6 +328,19 @@ void hfs_end(struct super_block *sb);			/* rilascia e programma il commit differ
 void hfs_commit_work(struct work_struct *w);
 int hfs_recover_orphans(struct super_block *sb);
 
+/* ---- defer.c ---- */
+int hfs_update_inode_later(struct inode *inode);	/* tree_lock in scrittura; solo per un elemento che esiste gia' */
+bool hfs_defer_write_inode(struct inode *inode);
+void hfs_defer_forget(struct super_block *sb, u64 ino);
+void hfs_defer_forget_item(struct super_block *sb, u64 ino);
+void hfs_defer_forget_stats(struct super_block *sb, u64 ino);
+bool hfs_defer_get_item(struct super_block *sb, u64 ino, struct hfs_inode_item *it);
+bool hfs_defer_get_stats(struct super_block *sb, u64 ino, struct hfs_stats_item *st);
+int hfs_defer_flush(struct super_block *sb);		/* tree_lock in scrittura */
+int hfs_defer_check_room(struct super_block *sb);	/* tree_lock in scrittura */
+void hfs_defer_init(struct hfs_sb_info *sbi);
+void hfs_defer_exit(struct hfs_sb_info *sbi);
+
 /* ---- xattr.c ---- */
 extern const struct xattr_handler * const hfs_xattr_handlers[];
 ssize_t hfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
@@ -346,6 +362,8 @@ void hfs_tele(struct inode *inode, u16 type, u64 off, u32 len);
 void hfs_stat_add(struct inode *inode, int idx, u64 n);
 void hfs_stats_touch(struct inode *inode, bool write);
 void hfs_stats_load(struct inode *inode);
+bool hfs_stats_take(struct inode *inode, struct hfs_stats_item *d);	/* falso: nulla di nuovo */
+void hfs_inode_to_item(struct inode *inode, struct hfs_inode_item *d);
 int hfs_stats_store(struct inode *inode);		/* tree_lock in scrittura */
 void hfs_free_ring(struct hfs_sb_info *sbi);
 long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
@@ -428,6 +446,7 @@ int hfs_update_inode(struct inode *inode);		/* tree_lock in scrittura */
 void hfs_evict_inode(struct inode *inode);
 int hfs_destroy_inode_items(struct super_block *sb, u64 ino);
 bool hfs_reclaim_queue(struct super_block *sb, u64 ino);
+int hfs_drop_object_leaf(struct super_block *sb, u64 ino);
 bool hfs_reclaim_drain(struct hfs_sb_info *sbi);
 void hfs_reclaim_init(struct hfs_sb_info *sbi);
 void hfs_reclaim_exit(struct hfs_sb_info *sbi);

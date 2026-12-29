@@ -619,12 +619,16 @@ static int begin(struct super_block *sb, int mode)
 	u64 minf = max_t(u64, HFS_MIN_FREE_BLOCKS, 4 * (u64)READ_ONCE(sbi->tree_height) + 8);
 	u64 min_free = mode == BEGIN_FREEING || mode == BEGIN_META ? minf * (sbi->dup ? 2 : 1) : HFS_RESERVE_BLOCKS;
 	u64 avail;
+	int ret;
 
 	down_write(&sbi->tree_lock);
 	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb)) {
 		up_write(&sbi->tree_lock);
 		return -EROFS;
 	}
+	ret = hfs_defer_check_room(sb);
+	if (ret)
+		hfs_abort(sb, "inode differiti", ret);	/* esce col controllo di aborted qui sotto */
 	avail = begin_avail(sbi, mode);
 	if (avail < HFS_RESERVE_BLOCKS && sbi->pending_count) {
 		do_commit(sb);
@@ -769,6 +773,11 @@ static int commit_freeze(struct super_block *sb)
 	if (!sbi->rw_ready || !sbi->txn_dirty)
 		return 0;
 
+	ret = hfs_defer_flush(sb);			/* prima di tutto: modifica l'albero */
+	if (ret) {
+		hfs_abort(sb, "inode differiti", ret);
+		return ret;
+	}
 	ret = hfs_seg_close(sb);			/* restituisce la coda inutilizzata del segmento aperto */
 	if (ret) {
 		hfs_abort(sb, "chiusura del segmento", ret);

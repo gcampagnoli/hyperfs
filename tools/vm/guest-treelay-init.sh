@@ -48,6 +48,8 @@ S1=$(sums)
 mkdir -p /snap; mount -t hyperfs -o snapshot=s1 /dev/vda /snap || fail "mount snapshot"
 [ "$(cd /snap; find . -type f | wc -l)" -eq 6000 ] || fail "lo snapshot non ha 6000 file"
 umount /snap; /hyperfs-ctl /mnt snap-delete s1; sync
+# gli inode differiti scaricano in ordine di chiave e riordinano da soli le foglie: qui serve un albero frammentato
+echo 0 > /sys/module/hyperfs/parameters/lazy_inode || fail lazy_inode
 echo "PASSO 5b: il demone misura e riordina da solo (supporto rotante, soglia 30%)"
 r=0; while [ $r -lt 8 ]; do j=$(( (r*131) % 89 )); while [ $j -lt 6000 ]; do echo "q$r" >> /mnt/d$((j%8))/file-$j-con-un-nome-piuttosto-lungo; j=$((j+89)); done; sync; r=$((r+1)); done
 S2=$(sums)

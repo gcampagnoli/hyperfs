@@ -115,7 +115,12 @@ static int hfs_fill_inode(struct inode *inode)
 	int ret;
 
 	down_read(&sbi->tree_lock);
-	ret = hfs_item_get(inode->i_sb, &key, &d, sizeof(d), &len);
+	if (hfs_defer_get_item(inode->i_sb, inode->i_ino, &d)) {
+		ret = 0;
+		len = sizeof(d);
+	} else {
+		ret = hfs_item_get(inode->i_sb, &key, &d, sizeof(d), &len);
+	}
 	up_read(&sbi->tree_lock);
 	if (ret == -ENOENT || ret == -EOVERFLOW || (!ret && len != sizeof(d)))
 		return -ESTALE;
@@ -224,10 +229,11 @@ struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev)
 	}
 	if (S_ISDIR(mode))
 		set_nlink(inode, 2);
+	inode_has_no_xattr(inode);	/* appena creato: la prima scrittura non lo cerca nell'albero */
 	return inode;
 }
 
-static void inode_to_item(struct inode *inode, struct hfs_inode_item *d)
+void hfs_inode_to_item(struct inode *inode, struct hfs_inode_item *d)
 {
 	struct hfs_sb_info *sbi = HFS_SB(inode->i_sb);
 
@@ -258,7 +264,8 @@ int hfs_update_inode(struct inode *inode)
 	struct hfs_inode_item d;
 
 	hfs_quota_sync(inode);
-	inode_to_item(inode, &d);
+	hfs_inode_to_item(inode, &d);
+	hfs_defer_forget_item(inode->i_sb, inode->i_ino);
 	return hfs_item_replace(inode->i_sb, &key, &d, sizeof(d));
 }
 
@@ -269,12 +276,13 @@ int hfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	struct hfs_inode_item d;
 	int ret;
 
-	if (sb_rdonly(sb))
+	if (sb_rdonly(sb) || hfs_defer_write_inode(inode))
 		return 0;
 	ret = hfs_begin_meta(sb);
 	if (ret)
 		return ret == -EROFS ? 0 : ret;
-	inode_to_item(inode, &d);
+	hfs_inode_to_item(inode, &d);
+	hfs_defer_forget_item(sb, inode->i_ino);
 	ret = hfs_item_update(sb, &key, &d, sizeof(d));	/* se l'elemento non c'e' piu' l'inode e' stato cancellato */
 	if (ret == -ENOENT)
 		ret = 0;

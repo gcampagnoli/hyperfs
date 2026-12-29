@@ -86,6 +86,7 @@ static void hfs_free_sbi(struct super_block *sb)
 	if (!sbi)
 		return;
 	hfs_reclaim_exit(sbi);
+	hfs_defer_exit(sbi);
 	cancel_delayed_work_sync(&sbi->win_work);
 	cancel_delayed_work_sync(&sbi->commit_work);
 	kvfree(sbi->used_map);
@@ -114,7 +115,7 @@ static void hfs_free_sbi(struct super_block *sb)
 static void hfs_put_super(struct super_block *sb)
 {
 	/* inode cancellati durante lo smontaggio, dopo l'ultimo sync */
-	if (!sb_rdonly(sb) && hfs_reclaim_drain(HFS_SB(sb)))
+	if (!sb_rdonly(sb) && (hfs_reclaim_drain(HFS_SB(sb)) | (atomic_read(&HFS_SB(sb)->defer_count) != 0)))
 		hfs_commit(sb);
 	cancel_delayed_work_sync(&HFS_SB(sb)->win_work);
 	hfs_win_save(sb);			/* lo smontaggio e' l'ultimo momento di riposo */
@@ -225,6 +226,7 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	INIT_DELAYED_WORK(&sbi->commit_work, hfs_commit_work);
 	hfs_win_new(sbi);
 	hfs_reclaim_init(sbi);
+	hfs_defer_init(sbi);
 	INIT_LIST_HEAD(&sbi->snap_node);
 	return sbi;
 }
@@ -245,7 +247,7 @@ static int hfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		sb->s_fs_info = sbi;
 	}
 	sbi->sb = sb;
-	sb->s_flags |= SB_NODIRATIME;
+	sb->s_flags |= SB_NODIRATIME | SB_NOSEC;	/* NOSEC: il VFS ricorda che un inode non ha security.capability */
 	sb->s_magic = HFS_MAGIC;
 	sb->s_op = &hfs_sops;
 	sb->s_xattr = hfs_xattr_handlers;

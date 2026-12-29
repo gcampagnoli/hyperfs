@@ -1,0 +1,125 @@
+# Metadati a lotti: progetto (2026-12-29)
+
+Stato: fase 1 implementata (`kmod/defer.c`, parametro `lazy_inode`), risultati al paragrafo 7. Fasi 2 e 3 da fare.
+I paragrafi 1-3 sono il progetto com'era prima dell'implementazione.
+
+## 1. Il problema, misurato
+
+Base `db2ed9d`, VM con 32 vCPU e 8 GiB, `mtbench` (64000 file da 4 KiB). Contatori di tempo aggiunti a una copia
+usa e getta del modulo, mediane di 3 corse. «Sotto lock» = `tree_lock` tenuto in scrittura.
+
+| per file | creazione, 1 thread | creazione, 32 thread | cancellazione, 32 thread |
+|---|---:|---:|---:|
+| sotto lock (µs) | 9,0 | 21,3 | 13,6 |
+| sotto lock / durata della fase | 33% | 36% | 91% |
+| sezioni di scrittura | 3 | 3 | 1 |
+| scritture di elementi nell'albero | 8 | 8 | 2, più l'eliminazione differita |
+| eliminazione differita (µs) | – | – | 5,5 |
+
+Le 8 scritture di una creazione: **4 dell'inode** (nuovo file, cartella, fine del writeback, `write_inode`),
+1 voce di cartella, 1 estensione, 1 checksum, 1 contatori d'uso. Le 3 sezioni: creazione, writeback, `write_inode`.
+
+Due conclusioni diverse per le due operazioni:
+
+- **Cancellazione**: è limitata dal lock. Il 40% del tempo sotto lock è l'eliminazione differita, un inode alla volta.
+- **Creazione**: il lock è occupato solo per il 36% del tempo, eppure 32 thread vanno a metà di uno solo
+  (16800 contro 35900 op/s). Accorciare il lavoro nell'albero aiuta, ma **da solo non porta a ext4**. Dove va il
+  resto (risvegli del semaforo, linee di cache contese, lettori) **non è stato misurato**.
+
+## 2. Quanto si può guadagnare: limite superiore
+
+Variante che salta le riscritture rimandabili (inode della cartella in create/unlink, `write_inode`). Non è corretta
+(tempi su disco vecchi), serve solo a misurare il tetto della fase 1. 5 corse alternate, 32 thread, `fsck` pulito.
+
+| op/s, mediana (min–max) | oggi | tetto | differenza |
+|---|---:|---:|---:|
+| creazione | 19738 (19549–19966) | 24132 (23675–25595) | +22% |
+| creazione, stessa cartella | 27726 (26792–29023) | 34968 (33623–36686) | +26% |
+| cancellazione | 91553 (86296–97106) | 103341 (102213–103885) | +13% |
+| cancellazione, stessa cartella | 80552 (72752–85830) | 90104 (73081–94347) | +12% (intervalli sovrapposti) |
+
+La fase 1 vera farà un po' meno: deve comunque scrivere quegli inode una volta per commit.
+
+## 3. Fase 1: inode differiti
+
+Un lotto piccolo: solo il *contenuto* di inode che nell'albero esistono già.
+
+**Regola.** `hfs_update_inode()` per cartelle e `write_inode` non scende nell'albero: segna l'inode e lo mette in una
+lista del volume (spinlock proprio). Il commit, con `tree_lock` in scrittura e prima di congelare la transazione,
+scrive tutti gli inode segnati, ordinati per numero. L'inserimento di un inode nuovo resta immediato, così nessuna
+voce di cartella punta a un elemento mancante. L'aggiornamento della dimensione nel writeback resta immediato.
+
+**Perché è corretta.** Il commit è atomico e contiene lo stato finale di ogni inode: su disco non compare mai una
+combinazione che oggi non possa comparire. `fsync` passa da `commit_group`, quindi include lo scarico. Il recupero
+degli orfani vede `nlink` aggiornato.
+
+**Punti delicati.**
+
+- L'inode in lista deve restare in memoria: `ihold()` quando si segna, `iput()` dopo aver rilasciato `tree_lock`
+  (mai sotto: `evict_inode` può prendere lo stesso lock). Tetto alla lista (ad es. 16384), oltre si scarica subito.
+- Smontaggio: `sync_fs` viene prima di `evict_inodes`; va verificato anche il percorso di errore e il remount in
+  sola lettura.
+- Spazio: la riserva dei metadati deve contare il CoW dei percorsi ancora da scrivere, così lo scarico non fallisce
+  mai con `ENOSPC`.
+- Chi legge l'albero senza passare dalla cache degli inode (scrub, esportazione NFS, ioctl che percorrono l'albero,
+  snapshot) deve vedere valori vecchi solo fino al commit; lo snapshot scarica prima.
+- Durata del commit: cresce con la lista. Controllare `append_fsync`.
+
+**Soglia per tenerla:** creazione a 32 thread almeno +15% in corse alternate, nessun peggioramento a 1 thread e in
+`append_fsync`, suite completa in VM, `fsck` e prova di spegnimento puliti.
+
+## 4. Fase 2: eliminazione differita a blocchi
+
+La coda di `reclaim.c` viene ordinata per numero di inode. I file creati insieme hanno numeri vicini e stanno nelle
+stesse foglie: si scende una volta per foglia e si tolgono in un passo gli elementi di tutti gli inode in coda che vi
+stanno. È l'estensione di `hfs_drop_object_leaf` (non in commit), che oggi lavora un inode per volta.
+
+Non cambia la semantica dopo un crash: ciò che resta a metà è un orfano, già gestito. Guadagno **calcolato, non
+misurato**: toglie al più la gran parte dei 5,5 µs su 13,6 tenuti sotto lock da una cancellazione, e la
+cancellazione a 32 thread è limitata proprio dal lock.
+
+## 5. Fase 3: lotti completi (non consigliata per ora)
+
+Voci di cartella, inode nuovi, estensioni e checksum restano in una struttura in memoria, per oggetto, e al commit
+entrano ordinati nell'albero. Le creazioni inserirebbero senza `tree_lock` in scrittura.
+
+Costa molto: ogni ricerca (`lookup`, `readdir`, lettura delle estensioni, `getxattr`) deve guardare prima la memoria;
+`EEXIST`, `ENOSPC`, quote e snapshot vanno rifatti; lo scarico allunga il commit. Si decide solo dopo le fasi 1 e 2,
+e dopo aver misurato dove va il tempo della creazione che non è sotto lock.
+
+## 6. Ordine di lavoro
+
+1. Fase 1, con la soglia sopra.
+2. Fase 2.
+3. Profilo dei tempi di attesa sulla creazione a 32 thread; poi si decide sulla fase 3.
+
+## 7. Fase 1: cosa è stato fatto e misurato
+
+Rispetto al paragrafo 3:
+
+- in memoria resta una **copia dell'elemento** (inode e contatori d'uso) per numero di inode, non l'inode VFS: niente
+  `ihold`, l'inode si può scartare e `fill_inode` legge prima la copia;
+- `write_inode` prende `tree_lock` in lettura, non in scrittura;
+- con poco spazio non si differisce, e le voci in attesa si scaricano in `begin()`; tetto 65536 voci.
+
+5 corse alternate contro `db2ed9d`, mediane, `fsck` pulito:
+
+| op/s | 1 thread prima | 1 thread dopo | 32 thread prima | 32 thread dopo |
+|---|---:|---:|---:|---:|
+| creazione | 41618 | 58154 (+40%) | 19601 | 27387 (+40%) |
+| creazione, stessa cartella | 41376 | 57394 (+39%) | 26980 | 58461 (+117%) |
+| cancellazione | 81033 | 105715 (+30%) | 90017 | 114896 (+28%) |
+| cancellazione, stessa cartella | 81400 | 110812 (+36%) | 79046 | 100123 (+27%) |
+| `append_fsync` | 296 | 291 | 1498 | 1488 |
+
+Il guadagno supera il «tetto» del paragrafo 2, che non differiva i contatori d'uso. Scritture, letture e `append_fsync`
+restano entro il rumore. Il confronto include anche le altre modifiche non in commit (eliminazione in un passo, coda
+2^19), che da sole non avevano dato differenze misurabili.
+
+Prova dedicata: `tools/vm/run-vm-ilazy-test.sh` (rilettura prima del commit, rimontaggio, volume pieno, spegnimento
+dopo `fsync`).
+
+Suite in VM (58 prove) con il kernel normale e con quello di debug: tutte superate. Una ha richiesto una modifica alla
+prova stessa: `treelay` vuole un albero frammentato perché il demone lo riordini, ma con gli inode differiti la sola
+lettura di 6000 file (contatori d'uso scaricati in ordine di chiave) porta la frammentazione dall'80% all'1,3% da sé.
+La prova ora spegne `lazy_inode` prima di quel passo.

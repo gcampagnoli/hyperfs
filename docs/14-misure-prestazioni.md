@@ -75,7 +75,7 @@ Passano le 57 prove in VM sul kernel normale e su quello di debug.
 ## Cancellazione differita (parametro `lazy_delete`, predefinito acceso dal 28-12-2026)
 
 Dal 28-12-2026 il lavoro in background aspetta che le cancellazioni si fermino (50 ms di quiete); parte lo stesso con
-la coda a meta' (32768 inode) o dopo 5 secondi. `sync`, smontaggio e spazio esaurito la svuotano subito. Lo spazio dei
+la coda a meta' (262144 inode) o dopo 5 secondi. `sync`, smontaggio e spazio esaurito la svuotano subito. Lo spazio dei
 file cancellati torna quindi libero con un ritardo.
 
 `unlink` al ritorno delle chiamate, VM su file immagine, 32 vCPU, 64000 file, mediane di 3 (op/s):

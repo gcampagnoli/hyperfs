@@ -348,7 +348,7 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 		hfs_note_parent(sb, inode->i_ino, dir->i_ino);
 	}
 	touch_dir(dir);
-	ret = hfs_update_inode(dir);
+	ret = hfs_update_inode_later(dir);
 	if (ret)
 		goto fail_abort;
 	if (def_acl) {
@@ -440,7 +440,7 @@ static int hfs_link(struct dentry *old, struct inode *dir, struct dentry *new)
 	touch_dir(dir);
 	ret = hfs_update_inode(inode);
 	if (!ret)
-		ret = hfs_update_inode(dir);
+		ret = hfs_update_inode_later(dir);
 	if (ret)
 		hfs_abort(sb, "link", ret);
 	hfs_end(sb);
@@ -467,7 +467,7 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 		touch_dir(dir);
 		ret = hfs_update_inode(inode);
 		if (!ret)
-			ret = hfs_update_inode(dir);
+			ret = hfs_update_inode_later(dir);
 	}
 	if (ret)
 		hfs_abort(sb, "unlink", ret);
@@ -516,7 +516,7 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 		hfs_note_parent(sb, inode->i_ino, 0);
 		ret = hfs_update_inode(inode);
 		if (!ret)
-			ret = hfs_update_inode(dir);
+			ret = hfs_update_inode_later(dir);
 	}
 	if (ret)
 		hfs_abort(sb, "rmdir", ret);
@@ -586,13 +586,13 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 		touch_dir(new_dir);
 	ret = hfs_update_inode(inode);
 	if (!ret)
-		ret = hfs_update_inode(old_dir);
+		ret = hfs_update_inode_later(old_dir);
 	if (!ret && new_dir != old_dir)
-		ret = hfs_update_inode(new_dir);
+		ret = hfs_update_inode_later(new_dir);
 	if (!ret && target && S_ISDIR(target->i_mode) && new_dir == old_dir)
-		ret = hfs_update_inode(new_dir);
+		ret = hfs_update_inode_later(new_dir);
 	if (!ret && target && S_ISDIR(target->i_mode) && new_dir != old_dir)
-		ret = hfs_update_inode(new_dir);
+		ret = hfs_update_inode_later(new_dir);
 fail:
 	if (ret)
 		hfs_abort(sb, "rename", ret);

@@ -84,7 +84,8 @@ void hfs_stats_load(struct inode *inode)
 	struct hfs_inode_info *hi = HFS_I(inode);
 	u32 len;
 
-	if (hfs_item_get(inode->i_sb, &key, &d, sizeof(d), &len) || len != sizeof(d))
+	if (!hfs_defer_get_stats(inode->i_sb, inode->i_ino, &d) &&
+	    (hfs_item_get(inode->i_sb, &key, &d, sizeof(d), &len) || len != sizeof(d)))
 		return;
 	atomic64_set(&hi->st[ST_READS], le64_to_cpu(d.reads));
 	atomic64_set(&hi->st[ST_WRITES], le64_to_cpu(d.writes));
@@ -97,24 +98,33 @@ void hfs_stats_load(struct inode *inode)
 	atomic64_set(&hi->st[ST_WTIME], le64_to_cpu(d.last_write_ns));
 }
 
+bool hfs_stats_take(struct inode *inode, struct hfs_stats_item *d)
+{
+	struct hfs_inode_info *hi = HFS_I(inode);
+
+	if (!atomic_xchg(&hi->st_dirty, 0))
+		return false;
+	hi->st_persisted = jiffies;
+	d->reads = cpu_to_le64(atomic64_read(&hi->st[ST_READS]));
+	d->writes = cpu_to_le64(atomic64_read(&hi->st[ST_WRITES]));
+	d->opens = cpu_to_le64(atomic64_read(&hi->st[ST_OPENS]));
+	d->execs = cpu_to_le64(atomic64_read(&hi->st[ST_EXECS]));
+	d->bytes_read = cpu_to_le64(atomic64_read(&hi->st[ST_BYTES_R]));
+	d->bytes_written = cpu_to_le64(atomic64_read(&hi->st[ST_BYTES_W]));
+	d->disk_reads = cpu_to_le64(atomic64_read(&hi->st[ST_DISK_READS]));
+	d->last_access_ns = cpu_to_le64(atomic64_read(&hi->st[ST_ATIME]));
+	d->last_write_ns = cpu_to_le64(atomic64_read(&hi->st[ST_WTIME]));
+	return true;
+}
+
 int hfs_stats_store(struct inode *inode)
 {
 	struct hfs_key key = hfs_mkkey(inode->i_ino, HFS_STATS_ITEM, 0);
-	struct hfs_inode_info *hi = HFS_I(inode);
 	struct hfs_stats_item d;
 
-	if (!atomic_xchg(&hi->st_dirty, 0))
+	if (!hfs_stats_take(inode, &d))
 		return 0;
-	hi->st_persisted = jiffies;
-	d.reads = cpu_to_le64(atomic64_read(&hi->st[ST_READS]));
-	d.writes = cpu_to_le64(atomic64_read(&hi->st[ST_WRITES]));
-	d.opens = cpu_to_le64(atomic64_read(&hi->st[ST_OPENS]));
-	d.execs = cpu_to_le64(atomic64_read(&hi->st[ST_EXECS]));
-	d.bytes_read = cpu_to_le64(atomic64_read(&hi->st[ST_BYTES_R]));
-	d.bytes_written = cpu_to_le64(atomic64_read(&hi->st[ST_BYTES_W]));
-	d.disk_reads = cpu_to_le64(atomic64_read(&hi->st[ST_DISK_READS]));
-	d.last_access_ns = cpu_to_le64(atomic64_read(&hi->st[ST_ATIME]));
-	d.last_write_ns = cpu_to_le64(atomic64_read(&hi->st[ST_WTIME]));
+	hfs_defer_forget_stats(inode->i_sb, inode->i_ino);
 	return hfs_item_replace(inode->i_sb, &key, &d, sizeof(d));
 }
 

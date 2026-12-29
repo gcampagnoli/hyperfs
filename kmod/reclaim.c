@@ -14,7 +14,7 @@
 #include "hyperfs.h"
 
 #define HFS_RECLAIM_BATCH	32
-#define HFS_RECLAIM_MAX		65536	/* oltre, si torna a eliminare subito: coda limitata */
+#define HFS_RECLAIM_MAX		(1 << 19)	/* oltre, si torna a eliminare subito: coda limitata */
 #define HFS_RECLAIM_DELAY	(HZ / 20)	/* quiete richiesta dopo l'ultima cancellazione */
 #define HFS_RECLAIM_AGE		(5 * HZ)	/* oltre, si elimina anche senza quiete */
 
@@ -35,6 +35,10 @@ int hfs_destroy_inode_items(struct super_block *sb, u64 ino)
 	u64 freed;
 	int ret;
 
+	hfs_defer_forget(sb, ino);
+	ret = hfs_drop_object_leaf(sb, ino);
+	if (ret <= 0)
+		return ret;
 	sbi->drop_steps = true;
 	ret = hfs_stage_drop(sb, ino);		/* archiviazione a campate lasciata a meta' */
 	if (!ret)
