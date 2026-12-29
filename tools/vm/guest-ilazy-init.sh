@@ -46,6 +46,8 @@ echo "== volume pieno superato ($i file)"
 mkdir /mnt/dd; echo uno > /mnt/durevole; sync
 echo due >> /mnt/durevole; chmod 600 /mnt/durevole; touch /mnt/dd/x; rm /mnt/dd/x
 stat -c "$FMT" /mnt/durevole /mnt/dd > /mnt/atteso
+# un file cancellato ma ancora aperto allo spegnimento: al montaggio dopo e' un orfano da liberare (lo controlla fsck)
+dd if=/dev/zero of=/mnt/orfano bs=64k count=4 2>/dev/null; sync; exec 7</mnt/orfano; rm /mnt/orfano
 fsync /mnt/atteso /mnt/durevole /mnt/dd || fail fsync
 fine
 echo "HYPERFS_TEST_RESULT=$RES"; reboot -nf	# -n: senza sync

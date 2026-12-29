@@ -166,3 +166,18 @@ Misure (VM 32 vCPU, 64000 file, confronto alternato con 602966b, mediane in op/s
 
 L'eliminazione paga un piccolo costo (aggiornamento dell'indice, da confermare). `readsmall` a 1 thread risulta -7% con
 valori molto sparsi, causa non accertata. Suite 59/59 con kernel normale e di debug.
+
+## 10. Cancellazioni: l'inode tolto si scrive al commit
+
+A 32 thread, una cartella per thread, il 91% della CPU gira in attesa di `tree_lock`, preso in scrittura da ogni `unlink`.
+Ora l'inode cancellato non si riscrive subito nell'albero: passa dagli inode differiti, e l'eliminazione pigra lo dimentica
+prima che venga scritto.
+
+| fase, 32 thread (13 corse alternate, op/s) | prima | dopo |
+|---|---:|---:|
+| unlink con `syncfs` | 98.906 | 120.900 (+22%) |
+| unlink fino al ritorno | 137.765 | 181.324 (+32%) |
+| unlink in cartella comune, con `syncfs` | 84.089 | 99.046 (+18%) |
+
+A 1 thread non cambia. ext4 fa 305.000: per avvicinarsi resta da togliere dalla sezione di scrittura anche la cancellazione
+della voce di cartella (prova usa e getta, incoerente: +78% con `syncfs`, 367.000 fino al ritorno).

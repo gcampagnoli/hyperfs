@@ -489,7 +489,8 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 		inode_set_ctime_current(inode);
 		drop_nlink(inode);
 		touch_dir(dir);
-		ret = hfs_update_inode(inode);
+		/* anche l'inode tolto si scrive al commit: una discesa in meno sotto lock (l'eliminazione pigra lo dimentica) */
+		ret = hfs_update_inode_later(inode);
 		if (!ret)
 			ret = hfs_update_inode_later(dir);
 	}
