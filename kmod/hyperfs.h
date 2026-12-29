@@ -198,12 +198,15 @@ struct hfs_sb_info {
 /* Contatori d'uso di un inode; persistiti nell'item STATS. */
 enum { ST_READS, ST_WRITES, ST_OPENS, ST_EXECS, ST_BYTES_R, ST_BYTES_W, ST_DISK_READS, ST_ATIME, ST_WTIME, ST_N };
 
+struct hfs_dirindex;
+
 struct hfs_inode_info {
 	u8 leaf_type;
 	u32 hflags;				/* HFS_INO_*: copia di hfs_inode_item.flags */
 	u64 gen;
 	u8 class_id;
 	atomic_t opens;				/* descrittori aperti ora */
+	struct hfs_dirindex *didx;		/* solo cartelle: nomi presenti (dirindex.c), NULL = non caricato */
 	u64 q_blk;				/* blocchi addebitati alle quote (F27) */
 	u32 q_uid, q_gid;			/* a chi */
 	bool q_counted;
@@ -459,6 +462,15 @@ int hfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 u64 hfs_name_hash(const char *name, unsigned int len);
 int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 		    unsigned int len, u64 *ino);
+/* ---- dirindex.c: nomi di una cartella in memoria (i_rwsem della cartella) ---- */
+struct hfs_dirindex;
+struct hfs_dirindex *hfs_didx_new(void);
+void hfs_didx_free(struct hfs_dirindex *x);
+void hfs_didx_attach(struct inode *dir, struct hfs_dirindex *x);
+bool hfs_didx_absent(struct inode *dir, u64 hash, bool load);
+bool hfs_didx_checking(void);
+void hfs_didx_add(struct inode *dir, u64 hash);
+void hfs_didx_del(struct inode *dir, u64 hash);
 
 /* ---- file.c ---- */
 int hfs_lookup_block(struct super_block *sb, u64 ino, u64 lblk, u64 *phys, u32 *crc);

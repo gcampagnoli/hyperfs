@@ -136,3 +136,33 @@ un passo, che aveva già tolto la parte grossa; e l'eliminazione parte quando le
 contende con loro il lock. Restano risparmiati circa 60–80 ms di lavoro in background ogni 64000 file.
 
 Suite in VM (58 prove) con il kernel normale e con quello di debug: tutte superate.
+
+## 9. Indice dei nomi per cartella (`dirindex.c`)
+
+Il profilo a tempo reale (32 thread, una cartella per thread) mostra che la creazione passa il 92% del tempo ad aspettare
+`tree_lock`: circa meta' nella ricerca del nome, prima di creare il file. Saltando del tutto quella ricerca (prova usa e
+getta) la creazione fino al ritorno delle chiamate passava da 31.000 a 127.000 op/s.
+
+La versione corretta tiene per ogni cartella una tabella hash (indirizzamento aperto) con tutte le chiavi `DIR_ENTRY`
+presenti. Hash assente = nome assente, senza `tree_lock`; hash presente = si cerca nell'albero come prima. La cartella nuova
+nasce con l'indice vuoto, le altre lo caricano alla prima ricerca fatta per creare. Lo modificano solo le operazioni che
+tengono `i_rwsem` in scrittura, quindi non ha lock propri. Il formato su disco non cambia.
+
+- Non e' `rhashtable`: basta molto meno (nessun lettore concorrente con chi scrive), costa 12-24 byte per voce e non ha un
+  lavoro in background da attendere quando l'inode viene sfrattato durante il recupero di memoria.
+- Parametri: `dirindex` (default acceso), `dirindex_max` (voci oltre cui la cartella resta senza indice, default 2^20),
+  `dirindex_check` (prova: verifica sull'albero ogni "assente").
+- Prova: `tools/vm/run-vm-dirindex-test.sh`.
+
+
+Misure (VM 32 vCPU, 64000 file, confronto alternato con 602966b, mediane in op/s):
+
+| fase | prima | dopo |
+|---|---:|---:|
+| create, 32 thread, fino al ritorno | 33.760 | 136.548 (+304%) |
+| create, 32 thread, con `syncfs` | 26.475 | 61.823 (+134%) |
+| create, 1 thread, con `syncfs` (11 corse) | 58.706 | 58.896 |
+| unlink, 1 thread (11 corse) | 108.056 | 102.765 (-5%) |
+
+L'eliminazione paga un piccolo costo (aggiornamento dell'indice, da confermare). `readsmall` a 1 thread risulta -7% con
+valori molto sparsi, causa non accertata. Suite 59/59 con kernel normale e di debug.

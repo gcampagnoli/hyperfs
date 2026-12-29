@@ -30,6 +30,7 @@ static struct inode *hfs_alloc_inode(struct super_block *sb)
 	hi->trunc_keep = 0;
 	hi->class_id = 0;
 	hi->q_counted = false;
+	hi->didx = NULL;
 	atomic_set(&hi->opens, 0);
 	atomic_set(&hi->st_dirty, 0);
 	hi->st_persisted = jiffies;

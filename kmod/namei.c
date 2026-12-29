@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* HyperFS: operazioni sui nomi (lookup, readdir, create, mkdir, unlink, rename, ...). */
 #include "hyperfs.h"
+#include <linux/namei.h>
 #include <linux/posix_acl.h>
 #include <linux/slab.h>
 
@@ -140,7 +141,8 @@ out:
 	return ret;
 }
 
-static int dirent_del(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len)
+/* *gone: e' sparito l'intero elemento, cioe' nella cartella non resta nessun nome con quell'hash. */
+static int dirent_del(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, bool *gone)
 {
 	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
 	const struct hfs_dir_entry *x;
@@ -158,7 +160,8 @@ static int dirent_del(struct super_block *sb, u64 dir, const unsigned char *name
 		ret = dent_find(buf, ilen, name, len, &pos, &esz, &x);
 	if (ret)
 		goto out;
-	if (esz == ilen) {
+	*gone = esz == ilen;
+	if (*gone) {
 		ret = hfs_item_delete(sb, &key);
 	} else {
 		memmove(buf + pos, buf + pos + esz, ilen - pos - esz);
@@ -170,6 +173,11 @@ out:
 }
 
 /* ------------------------------------------------------------------ lookup / readdir */
+static u64 name_hash(const struct qstr *q)
+{
+	return hfs_name_hash((const char *)q->name, q->len);
+}
+
 static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
 	struct inode *inode = NULL;
@@ -178,6 +186,13 @@ static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsig
 
 	if (dentry->d_name.len > HFS_MAX_NAME)
 		return ERR_PTR(-ENAMETOOLONG);
+	/* nome sicuramente assente per l'indice in memoria: senza tree_lock (dirindex.c) */
+	if (hfs_didx_absent(dir, name_hash(&dentry->d_name), flags & LOOKUP_CREATE)) {
+		if (hfs_didx_checking())
+			WARN_ONCE(hfs_find_dirent(dir->i_sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &ino) != -ENOENT,
+				  "hyperfs: l'indice della cartella %lu ha perso un nome\n", dir->i_ino);
+		return d_splice_alias(NULL, dentry);
+	}
 	ret = hfs_find_dirent(dir->i_sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &ino);
 	if (ret == 0) {
 		inode = hfs_iget(dir->i_sb, ino);
@@ -275,6 +290,7 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	struct super_block *sb = dir->i_sb;
 	struct inode *inode;
 	struct posix_acl *def_acl, *acl;
+	struct hfs_dirindex *didx = NULL;
 	size_t slen = symname ? strlen(symname) : 0;
 	int ret;
 
@@ -286,6 +302,8 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	ret = posix_acl_create(dir, &mode, &def_acl, &acl);
 	if (ret)
 		return ret;
+	if (S_ISDIR(mode))
+		didx = hfs_didx_new();	/* cartella nuova: indice vuoto e completo (fuori dalla transazione) */
 	ret = hfs_begin(sb);
 	if (ret)
 		goto out_acl;
@@ -367,6 +385,9 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	}
 	insert_inode_hash(inode);
 	hfs_end(sb);
+	hfs_didx_add(dir, name_hash(&dentry->d_name));
+	hfs_didx_attach(inode, didx);
+	didx = NULL;
 	d_instantiate(dentry, inode);
 	*out = inode;
 	ret = 0;
@@ -378,6 +399,7 @@ fail_inode:
 	hfs_end(sb);
 	iput(inode);
 out_acl:
+	hfs_didx_free(didx);
 	posix_acl_release(def_acl);
 	posix_acl_release(acl);
 	return ret;
@@ -445,6 +467,7 @@ static int hfs_link(struct dentry *old, struct inode *dir, struct dentry *new)
 		hfs_abort(sb, "link", ret);
 	hfs_end(sb);
 	if (!ret) {
+		hfs_didx_add(dir, name_hash(&new->d_name));
 		ihold(inode);
 		d_instantiate(new, inode);
 	}
@@ -455,12 +478,13 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	struct super_block *sb = dir->i_sb;
+	bool gone = false;
 	int ret;
 
 	ret = hfs_begin_free(sb);
 	if (ret)
 		return ret;
-	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len);
+	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
 	if (!ret) {
 		inode_set_ctime_current(inode);
 		drop_nlink(inode);
@@ -472,6 +496,8 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 	if (ret)
 		hfs_abort(sb, "unlink", ret);
 	hfs_end(sb);
+	if (!ret && gone)
+		hfs_didx_del(dir, name_hash(&dentry->d_name));
 	return ret;
 }
 
@@ -498,6 +524,7 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	struct super_block *sb = dir->i_sb;
+	bool gone = false;
 	int ret;
 
 	ret = hfs_begin_free(sb);
@@ -507,7 +534,7 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 		hfs_end(sb);
 		return -ENOTEMPTY;
 	}
-	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len);
+	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
 	if (!ret) {
 		clear_nlink(inode);
 		inode_set_ctime_current(inode);
@@ -521,6 +548,8 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 	if (ret)
 		hfs_abort(sb, "rmdir", ret);
 	hfs_end(sb);
+	if (!ret && gone)
+		hfs_didx_del(dir, name_hash(&dentry->d_name));
 	return ret;
 }
 
@@ -539,6 +568,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 	struct inode *target = d_inode(new_dentry);
 	struct super_block *sb = old_dir->i_sb;
 	bool dir_move = S_ISDIR(inode->i_mode);
+	bool target_gone, old_gone = false;
 	int ret;
 
 	if (flags & ~RENAME_NOREPLACE)
@@ -553,7 +583,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 			hfs_end(sb);
 			return -ENOTEMPTY;
 		}
-		ret = dirent_del(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len);
+		ret = dirent_del(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len, &target_gone);
 		if (ret)
 			goto fail;
 		if (S_ISDIR(target->i_mode)) {
@@ -568,7 +598,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 		if (ret)
 			goto fail;
 	}
-	ret = dirent_del(sb, old_dir->i_ino, old_dentry->d_name.name, old_dentry->d_name.len);
+	ret = dirent_del(sb, old_dir->i_ino, old_dentry->d_name.name, old_dentry->d_name.len, &old_gone);
 	if (ret)
 		goto fail;
 	ret = dirent_add(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len,
@@ -597,6 +627,12 @@ fail:
 	if (ret)
 		hfs_abort(sb, "rename", ret);
 	hfs_end(sb);
+	if (!ret) {
+		/* prima si toglie, poi si aggiunge: vecchio e nuovo nome possono avere lo stesso hash */
+		if (old_gone)
+			hfs_didx_del(old_dir, name_hash(&old_dentry->d_name));
+		hfs_didx_add(new_dir, name_hash(&new_dentry->d_name));
+	}
 	return ret;
 }
 

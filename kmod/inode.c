@@ -299,6 +299,8 @@ void hfs_evict_inode(struct inode *inode)
 	struct super_block *sb = inode->i_sb;
 
 	truncate_inode_pages_final(&inode->i_data);
+	hfs_didx_free(HFS_I(inode)->didx);
+	HFS_I(inode)->didx = NULL;
 	if (!inode->i_nlink && !is_bad_inode(inode) && !sb_rdonly(sb) && HFS_SB(sb)->rw_ready) {
 		if (hfs_reclaim_queue(sb, inode->i_ino)) {
 			hfs_quota_release(inode);	/* il resto lo fa il lavoro in background */
