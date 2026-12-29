@@ -2,7 +2,8 @@
 /*
  * Cancellazione differita (parametro lazy_delete, acceso di default). L'unlink toglie la voce e azzera nlink; alla
  * chiusura dell'ultimo riferimento l'inode non viene eliminato subito ma messo in coda, e un lavoro in background
- * elimina estensioni, riferimenti ai chunk ed elemento inode a lotti, con una sola presa di tree_lock per lotto.
+ * elimina estensioni, riferimenti ai chunk ed elemento inode in ordine di numero: quando le voci di piu' inode stanno
+ * nella stessa foglia si tolgono con una sola discesa.
  * Sul disco l'inode in coda e' un normale orfano: dopo un crash lo recupera il montaggio successivo.
  * Il lavoro aspetta che le cancellazioni si fermino, per non contendere loro tree_lock: parte lo stesso se la coda e'
  * a meta' o la voce piu' vecchia aspetta da troppo.
@@ -10,10 +11,11 @@
  */
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/workqueue.h>
 #include "hyperfs.h"
 
-#define HFS_RECLAIM_BATCH	32
+#define HFS_RECLAIM_PASSES	8		/* foglie (o inode non in blocco) per presa di tree_lock */
 #define HFS_RECLAIM_MAX		(1 << 19)	/* oltre, si torna a eliminare subito: coda limitata */
 #define HFS_RECLAIM_DELAY	(HZ / 20)	/* quiete richiesta dopo l'ultima cancellazione */
 #define HFS_RECLAIM_AGE		(5 * HZ)	/* oltre, si elimina anche senza quiete */
@@ -36,9 +38,9 @@ int hfs_destroy_inode_items(struct super_block *sb, u64 ino)
 	int ret;
 
 	hfs_defer_forget(sb, ino);
-	ret = hfs_drop_object_leaf(sb, ino);
-	if (ret <= 0)
-		return ret;
+	ret = hfs_drop_objects_leaf(sb, &ino, 1);
+	if (ret)
+		return ret < 0 ? ret : 0;
 	sbi->drop_steps = true;
 	ret = hfs_stage_drop(sb, ino);		/* archiviazione a campate lasciata a meta' */
 	if (!ret)
@@ -53,14 +55,64 @@ int hfs_destroy_inode_items(struct super_block *sb, u64 ino)
 	return ret;
 }
 
+static int cmp_ino(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * Elimina gli inode di un elenco ordinato: una discesa per foglia per quelli che si prestano, gli altri uno per volta.
+ * tree_lock si rilascia ogni HFS_RECLAIM_PASSES passi.
+ */
+static void reclaim_sorted(struct hfs_sb_info *sbi, const u64 *inos, u32 nr)
+{
+	struct super_block *sb = sbi->sb;
+	bool locked = false;
+	u32 i = 0, k;
+	int pass = 0, ret;
+
+	while (i < nr) {
+		if (!locked) {
+			locked = !hfs_begin_free(sb);
+			if (!locked)		/* gli inode restano orfani sul disco */
+				break;
+		}
+		ret = hfs_drop_objects_leaf(sb, inos + i, nr - i);
+		if (ret > 0) {
+			for (k = 0; k < ret; k++)
+				hfs_defer_forget(sb, inos[i + k]);
+		} else {
+			if (!ret)
+				ret = hfs_destroy_inode_items(sb, inos[i]);
+			if (ret == -ENOSPC)
+				pr_warn("hyperfs: inode %llu non eliminato per mancanza di spazio, resta orfano\n",
+					(unsigned long long)inos[i]);
+			else if (ret && ret != -ENOENT)
+				hfs_abort(sb, "eliminazione differita", ret);
+			ret = 1;
+		}
+		i += ret;
+		atomic_sub(ret, &sbi->reclaim_pending);
+		if (++pass % HFS_RECLAIM_PASSES == 0) {
+			hfs_end(sb);
+			locked = false;
+			cond_resched();
+		}
+	}
+	if (locked)
+		hfs_end(sb);
+	atomic_sub(nr - i, &sbi->reclaim_pending);
+}
+
 static void hfs_reclaim_work(struct work_struct *w)
 {
 	struct hfs_sb_info *sbi = container_of(to_delayed_work(w), struct hfs_sb_info, reclaim_work);
-	struct super_block *sb = sbi->sb;
 	struct llist_node *list;
 	struct hfs_reclaim_ent *e, *tmp;
-	bool locked = false;
-	int n = 0;
+	u32 nr = 0, i = 0;
+	u64 *inos;
 
 	if (!atomic_read(&sbi->reclaim_urgent) && atomic_read(&sbi->reclaim_pending) < HFS_RECLAIM_MAX / 2 &&
 	    time_before(jiffies, READ_ONCE(sbi->reclaim_last) + HFS_RECLAIM_DELAY) &&
@@ -69,29 +121,24 @@ static void hfs_reclaim_work(struct work_struct *w)
 		return;
 	}
 	list = llist_reverse_order(llist_del_all(&sbi->reclaim_list));
+	llist_for_each_entry(e, list, node)
+		nr++;
+	if (!nr)
+		return;
+	/* ordinati per numero: i file creati insieme stanno nelle stesse foglie */
+	inos = kvmalloc_array(nr, sizeof(*inos), GFP_NOFS);
 	llist_for_each_entry_safe(e, tmp, list, node) {
-		int ret;
-
-		if (!locked)
-			locked = !hfs_begin_free(sb);	/* se fallisce l'inode resta orfano sul disco */
-		if (locked) {
-			ret = hfs_destroy_inode_items(sb, e->ino);
-			if (ret == -ENOSPC)
-				pr_warn("hyperfs: inode %llu non eliminato per mancanza di spazio, resta orfano\n",
-					(unsigned long long)e->ino);
-			else if (ret && ret != -ENOENT)
-				hfs_abort(sb, "eliminazione differita", ret);
-			if (++n % HFS_RECLAIM_BATCH == 0) {
-				hfs_end(sb);
-				locked = false;
-				cond_resched();
-			}
-		}
+		if (inos)
+			inos[i++] = e->ino;
+		else
+			reclaim_sorted(sbi, &e->ino, 1);	/* senza memoria per l'elenco: uno per volta */
 		kfree(e);
-		atomic_dec(&sbi->reclaim_pending);
 	}
-	if (locked)
-		hfs_end(sb);
+	if (inos) {
+		sort(inos, nr, sizeof(*inos), cmp_ino, NULL);
+		reclaim_sorted(sbi, inos, nr);
+		kvfree(inos);
+	}
 }
 
 /* Vero se l'eliminazione e' stata presa in carico; falso: il chiamante elimina subito. */

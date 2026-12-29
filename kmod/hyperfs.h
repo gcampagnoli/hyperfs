@@ -446,7 +446,7 @@ int hfs_update_inode(struct inode *inode);		/* tree_lock in scrittura */
 void hfs_evict_inode(struct inode *inode);
 int hfs_destroy_inode_items(struct super_block *sb, u64 ino);
 bool hfs_reclaim_queue(struct super_block *sb, u64 ino);
-int hfs_drop_object_leaf(struct super_block *sb, u64 ino);
+int hfs_drop_objects_leaf(struct super_block *sb, const u64 *inos, u32 nr);	/* quanti eliminati; tree_lock in scrittura */
 bool hfs_reclaim_drain(struct hfs_sb_info *sbi);
 void hfs_reclaim_init(struct hfs_sb_info *sbi);
 void hfs_reclaim_exit(struct hfs_sb_info *sbi);

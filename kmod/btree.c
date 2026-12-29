@@ -1097,31 +1097,21 @@ done:
 	return 0;
 }
 
-#define HFS_DROP_EXTS	16
+#define HFS_DROP_EXTS	64
+
+struct hfs_drop_ext {
+	u64 phys, n;
+};
 
 /*
- * Eliminazione di un inode senza nomi in un solo passo, per il caso comune: tutte le sue voci stanno in una foglia e
- * sono inode, estensioni semplici, checksum, attributi e contatori. 0 = fatto, 1 = non si applica (si va per tipo).
+ * Voci dell'inode ino nella foglia, da pos: la posizione dopo l'ultima se si possono togliere in blocco (inode,
+ * estensioni semplici, checksum, attributi e contatori, tutte nella foglia), 0 altrimenti. Le estensioni da liberare
+ * si aggiungono a ext.
  */
-int hfs_drop_object_leaf(struct super_block *sb, u64 ino)
+static u32 leaf_object(struct buffer_head *bh, u32 pos, u64 ino, bool root, struct hfs_drop_ext *ext, u32 *next)
 {
-	struct hfs_key key = hfs_mkkey(ino, HFS_INODE_ITEM, 0);
-	struct { u64 phys, n; } ext[HFS_DROP_EXTS];
-	struct hfs_cursor c;
-	struct buffer_head *bh;
-	u32 pos, end, n, i, next = 0;
-	u64 b;
-	int ret;
+	u32 n = node_nritems(bh), end, found = *next;
 
-	hfs_cursor_init(&c, sb);
-	ret = cow_seek(&c, &key, 0);
-	if (ret)
-		return ret;
-	bh = c.bh[0];
-	n = node_nritems(bh);
-	pos = c.idx[0];
-	if (pos >= n || hfs_key_cmp(&leaf_item(bh, pos)->key, &key))
-		goto no;
 	for (end = pos; end < n && le64_to_cpu(leaf_item(bh, end)->key.objectid) == ino; end++) {
 		struct hfs_leaf_item *it = leaf_item(bh, end);
 		const struct hfs_file_extent *fe;
@@ -1134,43 +1124,83 @@ int hfs_drop_object_leaf(struct super_block *sb, u64 ino)
 			break;
 		case HFS_FILE_EXTENT_ITEM:
 			if (le32_to_cpu(it->data_size) < sizeof(*fe))
-				goto no;
+				return 0;
 			fe = (const void *)(bh->b_data + le32_to_cpu(it->data_off));
 			if (fe->kind == HFS_EXT_INLINE)
 				break;
-			if ((fe->kind != HFS_EXT_PLAIN && fe->kind != HFS_EXT_PREALLOC) || next == HFS_DROP_EXTS ||
+			if ((fe->kind != HFS_EXT_PLAIN && fe->kind != HFS_EXT_PREALLOC) || found == HFS_DROP_EXTS ||
 			    !le64_to_cpu(fe->nblocks) || le64_to_cpu(fe->nblocks) > HFS_MAX_EXTENT_BLOCKS)
-				goto no;
-			ext[next].phys = le64_to_cpu(fe->phys_block);
-			ext[next].n = le64_to_cpu(fe->nblocks);
-			next++;
+				return 0;
+			ext[found].phys = le64_to_cpu(fe->phys_block);
+			ext[found].n = le64_to_cpu(fe->nblocks);
+			found++;
 			break;
 		default:
-			goto no;
+			return 0;
 		}
 	}
-	if (end == n && c.nlevels > 1)		/* le voci possono continuare nella foglia successiva */
-		goto no;
-	for (i = pos; i < end; i++)
-		leaf_delete(bh, pos);
-	if (!node_nritems(bh) && c.nlevels > 1) {
-		ret = remove_empty(&c, 0);
-	} else {
+	if (end == n && !root)		/* le voci possono continuare nella foglia successiva */
+		return 0;
+	*next = found;
+	return end;
+}
+
+/*
+ * Eliminazione di inode senza nomi con una sola discesa: quelli di inos (in ordine crescente) che stanno per intero
+ * nella foglia del primo. Restituisce quanti, dall'inizio dell'elenco, sono stati eliminati; 0 se il primo non si presta
+ * (si va per tipo); negativo in caso di errore. tree_lock in scrittura.
+ */
+int hfs_drop_objects_leaf(struct super_block *sb, const u64 *inos, u32 nr)
+{
+	struct hfs_key key = hfs_mkkey(inos[0], HFS_INODE_ITEM, 0);
+	struct hfs_drop_ext *ext;
+	struct hfs_cursor c;
+	struct buffer_head *bh;
+	u32 pos, end, i, done = 0, next = 0, first = U32_MAX;
+	bool root;
+	u64 b;
+	int ret;
+
+	ext = kmalloc_array(HFS_DROP_EXTS, sizeof(*ext), GFP_NOFS);
+	if (!ext)
+		return 0;
+	hfs_cursor_init(&c, sb);
+	ret = cow_seek(&c, &key, 0);
+	if (ret)
+		goto out;
+	bh = c.bh[0];
+	root = c.nlevels == 1;
+	pos = c.idx[0];
+	while (done < nr) {
+		key = hfs_mkkey(inos[done], HFS_INODE_ITEM, 0);
+		if (done)
+			pos = leaf_find(bh, &key);
+		if (pos >= node_nritems(bh) || hfs_key_cmp(&leaf_item(bh, pos)->key, &key))
+			break;
+		end = leaf_object(bh, pos, inos[done], root, ext, &next);
+		if (!end)
+			break;
+		for (i = pos; i < end; i++)
+			leaf_delete(bh, pos);
+		if (!done)
+			first = pos;
+		done++;
+	}
+	if (done) {
 		hfs_seal(sb, bh);
-		if (!pos)
+		if (!first && node_nritems(bh))
 			update_first_keys(&c, 0);
 	}
 	hfs_cursor_release(&c);
-	if (ret)
-		return ret;
-	collapse_root(sb);
+	if (done)
+		collapse_root(sb);
 	for (i = 0; i < next; i++)
 		for (b = 0; b < ext[i].n; b++)
 			hfs_free_block(sb, ext[i].phys + b);
-	return 0;
-no:
-	hfs_cursor_release(&c);
-	return 1;
+	ret = done;
+out:
+	kfree(ext);
+	return ret;
 }
 
 int hfs_item_update(struct super_block *sb, const struct hfs_key *key, const void *data, u32 len)

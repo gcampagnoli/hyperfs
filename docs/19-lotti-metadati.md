@@ -123,3 +123,16 @@ Suite in VM (58 prove) con il kernel normale e con quello di debug: tutte supera
 prova stessa: `treelay` vuole un albero frammentato perché il demone lo riordini, ma con gli inode differiti la sola
 lettura di 6000 file (contatori d'uso scaricati in ordine di chiave) porta la frammentazione dall'80% all'1,3% da sé.
 La prova ora spegne `lazy_inode` prima di quel passo.
+
+## 8. Fase 2: eliminazione a blocchi
+
+La coda viene ordinata per numero di inode e `hfs_drop_objects_leaf` toglie con una sola discesa quelli che stanno nella
+stessa foglia. Misure in VM a 32 thread: da 1 a 4,5 inode per discesa, tempo dell'eliminazione in background da 2,1–2,7
+a 1,2–1,3 µs per inode.
+
+Nel benchmark **non si vede nessun guadagno** (5 corse alternate contro `e525b17`, 1 e 32 thread: differenze fra −8% e
++7% con intervalli sovrapposti). La stima del paragrafo 4 (5,5 µs su 13,6) era stata presa prima dell'eliminazione in
+un passo, che aveva già tolto la parte grossa; e l'eliminazione parte quando le cancellazioni si fermano, quindi non
+contende con loro il lock. Restano risparmiati circa 60–80 ms di lavoro in background ogni 64000 file.
+
+Suite in VM (58 prove) con il kernel normale e con quello di debug: tutte superate.
