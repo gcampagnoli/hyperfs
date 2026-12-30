@@ -119,3 +119,21 @@ telemetria continua a dare un evento per pagina.
 
 La rilettura resta lontana: con la copia in scrittura le riscritture casuali spezzano il file in molti tratti, mentre
 ext4 riscrive sul posto.
+
+## Discard spento di default
+
+Il discard a ogni commit era la causa principale del distacco in scrittura casuale: ogni blocco riscritto ne libera uno
+isolato, quindi circa una richiesta di discard per blocco (108.000 su 128.000 scritture), inviate una alla volta sotto il
+`tree_lock`. Ora il predefinito e' `discard=0`, come in ext4 e XFS: lo spazio si scarta con `fstrim` (da pianificare,
+per esempio una volta la settimana). `discard=1` torna come prima.
+
+| scrittura casuale 4K, op/s (VM 32 vCPU, mediane di 3) | discard=1 | discard=0 |
+|---|---:|---:|
+| 1 thread | 37.113 | 71.920 |
+| 32 thread | 40.928 | 80.692 |
+
+Nel benchmark completo alternato a 32 thread (5 corse) anche l'append con `fdatasync` sale, da 3.669 a 4.605 op/s; le altre
+fasi restano entro la dispersione.
+
+Misure su file immagine: qemu ignora il discard, quindi qui si paga solo il giro della richiesta. Su un SSD vero il costo
+e' diverso e non e' stato misurato.

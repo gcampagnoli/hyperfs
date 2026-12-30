@@ -12,7 +12,7 @@ rio() { awk '{print $1}' /sys/block/vda/stat; }      # richieste di lettura comp
 wio() { awk '{print $5}' /sys/block/vda/stat; }      # richieste di scrittura completate
 dio() { awk '{print $12}' /sys/block/vda/stat; }     # richieste di discard completate (se il kernel le espone)
 echo "INFO rotational=$(cat /sys/block/vda/queue/rotational) discard_max=$(cat /sys/block/vda/queue/discard_max_bytes) nr_requests=$(cat /sys/block/vda/queue/nr_requests)"
-insmod /hyperfs.ko ${MODARGS} && mount -t hyperfs /dev/vda /mnt || fail mount
+insmod /hyperfs.ko discard=1 ${MODARGS} && mount -t hyperfs /dev/vda /mnt || fail mount
 /hyperfs-ctl /mnt info | grep -E "^media" | sed 's/^/INFO /'
 SZ=$(stat -c %s /mnt/big.bin)
 sha256sum /mnt/big.bin | cut -d' ' -f1 > /tmp/sha.big

@@ -25,10 +25,13 @@
 static unsigned int media;
 module_param(media, uint, 0644);
 MODULE_PARM_DESC(media, "tipo di supporto: 0 automatico, 1 disco rotante (HDD), 2 SSD; letto al montaggio");
-/* Discard dei blocchi liberati a ogni commit: solo SSD che lo supportano. 0 = spento (resta FITRIM). */
-static unsigned int discard = 1;
+/*
+ * Discard dei blocchi liberati a ogni commit (solo SSD che lo supportano). Spento di default, come in ext4 e XFS: e' sincrono
+ * e sotto il tree_lock, una richiesta per tratto, e con le riscritture casuali i tratti sono di un blocco. Resta FITRIM.
+ */
+static unsigned int discard;
 module_param(discard, uint, 0644);
-MODULE_PARM_DESC(discard, "1 = scarta (TRIM) i blocchi liberati a ogni commit sugli SSD che lo supportano; 0 = no (si puo' usare fstrim)");
+MODULE_PARM_DESC(discard, "1 = scarta (TRIM) i blocchi liberati a ogni commit sugli SSD che lo supportano; 0 = no, si usa fstrim (predefinito)");
 
 static void hfs_media_init(struct super_block *sb)
 {

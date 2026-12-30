@@ -10,7 +10,7 @@ trap 'echo "HYPERFS_TEST_RESULT=$RES"; poweroff -f' EXIT
 fail() { echo "FALLITO: $*"; exit 1; }
 used() { /hyperfs-ctl /mnt info | sed -n 's/.*usati \([0-9]*\)).*/\1/p'; }
 shaof() { ( cd "$1" && find . -type f | sort | xargs sha256sum ) | sha256sum | cut -d' ' -f1; }
-insmod /hyperfs.ko ${MODARGS} && mount -t hyperfs /dev/vda /mnt || fail mount
+insmod /hyperfs.ko discard=1 ${MODARGS} && mount -t hyperfs /dev/vda /mnt || fail mount
 N=$(find /mnt -type f | wc -l); echo "INFO $N file"
 # stato A: parte dei file archiviata (chunk, segmenti), il resto PLAIN
 find /mnt/u01 -type f | sort | head -150 | while read f; do /hyperfs-ctl /mnt pack "$f" >/dev/null 2>&1; done; sync
