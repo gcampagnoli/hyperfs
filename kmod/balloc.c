@@ -612,7 +612,16 @@ static u64 begin_avail(struct hfs_sb_info *sbi, int mode)
 	return free > resv ? free - resv : 0;
 }
 
+static int begin_locked(struct super_block *sb, int mode);
+
 static int begin(struct super_block *sb, int mode)
+{
+	down_write(&HFS_SB(sb)->tree_lock);
+	return begin_locked(sb, mode);
+}
+
+/* tree_lock gia' preso in scrittura; in caso di errore lo rilascia. */
+static int begin_locked(struct super_block *sb, int mode)
 {
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	/* liberare richiede il percorso COW + divisioni: dipende dall'altezza dell'albero (24 e' il minimo storico) */
@@ -621,11 +630,13 @@ static int begin(struct super_block *sb, int mode)
 	u64 avail;
 	int ret;
 
-	down_write(&sbi->tree_lock);
 	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb)) {
 		up_write(&sbi->tree_lock);
 		return -EROFS;
 	}
+	ret = hfs_dirrm_flush(sb);		/* chi modifica trova l'albero senza i nomi cancellati */
+	if (ret)
+		hfs_abort(sb, "nomi cancellati", ret);
 	ret = hfs_defer_check_room(sb);
 	if (ret)
 		hfs_abort(sb, "inode differiti", ret);	/* esce col controllo di aborted qui sotto */
@@ -679,6 +690,14 @@ int hfs_begin(struct super_block *sb)
 int hfs_begin_free(struct super_block *sb)
 {
 	return begin(sb, BEGIN_FREEING);
+}
+
+/* Come hfs_begin_free, ma solo se tree_lock e' libero adesso: -EBUSY altrimenti. */
+int hfs_trybegin_free(struct super_block *sb)
+{
+	if (!down_write_trylock(&HFS_SB(sb)->tree_lock))
+		return -EBUSY;
+	return begin_locked(sb, BEGIN_FREEING);
 }
 
 /* Aggiornamento di un inode esistente (tempi, dimensione): non deve fallire per la sola riserva dei metadati,
@@ -773,7 +792,12 @@ static int commit_freeze(struct super_block *sb)
 	if (!sbi->rw_ready || !sbi->txn_dirty)
 		return 0;
 
-	ret = hfs_defer_flush(sb);			/* prima di tutto: modifica l'albero */
+	ret = hfs_dirrm_flush(sb);			/* prima di tutto: modificano l'albero */
+	if (ret) {
+		hfs_abort(sb, "nomi cancellati", ret);
+		return ret;
+	}
+	ret = hfs_defer_flush(sb);
 	if (ret) {
 		hfs_abort(sb, "inode differiti", ret);
 		return ret;

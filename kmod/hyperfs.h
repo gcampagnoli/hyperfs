@@ -2,6 +2,7 @@
 #ifndef HYPERFS_KERN_H
 #define HYPERFS_KERN_H
 
+#include <linux/rbtree.h>
 #include <linux/llist.h>
 #include <linux/fs.h>
 #include <linux/buffer_head.h>
@@ -107,6 +108,10 @@ struct hfs_sb_info {
 	/* inode differiti, vedi defer.c */
 	struct xarray deferred;			/* ino -> struct hfs_deferred */
 	atomic_t defer_count;
+	/* nomi cancellati ancora nell'albero, vedi dirrm.c */
+	struct rb_root rm_tree;
+	spinlock_t rm_lock;
+	atomic_t rm_count;
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
@@ -321,7 +326,8 @@ static inline u64 hfs_avail_blocks(struct hfs_sb_info *sbi)
 	return f > need ? f - need : 0;
 }
 int hfs_make_room(struct super_block *sb, u64 blocks);	/* a un punto coerente: commit se serve; -ENOSPC se non basta (tree_lock tenuto) */
-int hfs_begin_free(struct super_block *sb);		/* come hfs_begin, ma per operazioni che liberano spazio */
+int hfs_begin_free(struct super_block *sb);
+int hfs_trybegin_free(struct super_block *sb);		/* come hfs_begin, ma per operazioni che liberano spazio */
 int hfs_begin_meta(struct super_block *sb);		/* aggiorna un inode esistente anche a volume quasi pieno */
 int hfs_begin_wb(struct super_block *sb);		/* per la scrittura di pagine prenotate: puo' usare i blocchi riservati */
 int hfs_resv_folio(struct folio *folio, bool force);	/* prenota il blocco per una pagina che sta per diventare sporca */
@@ -341,6 +347,9 @@ bool hfs_defer_get_item(struct super_block *sb, u64 ino, struct hfs_inode_item *
 bool hfs_defer_get_stats(struct super_block *sb, u64 ino, struct hfs_stats_item *st);
 int hfs_defer_flush(struct super_block *sb);		/* tree_lock in scrittura */
 int hfs_defer_check_room(struct super_block *sb);	/* tree_lock in scrittura */
+struct hfs_deferred;
+struct hfs_deferred *hfs_defer_reserve(struct super_block *sb, u64 ino);
+void hfs_defer_set_item(struct inode *inode, struct hfs_deferred *d);
 void hfs_defer_init(struct hfs_sb_info *sbi);
 void hfs_defer_exit(struct hfs_sb_info *sbi);
 
@@ -462,6 +471,17 @@ int hfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 u64 hfs_name_hash(const char *name, unsigned int len);
 int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 		    unsigned int len, u64 *ino);
+/* ---- dirrm.c: nomi cancellati ma ancora nell'albero ---- */
+struct hfs_dirrm;
+uint hfs_dirrm_mode(void);	/* parametro lazy_unlink */
+bool hfs_dirrm_hidden(struct super_block *sb, u64 dir, const char *name, unsigned int len);
+struct hfs_dirrm *hfs_dirrm_new(u64 dir, const char *name, unsigned int len);
+bool hfs_dirrm_add(struct super_block *sb, struct hfs_dirrm *e);
+int hfs_dirrm_flush(struct super_block *sb);		/* tree_lock in scrittura */
+void hfs_dirrm_init(struct hfs_sb_info *sbi);
+void hfs_dirrm_exit(struct hfs_sb_info *sbi);
+int hfs_dirent_del(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, bool *gone);
+
 /* ---- dirindex.c: nomi di una cartella in memoria (i_rwsem della cartella) ---- */
 struct hfs_dirindex;
 struct hfs_dirindex *hfs_didx_new(void);

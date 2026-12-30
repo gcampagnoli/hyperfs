@@ -181,3 +181,28 @@ prima che venga scritto.
 
 A 1 thread non cambia. ext4 fa 305.000: per avvicinarsi resta da togliere dalla sezione di scrittura anche la cancellazione
 della voce di cartella (prova usa e getta, incoerente: +78% con `syncfs`, 367.000 fino al ritorno).
+
+## 11. Cancellazioni: anche il nome si toglie dopo (`dirrm.c`, parametro `lazy_unlink`)
+
+Se `tree_lock` e' libero `unlink` toglie la voce subito, come prima. Se e' occupato non modifica l'albero. Annota (cartella, hash, nome) e mette inode e cartella fra gli inode differiti, con
+`tree_lock` in **lettura**: cancellazioni in cartelle diverse procedono insieme. Le voci si tolgono in ordine di chiave
+quando qualcuno apre una modifica (`begin`) e al commit, quindi su disco va lo stesso stato di prima. Ricerca ed elenco
+saltano i nomi annotati; chi modifica non li vede mai. Il formato su disco non cambia.
+
+Rinviare sempre rendeva +17% a 32 thread ma perdeva il 9% a 1 thread e il 16% in cartella comune (una lettura in piu' per
+voce, senza nessuno con cui condividere il lock): da qui il rinvio solo se occupato. `lazy_unlink`: 0 mai, 1 se occupato
+(predefinito), 2 sempre (per le prove).
+
+Si passa per la via diretta, che prima scarica tutto, se ci sono gia' 16384 voci in sospeso, se non si possono differire i
+due inode (`lazy_inode=0`, poco spazio, memoria) o se il volume non e' in scrittura.
+
+- Prova: `tools/vm/run-vm-dirrm-test.sh` (nomi in sospeso, ricreazione, `rmdir`, limite, spegnimento, concorrenza).
+
+| fase (op/s, mediane; base e851dbb) | prima | dopo |
+|---|---:|---:|
+| unlink, 32 thread, con `syncfs` | 133.372 | 152.633 (+14%) |
+| unlink, 32 thread, fino al ritorno | 217.127 | 270.701 (+25%) |
+| unlink in cartella comune, 32 thread | 106.474 | 112.461 (entro il rumore) |
+| unlink, 1 thread | 110.073 | 115.900 (entro il rumore) |
+
+Intervalli ampi fra le corse (unlink a 32 thread: 104.000-162.000). Suite 60/60 con kernel normale e di debug.

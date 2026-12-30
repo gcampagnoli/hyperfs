@@ -88,6 +88,7 @@ static void hfs_free_sbi(struct super_block *sb)
 		return;
 	hfs_reclaim_exit(sbi);
 	hfs_defer_exit(sbi);
+	hfs_dirrm_exit(sbi);
 	cancel_delayed_work_sync(&sbi->win_work);
 	cancel_delayed_work_sync(&sbi->commit_work);
 	kvfree(sbi->used_map);
@@ -116,7 +117,7 @@ static void hfs_free_sbi(struct super_block *sb)
 static void hfs_put_super(struct super_block *sb)
 {
 	/* inode cancellati durante lo smontaggio, dopo l'ultimo sync */
-	if (!sb_rdonly(sb) && (hfs_reclaim_drain(HFS_SB(sb)) | (atomic_read(&HFS_SB(sb)->defer_count) != 0)))
+	if (!sb_rdonly(sb) && (hfs_reclaim_drain(HFS_SB(sb)) | (atomic_read(&HFS_SB(sb)->defer_count) != 0 || atomic_read(&HFS_SB(sb)->rm_count) != 0)))
 		hfs_commit(sb);
 	cancel_delayed_work_sync(&HFS_SB(sb)->win_work);
 	hfs_win_save(sb);			/* lo smontaggio e' l'ultimo momento di riposo */
@@ -228,6 +229,7 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	hfs_win_new(sbi);
 	hfs_reclaim_init(sbi);
 	hfs_defer_init(sbi);
+	hfs_dirrm_init(sbi);
 	INIT_LIST_HEAD(&sbi->snap_node);
 	return sbi;
 }

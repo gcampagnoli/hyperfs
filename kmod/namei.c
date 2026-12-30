@@ -97,6 +97,8 @@ int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name, 
 
 	down_read(&sbi->tree_lock);
 	ret = dirent_get(sb, dir, name, len, ino, NULL);
+	if (!ret && hfs_dirrm_hidden(sb, dir, (const char *)name, len))
+		ret = -ENOENT;
 	up_read(&sbi->tree_lock);
 	return ret;
 }
@@ -141,8 +143,32 @@ out:
 	return ret;
 }
 
+/*
+ * La voce c'e'? *only: e' l'unico nome del suo elemento, cioe' tolto quello non ne restano con lo stesso hash.
+ * tree_lock in lettura basta.
+ */
+static int dirent_peek(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, bool *only)
+{
+	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
+	const struct hfs_dir_entry *x;
+	u32 ilen, pos, esz;
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(DIRBUF_SZ, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	ret = hfs_item_get(sb, &key, buf, DIRBUF_SZ, &ilen);
+	if (!ret)
+		ret = dent_find(buf, ilen, name, len, &pos, &esz, &x);
+	if (!ret)
+		*only = esz == ilen;
+	kfree(buf);
+	return ret;
+}
+
 /* *gone: e' sparito l'intero elemento, cioe' nella cartella non resta nessun nome con quell'hash. */
-static int dirent_del(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, bool *gone)
+int hfs_dirent_del(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, bool *gone)
 {
 	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
 	const struct hfs_dir_entry *x;
@@ -204,6 +230,31 @@ static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsig
 	return d_splice_alias(inode, dentry);
 }
 
+/* Toglie dalla copia di un elemento i nomi cancellati ma ancora nell'albero. Con lo stesso tree_lock della copia. */
+static int drop_removed(struct super_block *sb, u64 dir, u8 *buf, u32 *len)
+{
+	u32 pos = 0;
+
+	if (!atomic_read(&HFS_SB(sb)->rm_count))
+		return 0;
+	while (pos < *len) {
+		const struct hfs_dir_entry *de;
+		const char *n;
+		u32 nlen, esz;
+		int ret = dent_at(buf, *len, pos, &de, &n, &nlen, &esz);
+
+		if (ret)
+			return ret;
+		if (hfs_dirrm_hidden(sb, dir, n, nlen)) {
+			memmove(buf + pos, buf + pos + esz, *len - pos - esz);
+			*len -= esz;
+		} else {
+			pos += esz;
+		}
+	}
+	return 0;
+}
+
 /*
  * ctx->pos: 0 ".", 1 "..", altrimenti 2 + offset della chiave dell'elemento. Se piu' nomi
  * collidono nello stesso elemento (rarissimo), li emette tutti insieme; se il buffer finisce a
@@ -242,6 +293,8 @@ static int hfs_readdir(struct file *file, struct dir_context *ctx)
 				memcpy(buf, data, len);
 		}
 		hfs_cursor_release(&c);
+		if (!ret)
+			ret = drop_removed(sb, dir->i_ino, buf, &len);
 		up_read(&sbi->tree_lock);
 		if (ret == -ENOENT) {
 			ctx->pos = LLONG_MAX;
@@ -474,17 +527,65 @@ static int hfs_link(struct dentry *old, struct inode *dir, struct dentry *new)
 	return ret;
 }
 
+/*
+ * unlink senza modificare l'albero (dirrm.c): tree_lock in lettura, la voce si toglie dopo. -EAGAIN: non si puo' rinviare,
+ * si passa per la via diretta.
+ */
+static int unlink_later(struct inode *dir, struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	struct super_block *sb = dir->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_deferred *di, *dd;
+	struct hfs_dirrm *e;
+	bool only = false;
+	int ret = -EAGAIN;
+
+	e = hfs_dirrm_new(dir->i_ino, (const char *)dentry->d_name.name, dentry->d_name.len);
+	if (!e)
+		return -EAGAIN;
+	down_read(&sbi->tree_lock);
+	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb))
+		goto out;
+	di = hfs_defer_reserve(sb, inode->i_ino);
+	dd = di ? hfs_defer_reserve(sb, dir->i_ino) : NULL;
+	if (!dd || dirent_peek(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &only) || !hfs_dirrm_add(sb, e))
+		goto out;
+	e = NULL;
+	inode_set_ctime_current(inode);
+	drop_nlink(inode);
+	touch_dir(dir);
+	hfs_defer_set_item(inode, di);
+	hfs_defer_set_item(dir, dd);
+	ret = 0;
+out:
+	up_read(&sbi->tree_lock);
+	kfree(e);
+	if (!ret && only)
+		hfs_didx_del(dir, name_hash(&dentry->d_name));
+	return ret;
+}
+
 static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	struct super_block *sb = dir->i_sb;
 	bool gone = false;
+	uint mode;
 	int ret;
 
-	ret = hfs_begin_free(sb);
+	/* lock libero: si toglie subito (costa meno). Occupato: si rinvia, insieme agli altri lettori (dirrm.c). */
+	mode = hfs_dirrm_mode();
+	ret = mode == 0 ? hfs_begin_free(sb) : mode == 1 ? hfs_trybegin_free(sb) : -EBUSY;
+	if (ret == -EBUSY) {
+		ret = unlink_later(dir, dentry);
+		if (ret != -EAGAIN)
+			return ret;
+		ret = hfs_begin_free(sb);
+	}
 	if (ret)
 		return ret;
-	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
+	ret = hfs_dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
 	if (!ret) {
 		inode_set_ctime_current(inode);
 		drop_nlink(inode);
@@ -535,7 +636,7 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 		hfs_end(sb);
 		return -ENOTEMPTY;
 	}
-	ret = dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
+	ret = hfs_dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
 	if (!ret) {
 		clear_nlink(inode);
 		inode_set_ctime_current(inode);
@@ -584,7 +685,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 			hfs_end(sb);
 			return -ENOTEMPTY;
 		}
-		ret = dirent_del(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len, &target_gone);
+		ret = hfs_dirent_del(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len, &target_gone);
 		if (ret)
 			goto fail;
 		if (S_ISDIR(target->i_mode)) {
@@ -599,7 +700,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 		if (ret)
 			goto fail;
 	}
-	ret = dirent_del(sb, old_dir->i_ino, old_dentry->d_name.name, old_dentry->d_name.len, &old_gone);
+	ret = hfs_dirent_del(sb, old_dir->i_ino, old_dentry->d_name.name, old_dentry->d_name.len, &old_gone);
 	if (ret)
 		goto fail;
 	ret = dirent_add(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len,

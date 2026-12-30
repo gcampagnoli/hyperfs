@@ -18,6 +18,7 @@ module_param(lazy_inode, bool, 0644);
 MODULE_PARM_DESC(lazy_inode, "scrive al commit gli inode di cartelle e write_inode (predefinito: si)");
 
 struct hfs_deferred {
+	spinlock_t lock;	/* item e stats: con tree_lock in lettura possono scrivere in due (unlink e writeback) */
 	bool has_item, has_stats;
 	struct hfs_inode_item item;
 	struct hfs_stats_item stats;
@@ -26,7 +27,7 @@ struct hfs_deferred {
 /* Spazio per scaricare tutte le voci piu' una: al piu' il percorso di ognuna, mai piu' dei nodi dell'albero. */
 static bool defer_room(struct hfs_sb_info *sbi)
 {
-	u64 n = atomic_read(&sbi->defer_count) + 1, h = READ_ONCE(sbi->tree_height) ?: 4;
+	u64 n = atomic_read(&sbi->defer_count) + atomic_read(&sbi->rm_count) + 1, h = READ_ONCE(sbi->tree_height) ?: 4;
 	u64 need = 2 * min(n * h, READ_ONCE(sbi->tree_nodes) + h) + 1024;
 
 	return hfs_avail_blocks(sbi) > (sbi->dup ? 2 : 1) * need + HFS_RESERVE_BLOCKS;
@@ -52,6 +53,7 @@ static struct hfs_deferred *defer_entry(struct super_block *sb, u64 ino)
 	d = kzalloc(sizeof(*d), GFP_NOFS);
 	if (!d)
 		return NULL;
+	spin_lock_init(&d->lock);
 	old = xa_cmpxchg(&sbi->deferred, ino, NULL, d, GFP_NOFS);
 	if (old) {
 		kfree(d);
@@ -115,11 +117,24 @@ int hfs_update_inode_later(struct inode *inode)
 
 	if (!d)
 		return hfs_update_inode(inode);
+	hfs_defer_set_item(inode, d);
+	return 0;
+}
+
+/* La voce dell'inode, per riempirla poi con hfs_defer_set_item sotto lo stesso tree_lock. NULL: non si puo' differire. */
+struct hfs_deferred *hfs_defer_reserve(struct super_block *sb, u64 ino)
+{
+	return defer_entry(sb, ino);
+}
+
+void hfs_defer_set_item(struct inode *inode, struct hfs_deferred *d)
+{
 	hfs_quota_sync(inode);
+	spin_lock(&d->lock);
 	hfs_inode_to_item(inode, &d->item);
 	d->has_item = true;
-	defer_dirty(sb);
-	return 0;
+	spin_unlock(&d->lock);
+	defer_dirty(inode->i_sb);
 }
 
 /*
@@ -136,10 +151,12 @@ bool hfs_defer_write_inode(struct inode *inode)
 	if (!sbi->aborted && sbi->rw_ready)
 		d = defer_entry(sb, inode->i_ino);
 	if (d) {
+		spin_lock(&d->lock);
 		hfs_inode_to_item(inode, &d->item);
 		d->has_item = true;
 		if (inode->i_nlink && hfs_stats_take(inode, &d->stats))
 			d->has_stats = true;
+		spin_unlock(&d->lock);
 		defer_dirty(sb);
 	}
 	up_read(&sbi->tree_lock);
@@ -153,7 +170,9 @@ bool hfs_defer_get_item(struct super_block *sb, u64 ino, struct hfs_inode_item *
 
 	if (!d || !d->has_item)
 		return false;
+	spin_lock(&d->lock);
 	*it = d->item;
+	spin_unlock(&d->lock);
 	return true;
 }
 
