@@ -1000,6 +1000,7 @@ int hfs_commit(struct super_block *sb)
 	mutex_lock(&sbi->commit_lock);
 	ret = commit_split(sb);
 	mutex_unlock(&sbi->commit_lock);
+	wake_up_all(&sbi->sync_wq);
 	return ret;
 }
 
@@ -1082,12 +1083,39 @@ out:
 /*
  * Commit di gruppo per fsync (parametro group_commit, acceso di default). Le modifiche del chiamante sono gia' nella
  * transazione cur_gen o in una precedente: se intanto un altro ha reso durevole quella generazione non c'e' nulla da
- * fare. I chiamanti aspettano su commit_lock, non su tree_lock, cosi' gli scrittori avanzano e il commit ne raccoglie
- * di piu'.
+ * fare. I chiamanti aspettano senza tree_lock, cosi' gli scrittori avanzano e il commit ne raccoglie di piu'.
+ *
+ * Con commit_batch chi sta per fare il commit aspetta prima che tornino gli altri: quelli appena serviti stanno
+ * scrivendo il blocco successivo e, partendo subito, resterebbero fuori. Se ne aspettano quanti ne ha serviti il commit
+ * precedente piu' quelli gia' in coda, al massimo per la durata di un commit; un solo chiamante non aspetta mai.
  */
 static bool group_commit = true;
 module_param(group_commit, bool, 0644);
 MODULE_PARM_DESC(group_commit, "fsync concorrenti condividono un commit (predefinito: si)");
+static bool commit_batch = true;
+module_param(commit_batch, bool, 0644);
+MODULE_PARM_DESC(commit_batch, "il commit di gruppo aspetta gli altri fsync prima di chiudere (predefinito: si)");
+
+#define HFS_BATCH_MAX_NS (20 * NSEC_PER_MSEC)
+
+/* commit_lock tenuto */
+static int commit_batched(struct super_block *sb)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	unsigned int target = sbi->sync_target, served;
+	u64 start;
+	int ret;
+
+	if (READ_ONCE(commit_batch) && target > 1 && atomic_read(&sbi->sync_joined) < target)
+		wait_event_hrtimeout(sbi->batch_wq, atomic_read(&sbi->sync_joined) >= target,
+				     ns_to_ktime(min_t(u64, sbi->sync_ns, HFS_BATCH_MAX_NS)));
+	served = atomic_xchg(&sbi->sync_joined, 0);
+	start = ktime_get_ns();
+	ret = READ_ONCE(split_commit) ? commit_split(sb) : commit_whole(sb);
+	sbi->sync_ns = ktime_get_ns() - start;
+	sbi->sync_target = served + atomic_read(&sbi->sync_joined);
+	return ret;
+}
 
 int hfs_commit_group(struct super_block *sb)
 {
@@ -1098,10 +1126,21 @@ int hfs_commit_group(struct super_block *sb)
 	if (!READ_ONCE(group_commit))
 		return hfs_commit(sb);
 	want = READ_ONCE(sbi->cur_gen);
-	mutex_lock(&sbi->commit_lock);
-	if (smp_load_acquire(&sbi->gen) < want)
-		ret = READ_ONCE(split_commit) ? commit_split(sb) : commit_whole(sb);
-	mutex_unlock(&sbi->commit_lock);
+	atomic_inc(&sbi->sync_joined);
+	if (wq_has_sleeper(&sbi->batch_wq))
+		wake_up(&sbi->batch_wq);
+	while (smp_load_acquire(&sbi->gen) < want) {
+		if (!mutex_trylock(&sbi->commit_lock)) {
+			wait_event(sbi->sync_wq, smp_load_acquire(&sbi->gen) >= want ||
+						 !mutex_is_locked(&sbi->commit_lock));
+			continue;
+		}
+		if (smp_load_acquire(&sbi->gen) < want)
+			ret = commit_batched(sb);
+		mutex_unlock(&sbi->commit_lock);
+		wake_up_all(&sbi->sync_wq);
+		break;
+	}
 	return ret;
 }
 

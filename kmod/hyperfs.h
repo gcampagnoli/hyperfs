@@ -85,6 +85,12 @@ struct hfs_sb_info {
 	u64 gen;				/* generazione committata */
 	u64 cur_gen;				/* generazione della transazione in corso */
 	struct mutex commit_lock;		/* un solo fsync alla volta fa il commit (group_commit) */
+	/* commit di gruppo (balloc.c): valori solo orientativi, la correttezza sta nel confronto con gen */
+	wait_queue_head_t sync_wq;		/* fsync che aspettano il commit di un altro */
+	wait_queue_head_t batch_wq;		/* chi sta per fare il commit e aspetta gli altri */
+	atomic_t sync_joined;			/* fsync arrivati per la transazione in corso */
+	unsigned int sync_target;		/* quanti se ne aspettano */
+	u64 sync_ns;				/* durata dell'ultimo commit: attesa massima */
 	u64 next_ino;
 
 	struct rw_semaphore tree_lock;		/* scrittura: modifiche e commit; lettura: ricerche */

@@ -130,3 +130,18 @@ Misure (VM, immagine su file, 32 CPU, 4 GiB e 64000 file, mediane di 3 alternate
 
 Le altre fasi differiscono di pochi punti. La creazione in cartella comune a 8 e 32 thread **perde il 10-13%**, causa non
 cercata. `fdatasync` a 32 thread resta sotto ext4 (3296 nelle stesse condizioni): è il terreno della tappa 2.
+
+## Commit di gruppo che aspetta gli altri (`commit_batch`)
+
+Con 32 thread di `append` + `fdatasync` ogni commit serviva in media 12 chiamanti: quelli appena serviti stavano
+scrivendo il blocco successivo e il commit seguente partiva senza di loro. Ora chi sta per fare il commit aspetta che
+arrivino quanti ne ha serviti il precedente più quelli già in coda, al massimo per la durata di un commit (tetto 20 ms).
+Un chiamante solo non aspetta. Il formato su disco non cambia; `commit_batch=0` torna al comportamento di prima.
+
+| `append` + `fdatasync`, op/s (sola fase, mediane di 3) | 1 | 2 | 8 | 32 |
+|---|---:|---:|---:|---:|
+| prima (`0cca171`) | 302 | 306 | 938 | 1.793 |
+| dopo | 313 | 576 | 1.704 | 4.044 |
+| ext4 | 247 | 317 | 1.265 | 4.124 |
+
+Il registro per `fsync` (tappa 2) resta non fatto.

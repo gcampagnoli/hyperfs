@@ -219,6 +219,8 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	xa_init(&sbi->shared);
 	mutex_init(&sbi->qlock);
 	mutex_init(&sbi->commit_lock);
+	init_waitqueue_head(&sbi->sync_wq);
+	init_waitqueue_head(&sbi->batch_wq);
 	xa_init(&sbi->quotas);
 	init_rwsem(&sbi->tree_lock);
 	spin_lock_init(&sbi->ev_lock);
