@@ -32,6 +32,7 @@ static int zero_partial(struct inode *inode, loff_t from, loff_t to)
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
 	folio_lock(folio);
+	folio_wait_writeback(folio);	/* la scrittura in volo ha gia' il checksum di questo contenuto */
 	ret = hfs_resv_folio(folio, false);
 	if (!ret) {
 		folio_zero_segment(folio, from & (HFS_BLOCK_SIZE - 1), ((to - 1) & (HFS_BLOCK_SIZE - 1)) + 1);

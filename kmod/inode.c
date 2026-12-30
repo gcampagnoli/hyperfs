@@ -360,6 +360,7 @@ static int hfs_zero_tail(struct inode *inode, loff_t newsize)
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
 	folio_lock(folio);
+	folio_wait_writeback(folio);	/* la scrittura in volo ha gia' il checksum di questo contenuto */
 	hfs_resv_folio(folio, true);		/* accorciare un file non deve fallire: usa la riserva */
 	folio_zero_segment(folio, off, HFS_BLOCK_SIZE);
 	folio_mark_dirty(folio);
