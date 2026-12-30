@@ -265,18 +265,30 @@ static u32 hfs_ra_left(struct readahead_control *rac)
 	return readahead_count(rac) - readahead_batch_length(rac) / HFS_BLOCK_SIZE;
 }
 
-static void hfs_readahead_window(struct inode *inode, struct readahead_control *rac)
+/*
+ * Anticipo a tratti: una ricerca nell'albero e un bio per ogni tratto contiguo, invece che per ogni blocco (che con
+ * molti lettori si paga nel lock dell'albero e nella coda del disco). Con adaptive_window la quantita' la decide il
+ * regolatore; senza, resta quella del kernel.
+ */
+static bool read_runs = true;
+module_param(read_runs, bool, 0644);
+MODULE_PARM_DESC(read_runs, "anticipo di lettura a tratti contigui (predefinito: si)");
+
+static void hfs_readahead_runs(struct inode *inode, struct readahead_control *rac)
 {
 	struct super_block *sb = inode->i_sb;
 	struct hfs_sb_info *sbi = HFS_SB(sb);
-	u32 win = hfs_win_blocks(&sbi->rd_win);
+	bool tune = READ_ONCE(hfs_adaptive_window);
+	u32 win = tune ? hfs_win_blocks(&sbi->rd_win) : BIO_MAX_VECS;
 	struct folio **fv;
 	struct blk_plug plug;
 	u32 *crc;
 
 	/* la finestra di anticipo del kernel: dal prossimo giro chiede al piu' 'win' blocchi */
-	if (rac->ra)
+	if (tune && rac->ra)
 		rac->ra->ra_pages = win;
+	else if (!tune && rac->ra && sbi->media == HFS_MEDIA_HDD && rac->ra->ra_pages < HFS_HDD_RA_PAGES)
+		rac->ra->ra_pages = HFS_HDD_RA_PAGES;	/* su disco rotante conviene leggere a finestre grandi */
 	fv = kmalloc_array(BIO_MAX_VECS, sizeof(*fv), GFP_NOFS);
 	crc = kmalloc_array(BIO_MAX_VECS, sizeof(*crc), GFP_NOFS);
 	if (!fv || !crc)
@@ -284,7 +296,7 @@ static void hfs_readahead_window(struct inode *inode, struct readahead_control *
 	blk_start_plug(&plug);
 	while (hfs_ra_left(rac)) {
 		u32 take = min_t(u32, win, hfs_ra_left(rac)), done = 0;
-		struct hfs_rwin *w = kmalloc(sizeof(*w), GFP_NOFS);
+		struct hfs_rwin *w = tune ? kmalloc(sizeof(*w), GFP_NOFS) : NULL;
 
 		if (w) {
 			w->t = &sbi->rd_win;
@@ -334,7 +346,8 @@ static void hfs_readahead_window(struct inode *inode, struct readahead_control *
 			if (w)
 				refcount_inc(&w->left);
 			hfs_stat_add(inode, ST_DISK_READS, got);
-			hfs_tele(inode, HFS_EV_READAHEAD, folio_pos(fv[0]), (u64)got * HFS_BLOCK_SIZE);
+			for (i = 0; i < got; i++)	/* un evento per pagina, come nella lettura blocco per blocco */
+				hfs_tele(inode, HFS_EV_READAHEAD, folio_pos(fv[i]), HFS_BLOCK_SIZE);
 			submit_bio(bio);
 		}
 		hfs_rwin_put(w);
@@ -360,8 +373,8 @@ static void hfs_readahead(struct readahead_control *rac)
 	}
 	struct blk_plug plug;
 
-	if (READ_ONCE(hfs_adaptive_window) && !(HFS_I(inode)->hflags & HFS_INO_OVERLAY)) {
-		hfs_readahead_window(inode, rac);
+	if ((READ_ONCE(read_runs) || READ_ONCE(hfs_adaptive_window)) && !(HFS_I(inode)->hflags & HFS_INO_OVERLAY)) {
+		hfs_readahead_runs(inode, rac);
 		return;
 	}
 	if (HFS_SB(inode->i_sb)->media == HFS_MEDIA_HDD && rac->ra->ra_pages < HFS_HDD_RA_PAGES)

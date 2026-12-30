@@ -103,3 +103,19 @@ Non provato:
 
 `GPL-2.0-or-later` per il repository (`LICENSE`, righe SPDX dei sorgenti). Il modulo dichiara `MODULE_LICENSE("GPL")`, che il
 kernel intende come GPL versione 2 compatibile.
+
+## Lettura a tratti (`read_runs`)
+
+Di default l'anticipo di lettura cercava nell'albero e inviava un bio per ogni blocco da 4 KiB. Il percorso a tratti
+(una ricerca e un bio per ogni tratto contiguo) c'era già, ma solo con `adaptive_window`. Ora è il predefinito, con la
+quantità di anticipo decisa dal kernel; `read_runs=0` torna come prima. I file con base restano sulla via vecchia. La
+telemetria continua a dare un evento per pagina.
+
+| MiB/s (VM 32 vCPU, mediane di 3) | prima | dopo | ext4 |
+|---|---:|---:|---:|
+| lettura sequenziale, 1 thread | 856 | 1.696 | 1.791 |
+| lettura sequenziale, 32 thread | 2.258 | 9.476 | 5.929 |
+| rilettura dopo scritture casuali, 32 thread | 1.322 | 1.426 | 3.980 |
+
+La rilettura resta lontana: con la copia in scrittura le riscritture casuali spezzano il file in molti tratti, mentre
+ext4 riscrive sul posto.
