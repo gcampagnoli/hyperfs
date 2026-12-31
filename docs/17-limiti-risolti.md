@@ -137,3 +137,19 @@ fasi restano entro la dispersione.
 
 Misure su file immagine: qemu ignora il discard, quindi qui si paga solo il giro della richiesta. Su un SSD vero il costo
 e' diverso e non e' stato misurato.
+
+## Rilettura di file riscritti a caso (`read_gap`)
+
+Dopo riscritture casuali i blocchi vecchi di un file restano separati da piccoli buchi e quelli nuovi sono contigui fra
+loro ma sparsi nel file. Leggendo i tratti nell'ordine del file, per 4 GiB partivano circa 224.000 richieste da 19 KiB
+(ext4, che riscrive sul posto: 4.100 da 1 MiB). Ora i tratti di ogni finestra di anticipo si ordinano per posizione su
+disco, e quelli separati al piu' da `read_gap` blocchi (predefinito 4) si leggono con un bio solo, scartando il resto.
+Le richieste scendono a circa 20.000 e i byte letti salgono dell'11%.
+
+| rilettura, MiB/s (VM 32 vCPU, mediane di 3 corse alternate) | prima | dopo |
+|---|---:|---:|
+| 32 thread | 1.378 | 7.212 |
+
+A 1 thread l'esito non e' stabile: in due serie di benchmark completi e' peggiorato (468 -> 361, 5 corse), in una terza
+e' migliorato (478 -> 520, 3 corse). La causa non e' stata trovata. Il confronto con ext4 non e' conclusivo: nello stesso
+giorno ext4 ha dato da 1.912 a 11.418 MiB/s a 32 thread.

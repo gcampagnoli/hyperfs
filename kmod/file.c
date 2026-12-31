@@ -6,6 +6,7 @@
  * checksum, e solo allora la mappa viene aggiornata nella transazione corrente.
  */
 #include "hyperfs.h"
+#include <linux/sort.h>
 #include <linux/highmem.h>
 #include <linux/bio.h>
 #include <linux/pagemap.h>
@@ -228,6 +229,20 @@ static void hfs_rwin_put(struct hfs_rwin *w)
 	}
 }
 
+/* Dove finiscono i blocchi letti solo per unire due tratti vicini: nessuno ne guarda il contenuto. */
+static struct page *hfs_gap_page;
+
+int __init hfs_gap_init(void)
+{
+	hfs_gap_page = alloc_page(GFP_KERNEL);
+	return hfs_gap_page ? 0 : -ENOMEM;
+}
+
+void hfs_gap_exit(void)
+{
+	__free_page(hfs_gap_page);
+}
+
 static void hfs_end_read_run(struct bio *bio)
 {
 	struct hfs_rbio *rb = bio->bi_private;
@@ -238,6 +253,8 @@ static void hfs_end_read_run(struct bio *bio)
 		struct folio *folio = fi.folio;
 		bool ok = !bio->bi_status;
 
+		if (folio == page_folio(hfs_gap_page))
+			continue;
 		if (ok) {
 			void *addr = kmap_local_folio(folio, 0);
 			u32 got = crc32c(~0u, addr, HFS_BLOCK_SIZE);
@@ -266,13 +283,69 @@ static u32 hfs_ra_left(struct readahead_control *rac)
 }
 
 /*
- * Anticipo a tratti: una ricerca nell'albero e un bio per ogni tratto contiguo, invece che per ogni blocco (che con
- * molti lettori si paga nel lock dell'albero e nella coda del disco). Con adaptive_window la quantita' la decide il
- * regolatore; senza, resta quella del kernel.
+ * Anticipo a tratti: una ricerca nell'albero per ogni tratto contiguo del file, poi i tratti della finestra si ordinano
+ * per posizione su disco e quelli vicini si leggono con un bio solo. Dopo riscritture casuali un file ha i blocchi vecchi
+ * separati da piccoli buchi e quelli nuovi contigui fra loro ma sparsi nel file: nell'ordine del file sarebbero decine
+ * di richieste piccole per finestra. Con adaptive_window la quantita' la decide il regolatore; senza, quella del kernel.
  */
 static bool read_runs = true;
 module_param(read_runs, bool, 0644);
 MODULE_PARM_DESC(read_runs, "anticipo di lettura a tratti contigui (predefinito: si)");
+
+#define HFS_GAP_MAX	32u
+static unsigned int read_gap = 4;
+module_param(read_gap, uint, 0644);
+MODULE_PARM_DESC(read_gap, "blocchi estranei che si leggono e scartano pur di unire due tratti (predefinito 4, 0 = no, massimo 32)");
+
+struct hfs_rseg {
+	u64 phys;
+	u16 off, len;		/* posizione in fv[] e crc[] */
+};
+
+static int hfs_rseg_cmp(const void *a, const void *b)
+{
+	const struct hfs_rseg *x = a, *y = b;
+
+	return x->phys < y->phys ? -1 : x->phys > y->phys;
+}
+
+/* Un bio per i tratti seg[0..n), in ordine di posizione e separati al piu' da buchi piccoli. */
+static void hfs_submit_segs(struct inode *inode, const struct hfs_rseg *seg, u32 n, u32 vecs, u32 blocks,
+			    struct folio **fv, const u32 *crc, struct hfs_rwin *w)
+{
+	struct hfs_rbio *rb = kmalloc(struct_size(rb, crc, blocks), GFP_NOFS);
+	u64 pos = seg[0].phys;
+	struct bio *bio;
+	u32 i, k, c = 0;
+
+	if (!rb) {		/* le pagine le rilegge read_folio */
+		for (i = 0; i < n; i++)
+			for (k = 0; k < seg[i].len; k++)
+				folio_unlock(fv[seg[i].off + k]);
+		return;
+	}
+	rb->w = w;
+	rb->inode = inode;
+	bio = bio_alloc(inode->i_sb->s_bdev, vecs, REQ_OP_READ | REQ_RAHEAD, GFP_NOFS);
+	bio->bi_iter.bi_sector = pos << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
+	bio->bi_end_io = hfs_end_read_run;
+	bio->bi_private = rb;
+	for (i = 0; i < n; i++) {
+		for (; pos < seg[i].phys; pos++)
+			__bio_add_page(bio, hfs_gap_page, HFS_BLOCK_SIZE, 0);
+		for (k = 0; k < seg[i].len; k++, pos++) {
+			bio_add_folio_nofail(bio, fv[seg[i].off + k], HFS_BLOCK_SIZE, 0);
+			rb->crc[c++] = crc[seg[i].off + k];
+		}
+	}
+	if (w)
+		refcount_inc(&w->left);
+	hfs_stat_add(inode, ST_DISK_READS, blocks);
+	for (i = 0; i < n; i++)		/* un evento per pagina, come nella lettura blocco per blocco */
+		for (k = 0; k < seg[i].len; k++)
+			hfs_tele(inode, HFS_EV_READAHEAD, folio_pos(fv[seg[i].off + k]), HFS_BLOCK_SIZE);
+	submit_bio(bio);
+}
 
 static void hfs_readahead_runs(struct inode *inode, struct readahead_control *rac)
 {
@@ -280,6 +353,8 @@ static void hfs_readahead_runs(struct inode *inode, struct readahead_control *ra
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	bool tune = READ_ONCE(hfs_adaptive_window);
 	u32 win = tune ? hfs_win_blocks(&sbi->rd_win) : BIO_MAX_VECS;
+	u32 gap = min(READ_ONCE(read_gap), HFS_GAP_MAX);
+	struct hfs_rseg *seg;
 	struct folio **fv;
 	struct blk_plug plug;
 	u32 *crc;
@@ -291,7 +366,8 @@ static void hfs_readahead_runs(struct inode *inode, struct readahead_control *ra
 		rac->ra->ra_pages = HFS_HDD_RA_PAGES;	/* su disco rotante conviene leggere a finestre grandi */
 	fv = kmalloc_array(BIO_MAX_VECS, sizeof(*fv), GFP_NOFS);
 	crc = kmalloc_array(BIO_MAX_VECS, sizeof(*crc), GFP_NOFS);
-	if (!fv || !crc)
+	seg = kmalloc_array(BIO_MAX_VECS, sizeof(*seg), GFP_NOFS);
+	if (!fv || !crc || !seg)
 		goto out;		/* le pagine non prese le rilegge read_folio */
 	blk_start_plug(&plug);
 	while (hfs_ra_left(rac)) {
@@ -306,54 +382,54 @@ static void hfs_readahead_runs(struct inode *inode, struct readahead_control *ra
 			hfs_win_start(w->t);
 		}
 		while (done < take) {
-			u32 n = min_t(u32, take - done, BIO_MAX_VECS), run = 0, got, i;
-			u64 first = readahead_index(rac) + readahead_batch_length(rac) / HFS_BLOCK_SIZE, phys;
-			struct folio *folio;
-			struct hfs_rbio *rb;
-			struct bio *bio;
-			int ret;
+			u32 n = min_t(u32, take - done, BIO_MAX_VECS), at = 0, nseg = 0, i, j;
+			u64 first = readahead_index(rac) + readahead_batch_length(rac) / HFS_BLOCK_SIZE;
 
-			down_read(&sbi->tree_lock);
-			ret = hfs_lookup_run(sb, inode->i_ino, first, n, &phys, crc, &run);
-			up_read(&sbi->tree_lock);
-			got = ret ? 1 : run;
-			for (i = 0; i < got; i++)
-				fv[i] = readahead_folio(rac);
-			done += got;
-			if (ret == -ENOENT) {		/* buco: zeri */
-				folio_zero_range(fv[0], 0, HFS_BLOCK_SIZE);
-				folio_mark_uptodate(fv[0]);
-				folio_unlock(fv[0]);
-				continue;
-			}
-			rb = ret ? NULL : kmalloc(struct_size(rb, crc, got), GFP_NOFS);
-			if (!rb) {
-				for (i = 0; i < got; i++) {
-					folio = fv[i];
-					folio_unlock(folio);
+			while (at < n) {
+				u32 run = 0, got;
+				u64 phys;
+				int ret;
+
+				down_read(&sbi->tree_lock);
+				ret = hfs_lookup_run(sb, inode->i_ino, first + at, n - at, &phys, crc + at, &run);
+				up_read(&sbi->tree_lock);
+				got = ret ? 1 : run;
+				for (i = 0; i < got; i++)
+					fv[at + i] = readahead_folio(rac);
+				if (ret == -ENOENT) {		/* buco: zeri */
+					folio_zero_range(fv[at], 0, HFS_BLOCK_SIZE);
+					folio_mark_uptodate(fv[at]);
+					folio_unlock(fv[at]);
+				} else if (ret) {
+					folio_unlock(fv[at]);
+				} else {
+					seg[nseg++] = (struct hfs_rseg){ .phys = phys, .off = at, .len = got };
 				}
-				continue;
+				at += got;
 			}
-			rb->w = w;
-			rb->inode = inode;
-			memcpy(rb->crc, crc, got * sizeof(u32));
-			bio = bio_alloc(sb->s_bdev, got, REQ_OP_READ | REQ_RAHEAD, GFP_NOFS);
-			bio->bi_iter.bi_sector = phys << (HFS_BLOCK_SHIFT - SECTOR_SHIFT);
-			bio->bi_end_io = hfs_end_read_run;
-			bio->bi_private = rb;
-			for (i = 0; i < got; i++)
-				bio_add_folio_nofail(bio, fv[i], HFS_BLOCK_SIZE, 0);
-			if (w)
-				refcount_inc(&w->left);
-			hfs_stat_add(inode, ST_DISK_READS, got);
-			for (i = 0; i < got; i++)	/* un evento per pagina, come nella lettura blocco per blocco */
-				hfs_tele(inode, HFS_EV_READAHEAD, folio_pos(fv[i]), HFS_BLOCK_SIZE);
-			submit_bio(bio);
+			done += n;
+			sort(seg, nseg, sizeof(*seg), hfs_rseg_cmp, NULL);
+			for (i = 0; i < nseg; i = j) {
+				u32 vecs = seg[i].len, blocks = seg[i].len;
+				u64 end = seg[i].phys + seg[i].len;
+
+				for (j = i + 1; j < nseg && seg[j].phys >= end && seg[j].phys - end <= gap; j++) {
+					u32 more = seg[j].phys - end + seg[j].len;
+
+					if (vecs + more > BIO_MAX_VECS)
+						break;
+					vecs += more;
+					blocks += seg[j].len;
+					end = seg[j].phys + seg[j].len;
+				}
+				hfs_submit_segs(inode, seg + i, j - i, vecs, blocks, fv, crc, w);
+			}
 		}
 		hfs_rwin_put(w);
 	}
 	blk_finish_plug(&plug);
 out:
+	kfree(seg);
 	kfree(crc);
 	kfree(fv);
 }

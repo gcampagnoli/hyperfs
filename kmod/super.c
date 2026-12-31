@@ -532,7 +532,12 @@ static int __init hfs_init(void)
 					     SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT, init_once);
 	if (!hfs_inode_cachep)
 		return -ENOMEM;
-	ret = register_filesystem(&hfs_fs_type);
+	ret = hfs_gap_init();
+	if (!ret) {
+		ret = register_filesystem(&hfs_fs_type);
+		if (ret)
+			hfs_gap_exit();
+	}
 	if (ret)
 		kmem_cache_destroy(hfs_inode_cachep);
 	else
@@ -545,6 +550,7 @@ static void __exit hfs_exit(void)
 	unregister_filesystem(&hfs_fs_type);
 	rcu_barrier();	/* free_inode e' differito via RCU */
 	kmem_cache_destroy(hfs_inode_cachep);
+	hfs_gap_exit();
 }
 
 module_init(hfs_init);

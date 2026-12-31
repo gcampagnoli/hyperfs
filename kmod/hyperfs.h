@@ -509,6 +509,8 @@ extern const struct file_operations hfs_dir_fops;
 extern const struct inode_operations hfs_file_iops;
 extern const struct file_operations hfs_file_fops;
 extern const struct address_space_operations hfs_aops;
+int hfs_gap_init(void);
+void hfs_gap_exit(void);
 extern const struct inode_operations hfs_symlink_iops;
 extern const struct inode_operations hfs_special_iops;
 
