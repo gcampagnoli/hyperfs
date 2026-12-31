@@ -357,10 +357,17 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 		return ret;
 	if (S_ISDIR(mode))
 		didx = hfs_didx_new();	/* cartella nuova: indice vuoto e completo (fuori dalla transazione) */
-	ret = hfs_begin(sb);
-	if (ret)
+	inode = hfs_alloc_vfs_inode(dir, mode, rdev);
+	if (!inode) {
+		ret = -ENOMEM;
 		goto out_acl;
-	inode = hfs_new_inode(dir, mode, rdev);
+	}
+	ret = hfs_begin(sb);
+	if (ret) {
+		iput(inode);
+		goto out_acl;
+	}
+	inode = hfs_new_inode(inode);
 	if (IS_ERR(inode)) {
 		hfs_end(sb);
 		ret = PTR_ERR(inode);
@@ -576,7 +583,7 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 
 	/* lock libero: si toglie subito (costa meno). Occupato: si rinvia, insieme agli altri lettori (dirrm.c). */
 	mode = hfs_dirrm_mode();
-	ret = mode == 0 ? hfs_begin_free(sb) : mode == 1 ? hfs_trybegin_free(sb) : -EBUSY;
+	ret = mode == 0 ? hfs_begin_free(sb) : mode == 1 && hfs_dirrm_short(sb) ? hfs_trybegin_free(sb) : -EBUSY;
 	if (ret == -EBUSY) {
 		ret = unlink_later(dir, dentry);
 		if (ret != -EAGAIN)

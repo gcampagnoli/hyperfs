@@ -459,7 +459,8 @@ long hfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len);
 
 /* ---- inode.c ---- */
 struct inode *hfs_iget(struct super_block *sb, u64 ino);
-struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev);
+struct inode *hfs_alloc_vfs_inode(struct inode *dir, umode_t mode, dev_t rdev);
+struct inode *hfs_new_inode(struct inode *inode);
 int hfs_update_inode(struct inode *inode);		/* tree_lock in scrittura */
 void hfs_evict_inode(struct inode *inode);
 int hfs_destroy_inode_items(struct super_block *sb, u64 ino);
@@ -479,7 +480,8 @@ int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 		    unsigned int len, u64 *ino);
 /* ---- dirrm.c: nomi cancellati ma ancora nell'albero ---- */
 struct hfs_dirrm;
-uint hfs_dirrm_mode(void);	/* parametro lazy_unlink */
+uint hfs_dirrm_mode(void);
+bool hfs_dirrm_short(struct super_block *sb);	/* parametro lazy_unlink */
 bool hfs_dirrm_hidden(struct super_block *sb, u64 dir, const char *name, unsigned int len);
 struct hfs_dirrm *hfs_dirrm_new(u64 dir, const char *name, unsigned int len);
 bool hfs_dirrm_add(struct super_block *sb, struct hfs_dirrm *e);

@@ -195,17 +195,36 @@ struct inode *hfs_iget(struct super_block *sb, u64 ino)
 }
 
 /* Nuovo inode in memoria (l'elemento nell'albero lo scrive hfs_update_inode). tree_lock in scrittura. */
-struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev)
+/* La parte che non ha bisogno di tree_lock: memoria, proprietario, tempi, operazioni. */
+struct inode *hfs_alloc_vfs_inode(struct inode *dir, umode_t mode, dev_t rdev)
 {
-	struct super_block *sb = dir->i_sb;
-	struct hfs_sb_info *sbi = HFS_SB(sb);
-	struct inode *inode = new_inode(sb);
-	int ret;
+	struct inode *inode = new_inode(dir->i_sb);
 
 	if (!inode)
-		return ERR_PTR(-ENOMEM);
+		return NULL;
 	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
-	ret = hfs_quota_charge(sb, i_uid_read(inode), i_gid_read(inode), 0, 1);
+	inode->i_blocks = 0;
+	simple_inode_init_ts(inode);
+	HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
+	set_nlink(inode, 1);
+	hfs_set_ops(inode);
+	if (!S_ISREG(mode) && !S_ISDIR(mode) && !S_ISLNK(mode)) {
+		init_special_inode(inode, mode, rdev);
+		inode->i_op = &hfs_special_iops;
+	}
+	if (S_ISDIR(mode))
+		set_nlink(inode, 2);
+	inode_has_no_xattr(inode);	/* appena creato: la prima scrittura non lo cerca nell'albero */
+	return inode;
+}
+
+/* Numero, generazione e quota: tree_lock in scrittura. In caso di errore l'inode e' gia' rilasciato. */
+struct inode *hfs_new_inode(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	int ret = hfs_quota_charge(sb, i_uid_read(inode), i_gid_read(inode), 0, 1);
+
 	if (ret) {
 		make_bad_inode(inode);		/* non e' ancora nell'albero: l'eliminazione non deve toccare nulla */
 		iput(inode);
@@ -216,20 +235,7 @@ struct inode *hfs_new_inode(struct inode *dir, umode_t mode, dev_t rdev)
 	HFS_I(inode)->q_blk = 0;
 	HFS_I(inode)->q_counted = true;
 	inode->i_ino = sbi->next_ino++;
-	inode->i_blocks = 0;
-	simple_inode_init_ts(inode);
-	HFS_I(inode)->leaf_type = HFS_LEAF_PLAIN;
 	HFS_I(inode)->gen = sbi->cur_gen;
-	set_nlink(inode, 1);
-	hfs_set_ops(inode);
-	if (!S_ISREG(mode) && !S_ISDIR(mode) && !S_ISLNK(mode))
-	{
-		init_special_inode(inode, mode, rdev);
-		inode->i_op = &hfs_special_iops;
-	}
-	if (S_ISDIR(mode))
-		set_nlink(inode, 2);
-	inode_has_no_xattr(inode);	/* appena creato: la prima scrittura non lo cerca nell'albero */
 	return inode;
 }
 

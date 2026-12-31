@@ -11,7 +11,7 @@
 #include <linux/slab.h>
 #include "hyperfs.h"
 
-#define HFS_DEFER_MAX	65536		/* oltre, si scrive subito: memoria e durata dello scarico limitate */
+#define HFS_DEFER_MAX	262144		/* oltre, si scrive subito: memoria e durata dello scarico limitate */
 
 static bool lazy_inode = true;
 module_param(lazy_inode, bool, 0644);

@@ -2,7 +2,8 @@
 /*
  * HyperFS: nomi cancellati ma ancora nell'albero (parametro lazy_unlink).
  *
- * unlink di solito toglie la voce subito. Se tree_lock e' occupato, invece, non modifica l'albero: annota qui (cartella, hash, nome) e mette l'inode e la cartella fra gli inode differiti,
+ * unlink di solito toglie la voce subito. Se tree_lock e' occupato, o se la coda delle voci annotate e' lunga (chi prende il
+ * lock in scrittura la scarica tutta, dentro la chiamata), non modifica l'albero: annota qui (cartella, hash, nome) e mette l'inode e la cartella fra gli inode differiti,
  * tutto con tree_lock in LETTURA, cosi' cancellazioni in cartelle diverse procedono insieme. Le voci si tolgono
  * dall'albero, in ordine di chiave, quando qualcuno apre una modifica (begin) e al commit, prima di chiudere la
  * transazione: su disco va quindi lo stesso stato di prima.
@@ -15,12 +16,20 @@
 #include <linux/slab.h>
 #include "hyperfs.h"
 
-#define HFS_DIRRM_MAX	16384		/* oltre, unlink passa per la via diretta, che prima scarica tutto */
+#define HFS_DIRRM_MAX	131072		/* oltre, unlink passa per la via diretta, che prima scarica tutto */
 
 /* rinviare costa piu' lavoro in tutto (una lettura in piu' per voce): rende solo se ci si contende il lock */
 static uint lazy_unlink = 1;
 module_param(lazy_unlink, uint, 0644);
 MODULE_PARM_DESC(lazy_unlink, "rinvio della voce di cartella in unlink: 0 mai, 1 se tree_lock e' occupato (predefinito), 2 sempre");
+
+/* chi prende il lock in scrittura scarica tutta la coda: in unlink conviene solo se e' corta */
+#define HFS_DIRRM_SHORT	64
+
+bool hfs_dirrm_short(struct super_block *sb)
+{
+	return atomic_read(&HFS_SB(sb)->rm_count) <= HFS_DIRRM_SHORT;
+}
 
 uint hfs_dirrm_mode(void)
 {

@@ -153,3 +153,22 @@ Le richieste scendono a circa 20.000 e i byte letti salgono dell'11%.
 A 1 thread l'esito non e' stabile: in due serie di benchmark completi e' peggiorato (468 -> 361, 5 corse), in una terza
 e' migliorato (478 -> 520, 3 corse). La causa non e' stata trovata. Il confronto con ext4 non e' conclusivo: nello stesso
 giorno ext4 ha dato da 1.912 a 11.418 MiB/s a 32 thread.
+
+## Creazione e cancellazione: tempo di ritorno a 32 thread
+
+Cancellazione: il limite dei nomi annotati (16.384) e quello degli inode differiti (65.536) si riempivano, e da li' in poi
+ogni unlink ripiegava sul lock esclusivo, scaricando tutta la coda dentro la chiamata. Ora i limiti sono 131.072 e
+262.144, e unlink prende il lock esclusivo solo se la coda ha al piu' 64 voci. Costo: al commit lo scarico, sotto lock,
+puo' essere piu' lungo (non misurato).
+
+Creazione: l'inode in memoria si prepara prima di prendere tree_lock. Resta una sezione esclusiva per file (inserimento
+dell'inode e della voce di cartella): a 32 thread e' il limite.
+
+| 32 thread, op/s (VM 32 vCPU, mediane di 3 corse alternate) | prima | dopo | ext4 |
+|---|---:|---:|---:|
+| cancellazione, solo ritorno | 298.000 | 497.000 | 447.000 |
+| creazione, solo ritorno | 156.000 | 175.000 | 384.000 |
+| cancellazione con syncfs | 173.000 | 188.000 | 307.000 |
+| creazione con syncfs | 70.000 | 75.000 | 63.000 |
+
+La scrittura casuale a 1 thread ha dato 82.000 prima e 78.000 dopo, con intervalli sovrapposti: non conclusivo.
