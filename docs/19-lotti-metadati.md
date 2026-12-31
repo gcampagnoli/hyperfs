@@ -206,3 +206,105 @@ due inode (`lazy_inode=0`, poco spazio, memoria) o se il volume non e' in scritt
 | unlink, 1 thread | 110.073 | 115.900 (entro il rumore) |
 
 Intervalli ampi fra le corse (unlink a 32 thread: 104.000-162.000). Suite 60/60 con kernel normale e di debug.
+
+## 12. Creazione rinviata (progetto, 2026-12-31; fase 1 implementata, spenta)
+
+E' la parte di creazione della fase 3 (paragrafo 5), limitata a quanto serve al tempo di ritorno.
+
+### 12.1 Quanto si puo' guadagnare
+
+Variante usa e getta: i file piccoli si creano con `tree_lock` in lettura e **senza scrivere nulla nell'albero** (volume
+incoerente, `fsck` fallisce). Base e3457ac, VM 32 vCPU, 64000 file, 5 corse alternate, mediane:
+
+| creazione a 32 thread, op/s | e3457ac | tetto | ext4 (misura precedente) |
+|---|---:|---:|---:|
+| fino al ritorno | 186.800 (155.000-198.000) | 527.700 (517.000-587.000) | 384.000 |
+| con `syncfs` | 80.000 (70.000-81.000) | 54.000 (53.000-55.000) | 63.000 |
+
+E' un tetto: non paga l'annotazione della voce in memoria ne' lo scarico. La seconda riga peggiora perche' inode ed
+estensioni li inserisce il writeback, un file per sezione esclusiva; la causa non e' stata misurata. Conseguenza:
+rinviare senza scaricare a lotti sposta il costo nel `syncfs` e puo' peggiorare il totale.
+
+### 12.2 Quando si rinvia
+
+Solo se valgono tutte, altrimenti la via di oggi:
+
+- file regolare, senza ACL predefinita e senza xattr da scrivere (niente cartelle, link, file speciali);
+- l'indice della cartella (`dirindex.c`) e' completo e **non contiene l'hash del nome**: cosi' non servono letture
+  dell'albero per `EEXIST` ed `EMLINK` (le collisioni di hash passano dalla via diretta);
+- voci in attesa sotto il limite e spazio prenotabile per inserirle;
+- volume in scrittura, non abortito.
+
+Con `tree_lock` in **lettura**: numero di inode (`next_ino` diventa atomico), quota, voce in attesa (cartella, hash,
+nome, inode), elemento dell'inode negli inode differiti, cartella aggiornata come in `unlink_later`, hash nell'indice.
+
+### 12.3 La regola che cambia
+
+Oggi `begin()` svuota i nomi annotati: chi scrive trova l'albero completo. Per le creazioni non si puo': il writeback dei
+file appena creati apre una sezione di scrittura per file e scaricherebbe la coda ogni volta, con i creatori fermi.
+Le creazioni in attesa si scaricano invece **solo** al commit, quando la coda supera il limite, e prima di un'operazione
+che legge o modifica le voci di quella cartella. La coda e' quindi ordinata per cartella.
+
+| chi | cosa deve fare |
+|---|---|
+| `lookup` / `hfs_find_dirent` | guardare la coda prima dell'albero (la dentry puo' essere stata sfrattata) |
+| `readdir` | scaricare la cartella, poi leggere come oggi |
+| `rmdir` (`dir_is_empty`), `rename` | scaricare le cartelle coinvolte |
+| `unlink` di una creazione in attesa | toglierla dalla coda: nessun lavoro nell'albero se il writeback non e' passato |
+| eliminazione dell'inode (`reclaim.c`, `evict`) | accettare che l'elemento INODE non ci sia |
+| `hfs_defer_flush` | per un inode nuovo inserire, non `hfs_item_update` (oggi ignora `-ENOENT`) |
+| writeback | nessuno scarico: estensioni e checksum sono per numero di inode, `hfs_update_inode` inserisce l'elemento |
+| `hfs_iget` | gia' corretto: legge prima gli inode differiti |
+| commit (quindi `fsync`, `sync`, snapshot) | scaricare tutto prima di chiudere la transazione |
+| chi percorre l'albero (`export.c`, scrub, treelay, demone) | scaricare prima, o passare dal commit |
+
+Il formato su disco non cambia, e dopo un crash si vede lo stato di un commit, come oggi.
+
+### 12.4 Lo scarico
+
+E' il punto che decide se conviene. Oggi inserire inode e voce costa circa 3,5 us sotto lock: 64000 file sono 0,2 s.
+
+- Inode: i numeri crescono, quindi gli elementi vanno in fondo all'albero. Inserimento di piu' elementi con una sola
+  discesa per foglia (l'inverso di `hfs_drop_objects_leaf`).
+- Voci: ordinate per (cartella, hash); con hash casuali il risparmio per foglia e' minore, **non stimato**.
+- A sezioni di al piu' 256 voci, lasciando il lock fra l'una e l'altra, per non fermare creatori e lettori.
+- Coda al piu' di 16384 voci; oltre, chi crea scarica una sezione (contropressione).
+
+### 12.5 Fasi e soglie
+
+1. Coda, via rinviata e tutti i punti della tabella, dietro `lazy_create=0`; scarico voce per voce. Si misura il ritorno.
+2. Scarico a lotti per gli inode. Si misura il tempo con `syncfs`.
+3. Predefinito acceso solo se: creazione fino al ritorno a 32 thread almeno +50%; con `syncfs` non peggiore; a 1 thread
+   non peggiore; suite completa sui due kernel, `fsck` e spegnimento puliti.
+
+Se la fase 1 non arriva a +50% si scarta.
+
+Prova nuova `run-vm-lazycreate-test.sh`: nome riletto dopo `drop_caches`, `readdir`, `rmdir`, `rename` su voci in attesa,
+`unlink` prima e dopo il writeback, limite della coda, volume pieno, quote, snapshot, spegnimento prima e dopo `fsync`.
+
+### 12.6 Rischi
+
+- Molti percorsi da toccare: un punto dimenticato e' una voce invisibile o un volume incoerente.
+- Il commit si allunga di quanto resta in coda.
+- Il guadagno vale per il tempo di ritorno: il lavoro totale cala solo se lo scarico a lotti rende.
+
+### 12.6 Fase 1: esito
+
+`kmod/lazycreate.c`, parametro `lazy_create` (predefinito 0), prova `tools/vm/run-vm-lazycreate-test.sh`. Suite completa
+superata sui kernel `vm` e `vmdebug`, con il parametro spento e acceso. Lo scarico è voce per voce.
+
+VM a 32 vCPU, kernel `vm-fs`, file immagine, mediane di 5 prove alternate (op/s):
+
+| Prova | spento | acceso | ext4 |
+|---|---|---|---|
+| creazione, ritorno, 32 thread | 182.863 | 283.702 | 364.539 |
+| creazione con `syncfs`, 32 thread | 74.812 | 48.962 | 64.935 |
+| creazione, ritorno, 1 thread | 104.469 | 108.542 | 53.371 |
+| creazione con `syncfs`, 1 thread | 59.163 | 37.442 | 31.432 |
+
+La soglia della fase 1 (+50% sul ritorno a 32 thread) è superata (+55%). La condizione per accenderla di base no: con
+`syncfs` la creazione peggiora di circa un terzo. A 32 thread anche `stat` scende del 34% (causa non misurata). Il
+passo successivo è la fase 2, lo scarico a lotti.
+
+Un difetto trovato scrivendo la prova: un inode nuovo scritto per la via diretta (`hfs_write_inode` con
+`hfs_item_update`) andava perso; ora in quel caso l'elemento viene inserito.

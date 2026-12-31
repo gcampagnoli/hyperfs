@@ -96,15 +96,19 @@ int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name, 
 	int ret;
 
 	down_read(&sbi->tree_lock);
-	ret = dirent_get(sb, dir, name, len, ino, NULL);
-	if (!ret && hfs_dirrm_hidden(sb, dir, (const char *)name, len))
-		ret = -ENOENT;
+	if (hfs_lc_find(sb, dir, (const char *)name, len, ino)) {
+		ret = 0;
+	} else {
+		ret = dirent_get(sb, dir, name, len, ino, NULL);
+		if (!ret && hfs_dirrm_hidden(sb, dir, (const char *)name, len))
+			ret = -ENOENT;
+	}
 	up_read(&sbi->tree_lock);
 	return ret;
 }
 
 /* tree_lock in scrittura */
-static int dirent_add(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len,
+int hfs_dirent_add(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len,
 		      u64 ino, u8 ftype)
 {
 	struct hfs_key key = hfs_mkkey(dir, HFS_DIR_ENTRY_ITEM, hfs_name_hash((const char *)name, len));
@@ -212,6 +216,19 @@ static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsig
 
 	if (dentry->d_name.len > HFS_MAX_NAME)
 		return ERR_PTR(-ENAMETOOLONG);
+	/* prima le creazioni in attesa: l'indice puo' essere stato caricato dall'albero che ancora non le ha */
+	if (hfs_lc_any(dir->i_sb)) {
+		struct hfs_sb_info *sbi = HFS_SB(dir->i_sb);
+		bool pending;
+
+		down_read(&sbi->tree_lock);
+		pending = hfs_lc_find(dir->i_sb, dir->i_ino, (const char *)dentry->d_name.name, dentry->d_name.len, &ino);
+		up_read(&sbi->tree_lock);
+		if (pending) {
+			inode = hfs_iget(dir->i_sb, ino);
+			return IS_ERR(inode) ? ERR_CAST(inode) : d_splice_alias(inode, dentry);
+		}
+	}
 	/* nome sicuramente assente per l'indice in memoria: senza tree_lock (dirindex.c) */
 	if (hfs_didx_absent(dir, name_hash(&dentry->d_name), flags & LOOKUP_CREATE)) {
 		if (hfs_didx_checking())
@@ -270,6 +287,17 @@ static int hfs_readdir(struct file *file, struct dir_context *ctx)
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
+	if (hfs_lc_has_dir(sb, dir->i_ino)) {	/* create in attesa: nell'albero, poi si legge come sempre */
+		ret = hfs_begin_meta(sb);
+		if (ret)
+			return ret;
+		ret = hfs_lc_flush_dir(sb, dir->i_ino);
+		if (ret)
+			hfs_abort(sb, "file creati", ret);
+		hfs_end(sb);
+		if (ret)
+			return ret;
+	}
 	buf = kmalloc(DIRBUF_SZ, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
@@ -337,6 +365,70 @@ static void touch_dir(struct inode *dir)
  * Crea inode + voce di directory in una sola sezione sotto lock. Su errore l'albero in memoria
  * e' gia' modificato: si abbandona la transazione (il disco resta all'ultimo commit).
  */
+/* Scarica le creazioni in attesa di una cartella, dentro una sezione di scrittura gia' aperta. */
+static int flush_pending(struct super_block *sb, u64 dir)
+{
+	int ret = hfs_lc_flush_dir(sb, dir);
+
+	if (ret)
+		hfs_abort(sb, "file creati", ret);
+	return ret;
+}
+
+/*
+ * Creazione con la voce scritta dopo (lazycreate.c): tree_lock in lettura. -EAGAIN: si passa per la via diretta, con
+ * *pinode com'era o gia' numerato (*numbered). Il nome e' assente per certo: l'indice non ne ha l'hash.
+ */
+static int create_later(struct inode *dir, struct dentry *dentry, struct inode **pinode, bool *numbered)
+{
+	struct super_block *sb = dir->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct inode *inode = *pinode;
+	struct hfs_deferred *di, *dd;
+	struct hfs_lc *e;
+	int ret = -EAGAIN;
+
+	if (!hfs_didx_absent(dir, name_hash(&dentry->d_name), true))
+		return -EAGAIN;
+	e = hfs_lc_new(dir->i_ino, (const char *)dentry->d_name.name, dentry->d_name.len);
+	if (!e)
+		return -EAGAIN;
+	if (hfs_lc_full(sb) && !hfs_begin_meta(sb)) {	/* contropressione */
+		int err = hfs_lc_flush_section(sb);
+
+		if (err)
+			hfs_abort(sb, "file creati", err);
+		hfs_end(sb);
+	}
+	down_read(&sbi->tree_lock);
+	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb))
+		goto out;
+	dd = hfs_defer_reserve(sb, dir->i_ino);
+	if (!dd)
+		goto out;
+	inode = hfs_new_inode(inode);
+	if (IS_ERR(inode)) {
+		*pinode = NULL;
+		ret = PTR_ERR(inode);
+		goto out;
+	}
+	*numbered = true;
+	di = hfs_defer_reserve(sb, inode->i_ino);
+	if (!di)
+		goto out;
+	hfs_lc_add(sb, e, inode->i_ino, HFS_FT_REG);
+	e = NULL;
+	touch_dir(dir);
+	hfs_defer_set_new(inode, di);
+	hfs_defer_set_item(dir, dd);
+	insert_inode_hash(inode);
+	ret = 0;
+out:
+	up_read(&sbi->tree_lock);
+	kfree(e);
+	return ret;
+}
+
 static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mode, dev_t rdev,
 			   const char *symname, struct inode **out)
 {
@@ -345,6 +437,7 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	struct posix_acl *def_acl, *acl;
 	struct hfs_dirindex *didx = NULL;
 	size_t slen = symname ? strlen(symname) : 0;
+	bool numbered = false;
 	int ret;
 
 	if (dentry->d_name.len > HFS_MAX_NAME)
@@ -362,12 +455,25 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 		ret = -ENOMEM;
 		goto out_acl;
 	}
+	if (hfs_lc_on() && S_ISREG(mode) && !def_acl && !acl) {
+		ret = create_later(dir, dentry, &inode, &numbered);
+		if (!ret) {
+			set_cached_acl(inode, ACL_TYPE_DEFAULT, NULL);
+			set_cached_acl(inode, ACL_TYPE_ACCESS, NULL);
+			goto done;
+		}
+		if (ret != -EAGAIN)
+			goto out_acl;
+	}
 	ret = hfs_begin(sb);
 	if (ret) {
+		if (numbered)
+			clear_nlink(inode);	/* la quota e' gia' addebitata: l'eliminazione la rende */
 		iput(inode);
 		goto out_acl;
 	}
-	inode = hfs_new_inode(inode);
+	if (!numbered)
+		inode = hfs_new_inode(inode);
 	if (IS_ERR(inode)) {
 		hfs_end(sb);
 		ret = PTR_ERR(inode);
@@ -401,7 +507,7 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	}
 	ret = hfs_update_inode(inode);
 	if (!ret)
-		ret = dirent_add(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, inode->i_ino,
+		ret = hfs_dirent_add(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, inode->i_ino,
 				 S_ISDIR(mode) ? HFS_FT_DIR : S_ISLNK(mode) ? HFS_FT_LNK : S_ISREG(mode) ? HFS_FT_REG :
 				 S_ISCHR(mode) ? HFS_FT_CHR : S_ISBLK(mode) ? HFS_FT_BLK : S_ISFIFO(mode) ? HFS_FT_FIFO :
 				 HFS_FT_SOCK);
@@ -445,6 +551,7 @@ static int hfs_create_node(struct inode *dir, struct dentry *dentry, umode_t mod
 	}
 	insert_inode_hash(inode);
 	hfs_end(sb);
+done:
 	hfs_didx_add(dir, name_hash(&dentry->d_name));
 	hfs_didx_attach(inode, didx);
 	didx = NULL;
@@ -507,7 +614,7 @@ static int hfs_link(struct dentry *old, struct inode *dir, struct dentry *new)
 	ret = hfs_begin(sb);
 	if (ret)
 		return ret;
-	ret = dirent_add(sb, dir->i_ino, new->d_name.name, new->d_name.len, inode->i_ino,
+	ret = hfs_dirent_add(sb, dir->i_ino, new->d_name.name, new->d_name.len, inode->i_ino,
 			 S_ISLNK(inode->i_mode) ? HFS_FT_LNK : S_ISREG(inode->i_mode) ? HFS_FT_REG :
 			 S_ISCHR(inode->i_mode) ? HFS_FT_CHR : S_ISBLK(inode->i_mode) ? HFS_FT_BLK :
 			 S_ISFIFO(inode->i_mode) ? HFS_FT_FIFO : HFS_FT_SOCK);
@@ -573,6 +680,49 @@ out:
 	return ret;
 }
 
+/*
+ * unlink di un file la cui voce non e' ancora nell'albero: si toglie dalla coda, tree_lock in lettura. -EAGAIN: non era in
+ * attesa, o non si puo' differire (la via diretta scarica la cartella e poi toglie).
+ */
+static int unlink_pending(struct inode *dir, struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	struct super_block *sb = dir->i_sb;
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	const char *name = (const char *)dentry->d_name.name;
+	struct hfs_deferred *di, *dd;
+	bool hash_left = true, only = false;
+	int ret = -EAGAIN;
+	u64 ino;
+
+	down_read(&sbi->tree_lock);
+	if (sbi->aborted || !sbi->rw_ready || sb_rdonly(sb) || !hfs_lc_find(sb, dir->i_ino, name, dentry->d_name.len, &ino))
+		goto out;
+	di = hfs_defer_reserve(sb, inode->i_ino);
+	dd = di ? hfs_defer_reserve(sb, dir->i_ino) : NULL;
+	if (!dd || !hfs_lc_remove(sb, dir->i_ino, name, dentry->d_name.len, &hash_left))
+		goto out;
+	inode_set_ctime_current(inode);
+	drop_nlink(inode);
+	touch_dir(dir);
+	hfs_defer_set_item(inode, di);
+	hfs_defer_set_item(dir, dd);
+	/* l'hash esce dall'indice solo se non lo ha nessun altro nome, in coda o nell'albero */
+	if (!hash_left) {
+		struct hfs_key k = hfs_mkkey(dir->i_ino, HFS_DIR_ENTRY_ITEM, name_hash(&dentry->d_name));
+		u32 ilen;
+		u8 first;
+
+		only = hfs_item_get(sb, &k, &first, sizeof(first), &ilen) == -ENOENT;
+	}
+	ret = 0;
+out:
+	up_read(&sbi->tree_lock);
+	if (!ret && only)
+		hfs_didx_del(dir, name_hash(&dentry->d_name));
+	return ret;
+}
+
 static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
@@ -581,6 +731,11 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 	uint mode;
 	int ret;
 
+	if (hfs_lc_any(sb)) {
+		ret = unlink_pending(dir, dentry);
+		if (ret != -EAGAIN)
+			return ret;
+	}
 	/* lock libero: si toglie subito (costa meno). Occupato: si rinvia, insieme agli altri lettori (dirrm.c). */
 	mode = hfs_dirrm_mode();
 	ret = mode == 0 ? hfs_begin_free(sb) : mode == 1 && hfs_dirrm_short(sb) ? hfs_trybegin_free(sb) : -EBUSY;
@@ -592,7 +747,9 @@ static int hfs_unlink(struct inode *dir, struct dentry *dentry)
 	}
 	if (ret)
 		return ret;
-	ret = hfs_dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
+	ret = flush_pending(sb, dir->i_ino);
+	if (!ret)
+		ret = hfs_dirent_del(sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &gone);
 	if (!ret) {
 		inode_set_ctime_current(inode);
 		drop_nlink(inode);
@@ -639,6 +796,11 @@ static int hfs_rmdir(struct inode *dir, struct dentry *dentry)
 	ret = hfs_begin_free(sb);
 	if (ret)
 		return ret;
+	ret = flush_pending(sb, inode->i_ino);
+	if (ret) {
+		hfs_end(sb);
+		return ret;
+	}
 	if (!dir_is_empty(inode)) {
 		hfs_end(sb);
 		return -ENOTEMPTY;
@@ -687,6 +849,15 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 	ret = hfs_begin(sb);
 	if (ret)
 		return ret;
+	ret = flush_pending(sb, old_dir->i_ino);
+	if (!ret)
+		ret = flush_pending(sb, new_dir->i_ino);
+	if (!ret && target && S_ISDIR(target->i_mode))
+		ret = flush_pending(sb, target->i_ino);
+	if (ret) {
+		hfs_end(sb);
+		return ret;
+	}
 	if (target) {
 		if (S_ISDIR(target->i_mode) && !dir_is_empty(target)) {
 			hfs_end(sb);
@@ -710,7 +881,7 @@ static int hfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct den
 	ret = hfs_dirent_del(sb, old_dir->i_ino, old_dentry->d_name.name, old_dentry->d_name.len, &old_gone);
 	if (ret)
 		goto fail;
-	ret = dirent_add(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len,
+	ret = hfs_dirent_add(sb, new_dir->i_ino, new_dentry->d_name.name, new_dentry->d_name.len,
 			 inode->i_ino, ftype_of(inode));
 	if (ret)
 		goto fail;

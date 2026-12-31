@@ -35,9 +35,10 @@ int hfs_destroy_inode_items(struct super_block *sb, u64 ino)
 	struct hfs_sb_info *sbi = HFS_SB(sb);
 	struct hfs_key key = hfs_mkkey(ino, HFS_INODE_ITEM, 0);
 	u64 freed;
+	bool fresh;
 	int ret;
 
-	hfs_defer_forget(sb, ino);
+	fresh = hfs_defer_forget(sb, ino);
 	ret = hfs_drop_objects_leaf(sb, &ino, 1);
 	if (ret)
 		return ret < 0 ? ret : 0;
@@ -52,6 +53,8 @@ int hfs_destroy_inode_items(struct super_block *sb, u64 ino)
 	if (!ret)
 		ret = hfs_item_delete(sb, &key);
 	sbi->drop_steps = false;
+	if (ret == -ENOENT && fresh)	/* cancellato prima di entrare nell'albero */
+		ret = 0;
 	return ret;
 }
 

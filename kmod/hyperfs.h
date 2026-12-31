@@ -118,6 +118,10 @@ struct hfs_sb_info {
 	struct rb_root rm_tree;
 	spinlock_t rm_lock;
 	atomic_t rm_count;
+	/* file creati ancora senza voce nell'albero, vedi lazycreate.c */
+	struct rb_root lc_tree;
+	spinlock_t lc_lock;
+	atomic_t lc_count;
 	u64 *orphans;
 	u32 nr_orphans, cap_orphans;
 
@@ -346,8 +350,8 @@ int hfs_recover_orphans(struct super_block *sb);
 /* ---- defer.c ---- */
 int hfs_update_inode_later(struct inode *inode);	/* tree_lock in scrittura; solo per un elemento che esiste gia' */
 bool hfs_defer_write_inode(struct inode *inode);
-void hfs_defer_forget(struct super_block *sb, u64 ino);
-void hfs_defer_forget_item(struct super_block *sb, u64 ino);
+bool hfs_defer_forget(struct super_block *sb, u64 ino);	/* true: l'elemento INODE non e' mai entrato nell'albero */
+bool hfs_defer_forget_item(struct super_block *sb, u64 ino);	/* true: l'elemento INODE non e' ancora nell'albero */
 void hfs_defer_forget_stats(struct super_block *sb, u64 ino);
 bool hfs_defer_get_item(struct super_block *sb, u64 ino, struct hfs_inode_item *it);
 bool hfs_defer_get_stats(struct super_block *sb, u64 ino, struct hfs_stats_item *st);
@@ -356,6 +360,7 @@ int hfs_defer_check_room(struct super_block *sb);	/* tree_lock in scrittura */
 struct hfs_deferred;
 struct hfs_deferred *hfs_defer_reserve(struct super_block *sb, u64 ino);
 void hfs_defer_set_item(struct inode *inode, struct hfs_deferred *d);
+void hfs_defer_set_new(struct inode *inode, struct hfs_deferred *d);
 void hfs_defer_init(struct hfs_sb_info *sbi);
 void hfs_defer_exit(struct hfs_sb_info *sbi);
 
@@ -478,6 +483,24 @@ int hfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 u64 hfs_name_hash(const char *name, unsigned int len);
 int hfs_find_dirent(struct super_block *sb, u64 dir, const unsigned char *name,
 		    unsigned int len, u64 *ino);
+/* ---- lazycreate.c: file creati ma ancora senza voce nell'albero ---- */
+struct hfs_lc;
+bool hfs_lc_on(void);				/* parametro lazy_create */
+bool hfs_lc_full(struct super_block *sb);
+bool hfs_lc_any(struct super_block *sb);
+struct hfs_lc *hfs_lc_new(u64 dir, const char *name, unsigned int len);
+void hfs_lc_add(struct super_block *sb, struct hfs_lc *e, u64 ino, u8 ftype);
+bool hfs_lc_find(struct super_block *sb, u64 dir, const char *name, unsigned int len, u64 *ino);
+bool hfs_lc_remove(struct super_block *sb, u64 dir, const char *name, unsigned int len, bool *hash_left);
+void hfs_lc_hashes(struct super_block *sb, u64 dir, void (*add)(void *arg, u64 hash), void *arg);
+bool hfs_lc_has_dir(struct super_block *sb, u64 dir);
+int hfs_lc_flush(struct super_block *sb);		/* queste tre: tree_lock in scrittura */
+int hfs_lc_flush_dir(struct super_block *sb, u64 dir);
+int hfs_lc_flush_section(struct super_block *sb);
+void hfs_lc_init(struct hfs_sb_info *sbi);
+void hfs_lc_exit(struct hfs_sb_info *sbi);
+int hfs_dirent_add(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, u64 ino, u8 ftype);
+
 /* ---- dirrm.c: nomi cancellati ma ancora nell'albero ---- */
 struct hfs_dirrm;
 uint hfs_dirrm_mode(void);

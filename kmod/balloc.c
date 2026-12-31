@@ -800,6 +800,11 @@ static int commit_freeze(struct super_block *sb)
 		hfs_abort(sb, "nomi cancellati", ret);
 		return ret;
 	}
+	ret = hfs_lc_flush(sb);				/* dopo i cancellati: un nome puo' essere stato ricreato */
+	if (ret) {
+		hfs_abort(sb, "file creati", ret);
+		return ret;
+	}
 	ret = hfs_defer_flush(sb);
 	if (ret) {
 		hfs_abort(sb, "inode differiti", ret);

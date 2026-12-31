@@ -218,7 +218,7 @@ struct inode *hfs_alloc_vfs_inode(struct inode *dir, umode_t mode, dev_t rdev)
 	return inode;
 }
 
-/* Numero, generazione e quota: tree_lock in scrittura. In caso di errore l'inode e' gia' rilasciato. */
+/* Numero, generazione e quota: tree_lock (in lettura solo per lazy_create). In caso di errore l'inode e' gia' rilasciato. */
 struct inode *hfs_new_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
@@ -234,7 +234,9 @@ struct inode *hfs_new_inode(struct inode *inode)
 	HFS_I(inode)->q_gid = i_gid_read(inode);
 	HFS_I(inode)->q_blk = 0;
 	HFS_I(inode)->q_counted = true;
+	spin_lock(&sbi->lc_lock);	/* con lazy_create si numera anche con tree_lock in sola lettura */
 	inode->i_ino = sbi->next_ino++;
+	spin_unlock(&sbi->lc_lock);
 	HFS_I(inode)->gen = sbi->cur_gen;
 	return inode;
 }
@@ -288,8 +290,10 @@ int hfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	if (ret)
 		return ret == -EROFS ? 0 : ret;
 	hfs_inode_to_item(inode, &d);
-	hfs_defer_forget_item(sb, inode->i_ino);
-	ret = hfs_item_update(sb, &key, &d, sizeof(d));	/* se l'elemento non c'e' piu' l'inode e' stato cancellato */
+	if (hfs_defer_forget_item(sb, inode->i_ino))	/* creato in lazy_create: l'elemento va inserito */
+		ret = hfs_item_replace(sb, &key, &d, sizeof(d));
+	else
+		ret = hfs_item_update(sb, &key, &d, sizeof(d));	/* se l'elemento non c'e' piu' l'inode e' stato cancellato */
 	if (ret == -ENOENT)
 		ret = 0;
 	else if (!ret && inode->i_nlink)

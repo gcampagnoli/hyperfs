@@ -116,6 +116,11 @@ void hfs_didx_attach(struct inode *dir, struct hfs_dirindex *x)
 }
 
 /* Legge dall'albero le chiavi della cartella, a gruppi per non tenere a lungo tree_lock. */
+static void didx_add_pending(void *x, u64 hash)
+{
+	didx_insert(x, hash);
+}
+
 static void didx_load(struct inode *dir)
 {
 	struct hfs_sb_info *sbi = HFS_SB(dir->i_sb);
@@ -125,6 +130,8 @@ static void didx_load(struct inode *dir)
 
 	if (!x)
 		return;
+	/* prima la coda e poi l'albero: una voce si sposta solo in quel verso */
+	hfs_lc_hashes(dir->i_sb, dir->i_ino, didx_add_pending, x);
 	do {
 		struct hfs_key key, want = hfs_mkkey(dir->i_ino, HFS_DIR_ENTRY_ITEM, from);
 		struct hfs_cursor c;

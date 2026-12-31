@@ -20,6 +20,7 @@ MODULE_PARM_DESC(lazy_inode, "scrive al commit gli inode di cartelle e write_ino
 struct hfs_deferred {
 	spinlock_t lock;	/* item e stats: con tree_lock in lettura possono scrivere in due (unlink e writeback) */
 	bool has_item, has_stats;
+	bool fresh;		/* l'elemento INODE non e' ancora nell'albero: va inserito, non aggiornato */
 	struct hfs_inode_item item;
 	struct hfs_stats_item stats;
 };
@@ -27,7 +28,7 @@ struct hfs_deferred {
 /* Spazio per scaricare tutte le voci piu' una: al piu' il percorso di ognuna, mai piu' dei nodi dell'albero. */
 static bool defer_room(struct hfs_sb_info *sbi)
 {
-	u64 n = atomic_read(&sbi->defer_count) + atomic_read(&sbi->rm_count) + 1, h = READ_ONCE(sbi->tree_height) ?: 4;
+	u64 n = atomic_read(&sbi->defer_count) + atomic_read(&sbi->rm_count) + atomic_read(&sbi->lc_count) + 1, h = READ_ONCE(sbi->tree_height) ?: 4;
 	u64 need = 2 * min(n * h, READ_ONCE(sbi->tree_nodes) + h) + 1024;
 
 	return hfs_avail_blocks(sbi) > (sbi->dup ? 2 : 1) * need + HFS_RESERVE_BLOCKS;
@@ -74,15 +75,19 @@ static void defer_drop(struct hfs_sb_info *sbi, u64 ino)
 }
 
 /* L'elemento INODE si sta scrivendo adesso: quello in attesa e' superato. tree_lock in scrittura. */
-void hfs_defer_forget_item(struct super_block *sb, u64 ino)
+bool hfs_defer_forget_item(struct super_block *sb, u64 ino)
 {
 	struct hfs_deferred *d = defer_find(HFS_SB(sb), ino);
+	bool fresh;
 
 	if (!d)
-		return;
+		return false;
+	fresh = d->fresh;
 	d->has_item = false;
+	d->fresh = false;
 	if (!d->has_stats)
 		defer_drop(HFS_SB(sb), ino);
+	return fresh;
 }
 
 void hfs_defer_forget_stats(struct super_block *sb, u64 ino)
@@ -97,9 +102,13 @@ void hfs_defer_forget_stats(struct super_block *sb, u64 ino)
 }
 
 /* L'inode viene eliminato. tree_lock in scrittura. */
-void hfs_defer_forget(struct super_block *sb, u64 ino)
+bool hfs_defer_forget(struct super_block *sb, u64 ino)
 {
+	struct hfs_deferred *d = defer_find(HFS_SB(sb), ino);
+	bool fresh = d && d->fresh;
+
 	defer_drop(HFS_SB(sb), ino);
+	return fresh;
 }
 
 /* C'e' qualcosa che il prossimo commit deve scrivere. */
@@ -135,6 +144,13 @@ void hfs_defer_set_item(struct inode *inode, struct hfs_deferred *d)
 	d->has_item = true;
 	spin_unlock(&d->lock);
 	defer_dirty(inode->i_sb);
+}
+
+/* Inode appena creato in lazy_create: l'elemento entra nell'albero allo scarico. tree_lock in lettura. */
+void hfs_defer_set_new(struct inode *inode, struct hfs_deferred *d)
+{
+	d->fresh = true;
+	hfs_defer_set_item(inode, d);
 }
 
 /*
@@ -198,7 +214,8 @@ int hfs_defer_flush(struct super_block *sb)
 		struct hfs_key k = hfs_mkkey(ino, HFS_INODE_ITEM, 0);
 
 		if (d->has_item)
-			ret = hfs_item_update(sb, &k, &d->item, sizeof(d->item));
+			ret = d->fresh ? hfs_item_replace(sb, &k, &d->item, sizeof(d->item)) :
+					 hfs_item_update(sb, &k, &d->item, sizeof(d->item));
 		if (!ret && d->has_stats) {
 			k = hfs_mkkey(ino, HFS_STATS_ITEM, 0);
 			ret = hfs_item_replace(sb, &k, &d->stats, sizeof(d->stats));

@@ -89,6 +89,7 @@ static void hfs_free_sbi(struct super_block *sb)
 	hfs_reclaim_exit(sbi);
 	hfs_defer_exit(sbi);
 	hfs_dirrm_exit(sbi);
+	hfs_lc_exit(sbi);
 	cancel_delayed_work_sync(&sbi->win_work);
 	cancel_delayed_work_sync(&sbi->commit_work);
 	kvfree(sbi->used_map);
@@ -232,6 +233,7 @@ static struct hfs_sb_info *hfs_new_sbi(void)
 	hfs_reclaim_init(sbi);
 	hfs_defer_init(sbi);
 	hfs_dirrm_init(sbi);
+	hfs_lc_init(sbi);
 	INIT_LIST_HEAD(&sbi->snap_node);
 	return sbi;
 }
