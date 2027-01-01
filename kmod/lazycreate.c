@@ -257,6 +257,39 @@ int hfs_lc_flush_section(struct super_block *sb)
 	return lc_flush(sb, 0, HFS_LC_SECTION);
 }
 
+/*
+ * Prima di scrivere le pagine di un file nuovo si scaricano le voci e gli elementi INODE di tutti i file in attesa, a
+ * sezioni. Inserendoli durante la scrittura, i nodi nuovi dell'albero si allocherebbero in mezzo ai blocchi di dati, che
+ * non sarebbero piu' contigui sul disco (misurato: l'invio al disco costava cinque volte tanto). Se non si puo' (spazio,
+ * errore) si prosegue: lo fara' il commit.
+ */
+void hfs_lc_before_writeback(struct super_block *sb, u64 ino)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	unsigned long from = 0, end;
+	u32 names;
+	int ret = 0;
+
+	if (!(hfs_lc_on() || hfs_lc_any(sb)) || !hfs_defer_is_fresh(sb, ino))
+		return;
+	end = READ_ONCE(sbi->next_ino);		/* chi nasce dopo aspetta il giro successivo */
+	names = atomic_read(&sbi->lc_count);
+	while (!ret && (from < end || names)) {
+		if (hfs_begin_meta(sb))
+			return;
+		if (names) {
+			ret = hfs_lc_flush_section(sb);
+			names -= min_t(u32, names, HFS_LC_SECTION);
+		}
+		if (!ret)
+			ret = hfs_defer_flush_fresh(sb, &from, end, HFS_LC_SECTION);
+		if (ret)
+			hfs_abort(sb, "file creati", ret);
+		hfs_end(sb);
+		cond_resched();
+	}
+}
+
 void hfs_lc_init(struct hfs_sb_info *sbi)
 {
 	sbi->lc_tree = RB_ROOT;

@@ -207,7 +207,7 @@ due inode (`lazy_inode=0`, poco spazio, memoria) o se il volume non e' in scritt
 
 Intervalli ampi fra le corse (unlink a 32 thread: 104.000-162.000). Suite 60/60 con kernel normale e di debug.
 
-## 12. Creazione rinviata (progetto, 2026-12-31; fase 1 implementata, spenta)
+## 12. Creazione rinviata (progetto, 2026-12-31; fasi 1 e 2 implementate, spenta)
 
 E' la parte di creazione della fase 3 (paragrafo 5), limitata a quanto serve al tempo di ritorno.
 
@@ -288,7 +288,7 @@ Prova nuova `run-vm-lazycreate-test.sh`: nome riletto dopo `drop_caches`, `readd
 - Il commit si allunga di quanto resta in coda.
 - Il guadagno vale per il tempo di ritorno: il lavoro totale cala solo se lo scarico a lotti rende.
 
-### 12.6 Fase 1: esito
+### 12.7 Fase 1: esito
 
 `kmod/lazycreate.c`, parametro `lazy_create` (predefinito 0), prova `tools/vm/run-vm-lazycreate-test.sh`. Suite completa
 superata sui kernel `vm` e `vmdebug`, con il parametro spento e acceso. Lo scarico è voce per voce.
@@ -308,3 +308,29 @@ passo successivo è la fase 2, lo scarico a lotti.
 
 Un difetto trovato scrivendo la prova: un inode nuovo scritto per la via diretta (`hfs_write_inode` con
 `hfs_item_update`) andava perso; ora in quel caso l'elemento viene inserito.
+
+### 12.8 Fase 2: esito
+
+Il presupposto del progetto (12.4) era sbagliato: lo scarico della coda al commit costava poco (circa 36 ms per le voci,
+85 ms per gli inode differiti, quanto da spento). Il tempo in piu' stava nella scrittura delle pagine (da 300 a 610 ms, in
+gran parte `submit_bio`): gli inode non ancora nell'albero venivano inseriti durante il writeback. La spiegazione piu'
+probabile, non misurata direttamente, e' che i nodi nuovi allocati fra i blocchi dei dati ne rompevano la contiguita'.
+
+La correzione e' `hfs_lc_before_writeback`: prima di scrivere le pagine di un inode ancora in attesa si scaricano voci e
+inode, a sezioni di 256. L'inserimento di piu' elementi con una sola discesa **non** e' stato fatto. In `lookup` il
+controllo sull'indice ora precede la ricerca nella coda (il lock della coda era circa il 21% della CPU).
+
+Suite completa superata (61/61) sui kernel `vm` e `vmdebug`, spento e acceso. VM a 32 vCPU, kernel `vm-fs`, file
+immagine, mediane di 5 prove alternate (op/s):
+
+| Prova | spento | acceso | ext4 |
+|---|---|---|---|
+| creazione, ritorno, 32 thread | 176.580 | 298.012 | 413.183 |
+| creazione con `syncfs`, 32 thread | 73.198 | 83.708 | 66.945 |
+| creazione, ritorno, 1 thread | 105.263 | 109.382 | 52.781 |
+| creazione con `syncfs`, 1 thread | 59.490 | 58.122 | 31.089 |
+| `stat`, 32 thread | 13.273.221 | 9.717.880 | 9.722.757 |
+
+Le due condizioni sulla creazione sono soddisfatte (+69% sul ritorno, `syncfs` non peggiore). Restano peggiori da acceso
+`stat` a 32 thread (-27%, causa non misurata) e, di poco, la creazione nella cartella condivisa con `syncfs` a 1 thread
+(-6%). La contesa in creazione si e' spostata su `lc_lock` e sul numero di inode. Il parametro resta spento di base.

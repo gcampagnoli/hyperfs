@@ -79,6 +79,15 @@ echo 0 > $P/lazy_inode; sync; echo 1 > $P/lazy_inode
 senza_cache
 for i in $(seq 1 100); do stat /mnt/w/f$i >/dev/null || fail "inode perso: w/f$i"; done
 echo "== scrittura diretta dell'inode nuovo"
+# 4d. molti file con dati ancora in attesa: la scrittura delle pagine scarica prima voci e inode, mentre si continua a creare
+mkdir /mnt/s
+( for i in $(seq 1 3000); do echo $i > /mnt/s/a$i || exit 1; done ) &
+for i in $(seq 1 3000); do echo $i > /mnt/s/b$i || fail "crea s/b$i"; [ $((i % 500)) = 0 ] && sync; done
+wait; sync; senza_cache
+[ $(quanti /mnt/s) = 6000 ] || fail "elenco s: $(quanti /mnt/s)"
+for i in $(seq 1 17 3000); do [ "$(cat /mnt/s/a$i)" = $i ] && [ "$(cat /mnt/s/b$i)" = $i ] || fail "contenuto s/$i"; done
+rm -r /mnt/s || fail "rm s"
+echo "== scrittura delle pagine con file in attesa"
 # 5. oltre il limite della coda (16384)
 mkdir /mnt/g
 for i in $(seq 1 20000); do : > /mnt/g/$i || fail "crea g/$i"; done

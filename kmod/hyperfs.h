@@ -361,6 +361,8 @@ struct hfs_deferred;
 struct hfs_deferred *hfs_defer_reserve(struct super_block *sb, u64 ino);
 void hfs_defer_set_item(struct inode *inode, struct hfs_deferred *d);
 void hfs_defer_set_new(struct inode *inode, struct hfs_deferred *d);
+bool hfs_defer_is_fresh(struct super_block *sb, u64 ino);
+int hfs_defer_flush_fresh(struct super_block *sb, unsigned long *from, unsigned long end, u32 max);	/* tree_lock in scrittura */
 void hfs_defer_init(struct hfs_sb_info *sbi);
 void hfs_defer_exit(struct hfs_sb_info *sbi);
 
@@ -497,6 +499,7 @@ bool hfs_lc_has_dir(struct super_block *sb, u64 dir);
 int hfs_lc_flush(struct super_block *sb);		/* queste tre: tree_lock in scrittura */
 int hfs_lc_flush_dir(struct super_block *sb, u64 dir);
 int hfs_lc_flush_section(struct super_block *sb);
+void hfs_lc_before_writeback(struct super_block *sb, u64 ino);
 void hfs_lc_init(struct hfs_sb_info *sbi);
 void hfs_lc_exit(struct hfs_sb_info *sbi);
 int hfs_dirent_add(struct super_block *sb, u64 dir, const unsigned char *name, unsigned int len, u64 ino, u8 ftype);

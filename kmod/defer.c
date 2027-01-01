@@ -202,6 +202,27 @@ bool hfs_defer_get_stats(struct super_block *sb, u64 ino, struct hfs_stats_item 
 	return true;
 }
 
+/* Scrive nell'albero la voce di un inode e la toglie. tree_lock in scrittura. */
+static int defer_write_one(struct super_block *sb, u64 ino, struct hfs_deferred *d)
+{
+	struct hfs_key k = hfs_mkkey(ino, HFS_INODE_ITEM, 0);
+	int ret = 0;
+
+	if (d->has_item)
+		ret = d->fresh ? hfs_item_replace(sb, &k, &d->item, sizeof(d->item)) :
+				 hfs_item_update(sb, &k, &d->item, sizeof(d->item));
+	if (!ret && d->has_stats) {
+		k = hfs_mkkey(ino, HFS_STATS_ITEM, 0);
+		ret = hfs_item_replace(sb, &k, &d->stats, sizeof(d->stats));
+	}
+	if (ret == -ENOENT)	/* l'inode non c'e' piu' */
+		ret = 0;
+	if (ret)
+		return ret;
+	defer_drop(HFS_SB(sb), ino);
+	return 0;
+}
+
 /* Scrive nell'albero le voci in attesa, in ordine di inode. tree_lock in scrittura. */
 int hfs_defer_flush(struct super_block *sb)
 {
@@ -211,21 +232,51 @@ int hfs_defer_flush(struct super_block *sb)
 	int ret = 0;
 
 	xa_for_each(&sbi->deferred, ino, d) {
-		struct hfs_key k = hfs_mkkey(ino, HFS_INODE_ITEM, 0);
-
-		if (d->has_item)
-			ret = d->fresh ? hfs_item_replace(sb, &k, &d->item, sizeof(d->item)) :
-					 hfs_item_update(sb, &k, &d->item, sizeof(d->item));
-		if (!ret && d->has_stats) {
-			k = hfs_mkkey(ino, HFS_STATS_ITEM, 0);
-			ret = hfs_item_replace(sb, &k, &d->stats, sizeof(d->stats));
-		}
-		if (ret == -ENOENT)	/* l'inode non c'e' piu' */
-			ret = 0;
+		ret = defer_write_one(sb, ino, d);
 		if (ret)
 			return ret;
-		defer_drop(sbi, ino);
 	}
+	return 0;
+}
+
+/* L'elemento INODE di ino non e' ancora nell'albero (lazy_create). */
+bool hfs_defer_is_fresh(struct super_block *sb, u64 ino)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_deferred *d;
+	bool fresh;
+
+	down_read(&sbi->tree_lock);	/* le voci si liberano solo con tree_lock in scrittura */
+	d = defer_find(sbi, ino);
+	fresh = d && d->fresh;
+	up_read(&sbi->tree_lock);
+	return fresh;
+}
+
+/*
+ * Inserisce gli elementi INODE nuovi con numero in [*from, end), al piu' max, in ordine: finiscono in coda all'albero.
+ * *from avanza; end quando non ne restano. tree_lock in scrittura.
+ */
+int hfs_defer_flush_fresh(struct super_block *sb, unsigned long *from, unsigned long end, u32 max)
+{
+	struct hfs_sb_info *sbi = HFS_SB(sb);
+	struct hfs_deferred *d;
+	unsigned long ino;
+
+	xa_for_each_range(&sbi->deferred, ino, d, *from, end - 1) {
+		int ret;
+
+		if (!d->fresh)
+			continue;
+		if (!max--) {
+			*from = ino;
+			return 0;
+		}
+		ret = defer_write_one(sb, ino, d);
+		if (ret)
+			return ret;
+	}
+	*from = end;
 	return 0;
 }
 

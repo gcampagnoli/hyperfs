@@ -1031,6 +1031,7 @@ static int hfs_writepages(struct address_space *mapping, struct writeback_contro
 	unsigned int batch = window ? 1u << HFS_WIN_MAX_LOG : min(READ_ONCE(wb_batch), HFS_WB_MAX);
 	struct hfs_wb *b = NULL;
 
+	hfs_lc_before_writeback(inode->i_sb, inode->i_ino);
 	/* con blocchi preallocati si scrive una pagina alla volta: vanno cercati uno per uno */
 	if ((window || batch > 1) && HFS_I(inode)->leaf_type == HFS_LEAF_PLAIN && !(HFS_I(inode)->hflags & HFS_INO_PREALLOC))
 		b = hfs_wb_alloc(batch, window);		/* senza memoria: una pagina alla volta */

@@ -216,7 +216,14 @@ static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsig
 
 	if (dentry->d_name.len > HFS_MAX_NAME)
 		return ERR_PTR(-ENAMETOOLONG);
-	/* prima le creazioni in attesa: l'indice puo' essere stato caricato dall'albero che ancora non le ha */
+	/* nome sicuramente assente per l'indice in memoria: senza tree_lock (dirindex.c) */
+	if (hfs_didx_absent(dir, name_hash(&dentry->d_name), flags & LOOKUP_CREATE)) {
+		if (hfs_didx_checking())
+			WARN_ONCE(hfs_find_dirent(dir->i_sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &ino) != -ENOENT,
+				  "hyperfs: l'indice della cartella %lu ha perso un nome\n", dir->i_ino);
+		return d_splice_alias(NULL, dentry);
+	}
+	/* le creazioni in attesa: l'indice ne ha l'hash, quindi dopo di lui */
 	if (hfs_lc_any(dir->i_sb)) {
 		struct hfs_sb_info *sbi = HFS_SB(dir->i_sb);
 		bool pending;
@@ -228,13 +235,6 @@ static struct dentry *hfs_lookup(struct inode *dir, struct dentry *dentry, unsig
 			inode = hfs_iget(dir->i_sb, ino);
 			return IS_ERR(inode) ? ERR_CAST(inode) : d_splice_alias(inode, dentry);
 		}
-	}
-	/* nome sicuramente assente per l'indice in memoria: senza tree_lock (dirindex.c) */
-	if (hfs_didx_absent(dir, name_hash(&dentry->d_name), flags & LOOKUP_CREATE)) {
-		if (hfs_didx_checking())
-			WARN_ONCE(hfs_find_dirent(dir->i_sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &ino) != -ENOENT,
-				  "hyperfs: l'indice della cartella %lu ha perso un nome\n", dir->i_ino);
-		return d_splice_alias(NULL, dentry);
 	}
 	ret = hfs_find_dirent(dir->i_sb, dir->i_ino, dentry->d_name.name, dentry->d_name.len, &ino);
 	if (ret == 0) {
